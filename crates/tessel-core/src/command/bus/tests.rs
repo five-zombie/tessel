@@ -1392,7 +1392,7 @@ fn audit_command_bus_regressions_clips_bones_rollback_and_pixel_layer() {
         .unwrap();
     let mesh_id = scene.selected_node.unwrap();
     // Bone index 5 -> LeftLeg, index 6 -> RightLeg; attach skin weights to bone 6 and remove bone 5
-    crate::LowPolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&mesh_id).unwrap())
+    crate::PolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&mesh_id).unwrap())
         .skin_weights
         .insert(
             0,
@@ -1614,9 +1614,9 @@ fn audit_regressions_dirty_tracker_uid_tiles_depth_join_cap_and_mesh_version() {
         .is_err());
 
     // H4: join_meshes enforces MAX_JOIN_VERTICES cap against DoS.
-    let mut big_target = crate::LowPolyMesh::new();
+    let mut big_target = crate::PolyMesh::new();
     big_target.vertices = vec![glam::Vec3::ZERO; 200_000];
-    let mut big_src = crate::LowPolyMesh::new();
+    let mut big_src = crate::PolyMesh::new();
     big_src.vertices = vec![glam::Vec3::ONE; 100_000];
     assert!(crate::mesh::ops::join_meshes(
         &[
@@ -1643,7 +1643,7 @@ fn audit_regressions_dirty_tracker_uid_tiles_depth_join_cap_and_mesh_version() {
     let mid = scene.selected_node.unwrap();
     let v0 = scene.lowpoly_meshes[&mid].version();
     let moved = crate::mesh::apply_sculpt_stroke(
-        crate::LowPolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&mid).unwrap()),
+        crate::PolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&mid).unwrap()),
         crate::mesh::SculptStrokeParams {
             brush: crate::mesh::SculptBrushKind::Inflate,
             center: [0.0, 0.5, 0.0],
@@ -1660,7 +1660,7 @@ fn audit_regressions_dirty_tracker_uid_tiles_depth_join_cap_and_mesh_version() {
     assert!(v1 > v0, "apply_sculpt_stroke must bump mesh version");
 
     // Attach manual skin weights so ReparentBone (reordering bones) & RemoveBone mutate mesh.skin_weights
-    crate::LowPolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&mid).unwrap())
+    crate::PolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&mid).unwrap())
         .skin_weights
         .insert(
             0,
@@ -1888,7 +1888,7 @@ fn mf1a_cow_sharing_and_version_preservation_across_clone() {
     let mut shared_mesh = mesh.share();
     let shared_mesh_2 = Arc::clone(&shared_mesh);
     assert!(Arc::ptr_eq(&shared_mesh, &shared_mesh_2));
-    crate::LowPolyMesh::cow_mut(&mut shared_mesh).mark_dirty();
+    crate::PolyMesh::cow_mut(&mut shared_mesh).mark_dirty();
     assert!(!Arc::ptr_eq(&shared_mesh, &shared_mesh_2));
     assert!(shared_mesh.version() > v0);
 
@@ -2599,7 +2599,7 @@ fn so1_import_module_group_enforces_strict_main_child_object_hierarchy_and_undo_
         |local_id: u64, name: &str, parent_local_id: Option<u64>| PrefabSubtreeNode {
             local_id,
             name: name.to_string(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent_local_id,
             transform: Transform::default(),
@@ -2751,7 +2751,7 @@ fn so1_import_module_group_enforces_strict_main_child_object_hierarchy_and_undo_
     let mesh_id = scene
         .nodes
         .iter()
-        .find_map(|(&id, n)| (n.kind == NodeKind::LowPolyMesh).then_some(id))
+        .find_map(|(&id, n)| (n.kind == NodeKind::PolyMesh).then_some(id))
         .unwrap();
     assert_eq!(scene.nodes[&mesh_id].parent, Some(child_id));
 
@@ -2820,7 +2820,7 @@ fn so1_import_module_group_enforces_strict_main_child_object_hierarchy_and_undo_
     assert_eq!(standalone.nodes.len(), 1);
     assert_eq!(
         standalone.nodes.values().next().unwrap().kind,
-        NodeKind::LowPolyMesh
+        NodeKind::PolyMesh
     );
     assert_eq!(standalone.nodes.values().next().unwrap().parent, None);
 }
@@ -3109,10 +3109,10 @@ fn pt1_project_and_studio_group_init_helpers_produce_valid_scenes() {
     // Standalone init with explicit MidPoly tier.
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
-    let cmd = build_standalone_project_init_command(AppMode::LowPoly, Some(GroupTypeFile::MidPoly))
-        .unwrap();
+    let cmd =
+        build_standalone_project_init_command(AppMode::Poly, Some(GroupTypeFile::MidPoly)).unwrap();
     history.execute(&mut scene, cmd).unwrap();
-    assert_eq!(scene.active_mode, AppMode::LowPoly);
+    assert_eq!(scene.active_mode, AppMode::Poly);
     assert!(!scene.is_studio_workspace());
     assert_eq!(
         scene.standalone_asset_type_file_lock(),
@@ -3131,7 +3131,7 @@ fn pt1_project_and_studio_group_init_helpers_produce_valid_scenes() {
     studio_history
         .execute(
             &mut studio_scene,
-            build_studio_project_init_command(AppMode::LowPoly),
+            build_studio_project_init_command(AppMode::Poly),
         )
         .unwrap();
     assert!(studio_scene.is_studio_workspace());
@@ -3533,7 +3533,7 @@ fn d04_grouptype_runtime_enforcement_morph_cloth_and_weights() {
         .execute(
             &mut scene,
             crate::build_standalone_project_init_command(
-                crate::scene::AppMode::LowPoly,
+                crate::scene::AppMode::Poly,
                 Some(GroupTypeFile::LowPoly),
             )
             .unwrap(),
@@ -3715,7 +3715,7 @@ fn d04_grouptype_runtime_enforcement_morph_cloth_and_weights() {
         .unwrap();
 }
 
-fn make_triangle_strip_mesh(tri_count: usize) -> crate::mesh::LowPolyMesh {
+fn make_triangle_strip_mesh(tri_count: usize) -> crate::mesh::PolyMesh {
     let mut vertices = Vec::with_capacity(tri_count * 3);
     let mut faces = Vec::with_capacity(tri_count);
     for i in 0..tri_count {
@@ -3729,7 +3729,7 @@ fn make_triangle_strip_mesh(tri_count: usize) -> crate::mesh::LowPolyMesh {
             PaletteIndex::DEFAULT_ACTIVE,
         ));
     }
-    let mut mesh = crate::mesh::LowPolyMesh::new();
+    let mut mesh = crate::mesh::PolyMesh::new();
     mesh.vertices = vertices;
     mesh.faces = faces;
     mesh

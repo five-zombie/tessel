@@ -13,7 +13,7 @@ pub(super) struct PolyToolDragState {
     pub(super) scene_uid: u64,
     pub(super) node_id: NodeId,
     pub(super) tool: PolyInteractiveTool,
-    pub(super) original_mesh: std::sync::Arc<tessel_core::LowPolyMesh>,
+    pub(super) original_mesh: std::sync::Arc<tessel_core::PolyMesh>,
     pub(super) original_revision: u64,
     pub(super) face_ids: Vec<FaceId>,
     pub(super) mirror_x: bool,

@@ -2,7 +2,7 @@ use glam::Vec3;
 
 use crate::math::{aabbs_overlap, ray_aabb_entry};
 use crate::mesh::ops::MeshRayHit;
-use crate::mesh::{FaceId, LowPolyMesh};
+use crate::mesh::{FaceId, PolyMesh};
 
 pub const BVH_MAX_LEAF_TRIS: usize = 8;
 
@@ -190,7 +190,7 @@ fn subdivide_bvh<T>(
     );
 }
 
-/// Flat-array Bounding Volume Hierarchy for fast `O(log N)` raycast queries on `LowPolyMesh`.
+/// Flat-array Bounding Volume Hierarchy for fast `O(log N)` raycast queries on `PolyMesh`.
 #[derive(Debug, Clone, Default)]
 pub struct MeshBvh {
     nodes: Vec<BvhNode>,
@@ -199,7 +199,7 @@ pub struct MeshBvh {
 
 impl MeshBvh {
     /// Builds a BVH over all triangles fanned from `mesh.faces`.
-    pub fn from_mesh(mesh: &LowPolyMesh) -> Self {
+    pub fn from_mesh(mesh: &PolyMesh) -> Self {
         let mut tris = Vec::new();
         for (fi, face) in mesh.faces.iter().enumerate() {
             if face.vertices.len() < 3 {

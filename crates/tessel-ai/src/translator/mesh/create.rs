@@ -167,24 +167,22 @@ pub(super) fn execute(
             let use_custom_builder = active_tier != tessel_core::GroupTypeFile::LowPoly
                 || prim_opts.has_overrides()
                 || anchor != PrimitiveAnchor::Bottom;
-            let check_primitive_tier_cap =
-                |mesh: &tessel_core::LowPolyMesh| -> Result<(), AiError> {
-                    if active_tier.is_poly() {
-                        let cap = active_tier.max_triangles_per_mesh();
-                        if cap > 0 && mesh.triangle_count() > cap {
-                            let gp_str =
-                                target_group.map(|gp| gp.to_string()).unwrap_or_else(|| {
-                                    tessel_core::SINGLE_ASSET_GROUP_PATH.to_string()
-                                });
-                            return Err(AiError::Core(tessel_core::CoreError::GroupTypeMismatch {
-                                group_path: gp_str,
-                                expected: active_tier.to_string(),
-                                kind: tessel_core::NodeKind::LowPolyMesh,
-                            }));
-                        }
+            let check_primitive_tier_cap = |mesh: &tessel_core::PolyMesh| -> Result<(), AiError> {
+                if active_tier.is_poly() {
+                    let cap = active_tier.max_triangles_per_mesh();
+                    if cap > 0 && mesh.triangle_count() > cap {
+                        let gp_str = target_group
+                            .map(|gp| gp.to_string())
+                            .unwrap_or_else(|| tessel_core::SINGLE_ASSET_GROUP_PATH.to_string());
+                        return Err(AiError::Core(tessel_core::CoreError::GroupTypeMismatch {
+                            group_path: gp_str,
+                            expected: active_tier.to_string(),
+                            kind: tessel_core::NodeKind::PolyMesh,
+                        }));
                     }
-                    Ok(())
-                };
+                }
+                Ok(())
+            };
             let (actual_size_json, clamped) = if let Some(v) = size_vec_scale {
                 let actual_v = glam::Vec3::new(v.x.max(min_s), v.y.max(min_s), v.z.max(min_s));
                 let mut mesh = tessel_core::mesh::ops::create_primitive_with_options(

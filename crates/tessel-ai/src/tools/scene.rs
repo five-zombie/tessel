@@ -116,7 +116,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "palette_remap",
-            "description": "Remap all voxel, low-poly face, and pixel references from one palette index to another across the entire scene (undoable). Optionally removes the source slot.",
+            "description": "Remap all voxel, poly mesh face, and pixel references from one palette index to another across the entire scene (undoable). Optionally removes the source slot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -129,7 +129,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "palette_prune",
-            "description": "Remove all unused palette slots that are not referenced by any voxel, low-poly face, pixel canvas, or active_color (undoable).",
+            "description": "Remove all unused palette slots that are not referenced by any voxel, poly mesh face, pixel canvas, or active_color (undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -660,12 +660,12 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_instance_node",
-            "description": "Create linked shared-mesh instance(s) of a Low-Poly node (Phase D3b). Default mode 'instance' appends GPU/glTF-instanced transforms to SceneState::mesh_instances (1 draw call, edits to the master mesh update all instances, exported as shared glTF mesh nodes); mode 'linked_node' creates a separate named Outliner node sharing the same Arc<LowPolyMesh> until edited. Supports single placement (position/rotation_deg/scale), batch 'transforms', 'replace', 'clear', and 'space' ('parent' default or 'local'). Undoable.",
+            "description": "Create linked shared-mesh instance(s) of a Poly node (Phase D3b). Default mode 'instance' appends GPU/glTF-instanced transforms to SceneState::mesh_instances (1 draw call, edits to the master mesh update all instances, exported as shared glTF mesh nodes); mode 'linked_node' creates a separate named Outliner node sharing the same Arc<PolyMesh> until edited. Supports single placement (position/rotation_deg/scale), batch 'transforms', 'replace', 'clear', and 'space' ('parent' default or 'local'). Undoable.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
-                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the source Low-Poly node" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the source Poly node" },
                     "mode": { "type": "string", "enum": ["instance", "linked_node"], "description": "Instancing mode: 'instance' (default, GPU/glTF shared-mesh instances on the master node) or 'linked_node' (named Outliner node sharing the same mesh)" },
                     "space": { "type": "string", "enum": ["parent", "local"], "description": "Coordinate space for 'instance' placements: 'parent' (default, same space as node transform) or 'local' (offset relative to master node)" },
                     "name": { "type": "string", "description": "Optional node name when mode is 'linked_node'" },
@@ -933,7 +933,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "snap_to_surface": { "type": "boolean", "description": "Raycast downward onto visible scene geometry to ground each copy (default false)" },
                     "surface_node_id": { "type": "integer", "minimum": 1, "description": "Optional target surface node ID when snap_to_surface is true" },
                     "align_to_normal": { "type": "boolean", "description": "Tilt each copy's +Y axis to match the snapped surface normal (default false)" },
-                    "mode": { "type": "string", "enum": ["instances", "nodes"], "description": "Placement mode: 'instances' (default for LowPolyMesh, 1 GPU draw call via mesh_instances) or 'nodes' (individual duplicated nodes)" },
+                    "mode": { "type": "string", "enum": ["instances", "nodes"], "description": "Placement mode: 'instances' (default for PolyMesh, 1 GPU draw call via mesh_instances) or 'nodes' (individual duplicated nodes)" },
                     "name_prefix": { "type": "string", "description": "Optional name prefix for created nodes in 'nodes' mode" }
                 },
                 "required": ["count"]

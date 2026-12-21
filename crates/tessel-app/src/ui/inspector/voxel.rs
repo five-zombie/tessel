@@ -857,7 +857,7 @@ pub(super) fn show_voxel_convert_to_lowpoly_section(
 ) {
     let Some(voxel_node_id) = scene.active_voxel_node() else {
         ui.label(
-            RichText::new("Select a Voxel Volume to convert to a Low-Poly mesh.")
+            RichText::new("Select a Voxel Volume to convert to a Poly mesh.")
                 .size(11.0)
                 .color(tokens::ON_SURFACE_VARIANT),
         );
@@ -964,10 +964,7 @@ pub(super) fn show_voxel_convert_to_lowpoly_section(
 
     ui.add_space(6.0);
     if ui
-        .button(format!(
-            "{} Convert to Low-Poly Mesh",
-            ToolIcon::ToMesh.glyph()
-        ))
+        .button(format!("{} Convert to Poly Mesh", ToolIcon::ToMesh.glyph()))
         .clicked()
     {
         if let Some(vol) = scene.voxel_volumes.get(&voxel_node_id) {
@@ -986,7 +983,7 @@ pub(super) fn show_voxel_convert_to_lowpoly_section(
                     name: "LowPoly Mesh".into(),
                     remesh: vox_cfg.remesh,
                 },
-                Command::SetMode(AppMode::LowPoly),
+                Command::SetMode(AppMode::Poly),
             ]),
         );
     }

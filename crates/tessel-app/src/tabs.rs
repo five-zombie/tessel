@@ -101,7 +101,7 @@ impl NewProjectKind {
         match mode {
             tessel_core::AppMode::Pixel => Some(Self::Pixel),
             tessel_core::AppMode::Voxel => Some(Self::Voxel),
-            tessel_core::AppMode::LowPoly => Some(Self::LowPoly),
+            tessel_core::AppMode::Poly => Some(Self::LowPoly),
             tessel_core::AppMode::Character => None,
         }
     }
@@ -156,7 +156,7 @@ impl NewProjectKind {
 }
 
 pub fn infer_canvas_origin(scene: &SceneState) -> NewProjectKind {
-    if scene.active_mode == tessel_core::AppMode::LowPoly {
+    if scene.active_mode == tessel_core::AppMode::Poly {
         return NewProjectKind::from_poly_entry_tier(scene.single_asset_type_file());
     }
     if let Some(kind) = NewProjectKind::from_app_mode(scene.active_mode) {
@@ -200,27 +200,27 @@ pub fn create_project_scene(kind: NewProjectKind) -> Result<(SceneState, History
             .map_err(|e| format!("Failed to initialize {} project: {e}", kind.label()))?,
         ]),
         NewProjectKind::LowPoly => build_standalone_project_init_command(
-            tessel_core::AppMode::LowPoly,
+            tessel_core::AppMode::Poly,
             Some(GroupTypeFile::LowPoly),
         )
         .map_err(|e| format!("Failed to initialize {} project: {e}", kind.label()))?,
         NewProjectKind::LowMidPoly => build_standalone_project_init_command(
-            tessel_core::AppMode::LowPoly,
+            tessel_core::AppMode::Poly,
             Some(GroupTypeFile::LowMidPoly),
         )
         .map_err(|e| format!("Failed to initialize {} project: {e}", kind.label()))?,
         NewProjectKind::MidPoly => build_standalone_project_init_command(
-            tessel_core::AppMode::LowPoly,
+            tessel_core::AppMode::Poly,
             Some(GroupTypeFile::MidPoly),
         )
         .map_err(|e| format!("Failed to initialize {} project: {e}", kind.label()))?,
         NewProjectKind::MidHighPoly => build_standalone_project_init_command(
-            tessel_core::AppMode::LowPoly,
+            tessel_core::AppMode::Poly,
             Some(GroupTypeFile::MidHighPoly),
         )
         .map_err(|e| format!("Failed to initialize {} project: {e}", kind.label()))?,
         NewProjectKind::TesselStudio => {
-            build_studio_project_init_command(tessel_core::AppMode::LowPoly)
+            build_studio_project_init_command(tessel_core::AppMode::Poly)
         }
     };
     history

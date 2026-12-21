@@ -403,7 +403,7 @@ impl CausalGraph {
             }
         }
 
-        // 3. `UsesMaterial` edges: LowPolyMesh faces, VoxelVolume voxels, PixelCanvas pixels.
+        // 3. `UsesMaterial` edges: PolyMesh faces, VoxelVolume voxels, PixelCanvas pixels.
         let register_material = |g: &mut Self, nid: NodeId, idx: PaletteIndex| {
             let mat_id = CausalEntityId::MaterialSlot(idx);
             if !g.contains_entity(&mat_id) {
@@ -541,7 +541,7 @@ impl CausalGraph {
         // Precompute world AABBs for visible geometry nodes once for `ProjectsOnto` and `Illuminates`.
         let mut geom_bounds: Vec<(NodeId, Vec3, Vec3)> = Vec::new();
         for (&nid, node) in &scene.nodes {
-            if !matches!(node.kind, NodeKind::LowPolyMesh | NodeKind::VoxelVolume) {
+            if !matches!(node.kind, NodeKind::PolyMesh | NodeKind::VoxelVolume) {
                 continue;
             }
             if !is_node_effectively_visible(scene, nid) {

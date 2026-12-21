@@ -170,12 +170,9 @@ pub(super) fn show_transform_section(
                 }
                 if scene.active_mode != AppMode::Character {
                     let kind_opt = scene.nodes.get(&node_id).map(|n| n.kind);
-                    if kind_opt == Some(tessel_core::NodeKind::LowPolyMesh) {
+                    if kind_opt == Some(tessel_core::NodeKind::PolyMesh) {
                         if let Some(mut skinned) = scene.character_rig.as_ref().map(|r| {
-                            r.should_skin_node_with_kind(
-                                node_id,
-                                tessel_core::NodeKind::LowPolyMesh,
-                            )
+                            r.should_skin_node_with_kind(node_id, tessel_core::NodeKind::PolyMesh)
                         }) {
                             if ui
                                 .checkbox(&mut skinned, "Skinned by Rig")
@@ -346,7 +343,7 @@ pub(super) fn show_transform_section(
                 );
             }
             if scene.active_mode != AppMode::Pixel {
-                if matches!(scene.active_mode, AppMode::LowPoly) {
+                if matches!(scene.active_mode, AppMode::Poly) {
                     ui.add_space(4.0);
                 }
                 show_selected_light_properties_section(ui, scene, history, node_id);
@@ -355,7 +352,7 @@ pub(super) fn show_transform_section(
         }
     }
 
-    if scene.active_mode == AppMode::LowPoly {
+    if scene.active_mode == AppMode::Poly {
         if let Some(node_id) = scene.active_lowpoly_node() {
             if let Some(mut mat) = scene.lowpoly_meshes.get(&node_id).map(|m| m.material) {
                 ui.horizontal(|ui| {
@@ -1205,7 +1202,7 @@ pub(super) fn show_array_and_scatter_section(
 ) {
     let Some(node_id) = scene.active_lowpoly_node() else {
         ui.label(
-            RichText::new("Select a Low-Poly mesh node to run Array or Scatter.")
+            RichText::new("Select a Poly mesh node to run Array or Scatter.")
                 .size(10.5)
                 .color(tokens::ON_SURFACE_VARIANT),
         );

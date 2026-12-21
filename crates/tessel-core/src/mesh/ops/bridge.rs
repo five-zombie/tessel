@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::mesh::face::Face;
-use crate::mesh::lowpoly::LowPolyMesh;
 use crate::mesh::npr::validate_mesh_topology;
+use crate::mesh::poly::PolyMesh;
 use crate::palette::PaletteIndex;
 
 /// Maximum bridge ring subdivisions for `EdgeLoop` mode (`D2a`).
@@ -155,7 +155,7 @@ impl MeshBridgeParams {
 /// Output mesh and topology metrics returned by [`bridge_meshes`] (`D2a`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeshBridgeResult {
-    pub mesh: LowPolyMesh,
+    pub mesh: PolyMesh,
     pub mode: MeshBridgeMode,
     pub bridge_faces_added: usize,
     pub loop_a_len: usize,
@@ -174,11 +174,11 @@ fn canon_edge(a: usize, b: usize) -> (usize, usize) {
     }
 }
 
-fn count_boundary_edges(mesh: &LowPolyMesh) -> usize {
+fn count_boundary_edges(mesh: &PolyMesh) -> usize {
     super::topology::count_mesh_boundary_edges(mesh)
 }
 
-fn transform_mesh_copy(mesh: &LowPolyMesh, rel: Mat4) -> Result<LowPolyMesh, CoreError> {
+fn transform_mesh_copy(mesh: &PolyMesh, rel: Mat4) -> Result<PolyMesh, CoreError> {
     if !rel.is_finite() {
         return Err(CoreError::OutOfBounds);
     }
@@ -202,7 +202,7 @@ fn transform_mesh_copy(mesh: &LowPolyMesh, rel: Mat4) -> Result<LowPolyMesh, Cor
 
 /// Extracts all closed open-boundary edge loops (`edge_count == 1`) from `mesh`.
 /// Each returned loop is ordered in the direction of its existing mesh half-edges.
-fn extract_boundary_loops(mesh: &LowPolyMesh) -> Vec<Vec<usize>> {
+fn extract_boundary_loops(mesh: &PolyMesh) -> Vec<Vec<usize>> {
     let mut edge_counts: BTreeMap<(usize, usize), u32> = BTreeMap::new();
     let mut directed_half_edges: Vec<(usize, usize)> = Vec::new();
     for face in &mesh.faces {
@@ -297,17 +297,14 @@ fn loop_normal(verts: &[Vec3], loop_ids: &[usize]) -> Vec3 {
     }
 }
 
-fn face_centroid_and_normal(mesh: &LowPolyMesh, fi: usize) -> Option<(Vec3, Vec3)> {
+fn face_centroid_and_normal(mesh: &PolyMesh, fi: usize) -> Option<(Vec3, Vec3)> {
     super::topology::face_centroid_and_normal(mesh, fi)
         .filter(|(_, nrm)| nrm.length_squared() > 1e-8)
 }
 
 /// Opens a facing cap on a closed mesh toward `target_center` and returns the newly opened boundary loop.
 /// Handles both polygon caps (cube face, cylinder cap) and polar triangle fans (UV sphere poles).
-fn open_facing_cap_on_closed_mesh(
-    mesh: &mut LowPolyMesh,
-    target_center: Vec3,
-) -> Option<Vec<usize>> {
+fn open_facing_cap_on_closed_mesh(mesh: &mut PolyMesh, target_center: Vec3) -> Option<Vec<usize>> {
     let (mn, mx) = mesh.bounds();
     let mesh_center = 0.5 * (mn + mx);
     let span = (mx - mn).length().max(1e-3);
@@ -392,7 +389,7 @@ fn open_facing_cap_on_closed_mesh(
     })
 }
 
-fn collect_directed_half_edges(mesh: &LowPolyMesh) -> BTreeSet<(usize, usize)> {
+fn collect_directed_half_edges(mesh: &PolyMesh) -> BTreeSet<(usize, usize)> {
     let mut set = BTreeSet::new();
     for f in &mesh.faces {
         let n = f.vertices.len();
@@ -496,7 +493,7 @@ fn align_loop_shift(verts: &[Vec3], loop_a: &[usize], loop_b: &mut [usize]) {
 
 /// Volume-preserving Taubin smoothing (`λ = 0.5, μ = -0.53`) on selected `mutable_verts` (or all vertices if `None`).
 fn apply_taubin_smoothing(
-    mesh: &mut LowPolyMesh,
+    mesh: &mut PolyMesh,
     mutable_verts: Option<&BTreeSet<usize>>,
     iterations: u32,
 ) {
@@ -617,8 +614,8 @@ fn emit_zipper_strip(
 }
 
 fn bridge_edge_loops_internal(
-    mesh_a: &LowPolyMesh,
-    other: Option<(&LowPolyMesh, Mat4)>,
+    mesh_a: &PolyMesh,
+    other: Option<(&PolyMesh, Mat4)>,
     params: &MeshBridgeParams,
 ) -> Result<MeshBridgeResult, CoreError> {
     let mut combined = mesh_a.clone();
@@ -991,7 +988,7 @@ struct SdfMeshBvh {
 }
 
 impl SdfMeshBvh {
-    fn from_mesh(mesh: &LowPolyMesh) -> Self {
+    fn from_mesh(mesh: &PolyMesh) -> Self {
         let mut tris = Vec::new();
         for f in &mesh.faces {
             if f.vertices.len() < 3 {
@@ -1298,8 +1295,8 @@ fn smin_union(a: f32, b: f32, k: f32) -> (f32, bool) {
 
 /// Local SDF Smooth-Min Union + Naive Surface Nets pure-quad remesh (`D2a`).
 fn bridge_voxel_remesh_internal(
-    mesh_a: &LowPolyMesh,
-    mesh_b: &LowPolyMesh,
+    mesh_a: &PolyMesh,
+    mesh_b: &PolyMesh,
     rel_b: Mat4,
     params: &MeshBridgeParams,
 ) -> Result<MeshBridgeResult, CoreError> {
@@ -1559,7 +1556,7 @@ fn bridge_voxel_remesh_internal(
     }
 
     let face_count = faces.len();
-    let mut out = LowPolyMesh {
+    let mut out = PolyMesh {
         vertices,
         faces,
         texture: mesh_a.texture.clone(),
@@ -1610,9 +1607,9 @@ fn bridge_voxel_remesh_internal(
 /// `EdgeLoop` quad/triangle collar stitching or `VoxelRemesh` local smooth-min SDF Surface Nets
 /// union (`D2a`).
 pub fn bridge_meshes(
-    mesh_a: &LowPolyMesh,
+    mesh_a: &PolyMesh,
     world_a: Mat4,
-    other: Option<(&LowPolyMesh, Mat4)>,
+    other: Option<(&PolyMesh, Mat4)>,
     params: &MeshBridgeParams,
 ) -> Result<MeshBridgeResult, CoreError> {
     params.validate()?;

@@ -664,7 +664,7 @@ mod tests {
         let mut scene = SceneState::new();
         let node_id = scene.allocate_node_id();
         // Boot mesh with bottom sole at y = -0.05 (below humanoid LeftFoot joint at y ~ 0.08).
-        let mut mesh = crate::mesh::LowPolyMesh::new();
+        let mut mesh = crate::mesh::PolyMesh::new();
         mesh.vertices = vec![
             Vec3::new(0.05, -0.05, -0.08),
             Vec3::new(0.17, -0.05, 0.12),
@@ -675,7 +675,7 @@ mod tests {
             crate::scene::SceneNode {
                 id: node_id,
                 name: "LeftBoot".into(),
-                kind: crate::scene::NodeKind::LowPolyMesh,
+                kind: crate::scene::NodeKind::PolyMesh,
                 visible: true,
                 parent: None,
                 transform: crate::scene::Transform::default(),
@@ -773,7 +773,7 @@ mod tests {
     fn skinned_bounds_cache_excludes_unrigged_nodes() {
         let mut scene = SceneState::new();
         let node_id = scene.allocate_node_id();
-        let mut mesh = crate::mesh::LowPolyMesh::new();
+        let mut mesh = crate::mesh::PolyMesh::new();
         mesh.vertices = vec![
             Vec3::new(0.0, -2.5, 0.0),
             Vec3::new(1.0, -2.5, 0.0),
@@ -784,7 +784,7 @@ mod tests {
             crate::scene::SceneNode {
                 id: node_id,
                 name: "TerrainFloor".into(),
-                kind: crate::scene::NodeKind::LowPolyMesh,
+                kind: crate::scene::NodeKind::PolyMesh,
                 visible: true,
                 parent: None,
                 transform: crate::scene::Transform::default(),

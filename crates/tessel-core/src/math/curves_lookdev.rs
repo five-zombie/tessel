@@ -9,7 +9,7 @@ use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::mesh::{Face, LowPolyMesh};
+use crate::mesh::{Face, PolyMesh};
 use crate::palette::PaletteIndex;
 use crate::scene::{quat_from_light_direction, SceneLight, SceneLightKind};
 
@@ -318,20 +318,20 @@ pub fn generate_phyllotaxis_points(
     Ok(out)
 }
 
-/// Sweeps a circular cross-section tube along `points` into a clean watertight `LowPolyMesh`.
+/// Sweeps a circular cross-section tube along `points` into a clean watertight `PolyMesh`.
 pub fn generate_curve_tube_mesh_from_points(
     points: &[Vec3],
     radius: f32,
     radial_sides: usize,
     material: PaletteIndex,
     cap_ends: bool,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if points.len() < 2 {
         return Err(CoreError::OutOfBounds);
     }
     let radius = ensure_finite_f32(radius)?.clamp(1e-4, 10.0);
     let sides = radial_sides.clamp(3, 24);
-    let mut mesh = LowPolyMesh::new();
+    let mut mesh = PolyMesh::new();
 
     // Parallel-transport framing for twist-free rings.
     let mut prev_tangent = (points[1] - points[0]).normalize_or_zero();
@@ -460,7 +460,7 @@ pub struct MeshCurvatureReport {
 ///
 /// Positive `mean_curvature` indicates convex ridges/corners (`convexity_mask` -> edge wear),
 /// while negative `mean_curvature` indicates concave valleys/crevices (`cavity_mask` -> dirt/AO).
-pub fn compute_mesh_mean_curvature(mesh: &LowPolyMesh) -> MeshCurvatureReport {
+pub fn compute_mesh_mean_curvature(mesh: &PolyMesh) -> MeshCurvatureReport {
     let n = mesh.vertices.len();
     if n == 0 {
         return MeshCurvatureReport {
@@ -604,7 +604,7 @@ pub struct MeshUvTexelReport {
 /// Evaluates UV Texel Density (`sqrt(A_uv / A_world) * tex_res`), Jacobian stretch distortion,
 /// flipped UVs, and `[0, 1]` bounds across all faces of `mesh`.
 pub fn analyze_mesh_uv_texel_density(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     texture_resolution: u32,
 ) -> MeshUvTexelReport {
     let tex_res = texture_resolution.clamp(16, 16384) as f32;

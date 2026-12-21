@@ -6,12 +6,12 @@ use serde::{Deserialize, Serialize};
 use tessel_core::{
     AnimationClip, AppMode, Bone, BoneConstraint, BoneGroup, BoneId, CameraBookmark, CharacterRig,
     ClipLayer, CollisionHull, DecalNode, EnvironmentSettings, FaceId, GroupPath, GroupTypeFile,
-    Keyframe, LightingSettings, LookDevPreset, LowPolyMesh, NodeId, NodeMaterialOverride,
-    NprLookParams, Palette, PaletteIndex, ParentSwitchKey, PixelCanvas, PixelTool,
-    PostProcessSettings, ReferenceImagePlane, RenderRefEntry, RigSocket, SceneLight, SceneNode,
-    SceneState, SculptBrushKind, SculptFalloff, SkinBinding, StickGizmoSettings,
-    StudioRenderConfig, SumieSettings, Symmetry2D, Symmetry3D, Transform, ViewRendererState,
-    ViewportShadingMode, VoxelTool, VoxelVolume,
+    Keyframe, LightingSettings, LookDevPreset, NodeId, NodeMaterialOverride, NprLookParams,
+    Palette, PaletteIndex, ParentSwitchKey, PixelCanvas, PixelTool, PolyMesh, PostProcessSettings,
+    ReferenceImagePlane, RenderRefEntry, RigSocket, SceneLight, SceneNode, SceneState,
+    SculptBrushKind, SculptFalloff, SkinBinding, StickGizmoSettings, StudioRenderConfig,
+    SumieSettings, Symmetry2D, Symmetry3D, Transform, ViewRendererState, ViewportShadingMode,
+    VoxelTool, VoxelVolume,
 };
 
 /// Maximum number of reference image planes retained when loading a bundle snapshot (`DP-01`).
@@ -272,7 +272,7 @@ pub struct BundleItemPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voxel_flipbook: Option<tessel_core::VoxelFlipbook>,
     #[serde(default)]
-    pub lowpoly_mesh: Option<Arc<LowPolyMesh>>,
+    pub lowpoly_mesh: Option<Arc<PolyMesh>>,
     #[serde(default)]
     pub scene_light: Option<SceneLight>,
     #[serde(default)]

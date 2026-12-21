@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-use crate::mesh::{LowPolyMesh, MeshTexture};
+use crate::mesh::{MeshTexture, PolyMesh};
 use crate::palette::Rgba8;
 use crate::scene::{is_node_effectively_visible, NodeId, SceneState};
 
@@ -160,7 +160,7 @@ pub struct PreflightReport {
 }
 
 /// One-command mesh cleanup: welds near-duplicate vertices and drops degenerate faces (`v5.8`).
-pub fn cleanup_mesh(mesh: &mut LowPolyMesh, weld_epsilon: f32) -> (usize, usize) {
+pub fn cleanup_mesh(mesh: &mut PolyMesh, weld_epsilon: f32) -> (usize, usize) {
     let before_verts = mesh.vertices.len();
     let eps = if weld_epsilon.is_finite() && weld_epsilon > 0.0 {
         weld_epsilon
@@ -247,7 +247,7 @@ pub fn pack_orm_texture(
 
 /// Evaluates a non-destructive `MeshModifier` stack over `base` without mutating `base` (`v5.9`).
 /// Enforces `ABSOLUTE_POLYGUARD_MAX_TRIANGLES` before geometry-expanding modifiers (`D05-01`).
-pub fn evaluate_modifier_stack(base: &LowPolyMesh, modifiers: &[MeshModifier]) -> LowPolyMesh {
+pub fn evaluate_modifier_stack(base: &PolyMesh, modifiers: &[MeshModifier]) -> PolyMesh {
     let max_tris = super::polyguard::ABSOLUTE_POLYGUARD_MAX_TRIANGLES;
     let mut out = base.clone();
     for m in modifiers {
@@ -498,7 +498,7 @@ pub fn preflight_check_scene_with_options(
                     }
                 }
                 unique_custom_material_keys.insert(mhash);
-                // Shared Arc<LowPolyMesh> instances + mesh_instances share one instanced draw call.
+                // Shared Arc<PolyMesh> instances + mesh_instances share one instanced draw call.
                 let arc_ptr = std::sync::Arc::as_ptr(mesh) as usize as u64;
                 unique_custom_draw_keys.insert(mhash ^ arc_ptr.rotate_left(17));
             }

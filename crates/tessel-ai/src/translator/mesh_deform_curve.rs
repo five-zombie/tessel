@@ -18,7 +18,7 @@ use tessel_core::math::{
 };
 use tessel_core::{
     check_generated_triangle_limit, scene_visible_world_bounds, Command, GroupPath, HistoryStack,
-    LowPolyMesh, NodeId, PaletteIndex, SceneState, Transform,
+    NodeId, PaletteIndex, PolyMesh, SceneState, Transform,
 };
 
 use super::guards::execute_node_creation;
@@ -412,7 +412,7 @@ pub(super) fn execute_create_math_curve(
             })?;
             // Build lightweight diamond/pyramid petals oriented radially by `pt.angle_rad` and
             // carrying valid `[0, 1]` UVs (`IM-30`).
-            let mut mesh = LowPolyMesh::new();
+            let mut mesh = PolyMesh::new();
             let tri_uv = vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
             let quad_uv = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
             for pt in &pts {

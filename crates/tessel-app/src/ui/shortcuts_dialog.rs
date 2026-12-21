@@ -181,10 +181,10 @@ const SECTIONS: &[ShortcutSection] = &[
         ],
     },
     ShortcutSection {
-        title: "Low-Poly Edit Mode (Sub-Element Editing)",
+        title: "Poly Edit Mode (Sub-Element Editing)",
         entries: &[
             ShortcutEntry {
-                keys: "Tab (Low-Poly Mode)",
+                keys: "Tab (Poly Mode)",
                 action: "Toggle between Object Mode and Edit Mode on selected mesh",
             },
             ShortcutEntry {
@@ -313,7 +313,7 @@ const SECTIONS: &[ShortcutSection] = &[
             },
             ShortcutEntry {
                 keys: "1 / 2 / 3 / 4",
-                action: "Switch mode: Pixel / Voxel / Low-Poly / Character",
+                action: "Switch mode: Pixel / Voxel / Poly / Character",
             },
             ShortcutEntry {
                 keys: "Cmd/Ctrl + Z",

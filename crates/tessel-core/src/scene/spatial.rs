@@ -12,7 +12,7 @@ use crate::scene::{
 };
 use crate::voxel::CHUNK_SIZE;
 
-/// World-space raycast hit against a 3D scene node (`LowPolyMesh` or `VoxelVolume`).
+/// World-space raycast hit against a 3D scene node (`PolyMesh` or `VoxelVolume`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SceneRayHit {
     pub node_id: NodeId,
@@ -130,7 +130,7 @@ pub fn scene_visible_world_bounds(scene: &SceneState) -> Option<(Vec3, Vec3)> {
     let mut wmax = Vec3::splat(f32::NEG_INFINITY);
     let mut any = false;
     for (&id, node) in &scene.nodes {
-        if !matches!(node.kind, NodeKind::LowPolyMesh | NodeKind::VoxelVolume) {
+        if !matches!(node.kind, NodeKind::PolyMesh | NodeKind::VoxelVolume) {
             continue;
         }
         if !is_node_effectively_visible(scene, id) {
@@ -146,7 +146,7 @@ pub fn scene_visible_world_bounds(scene: &SceneState) -> Option<(Vec3, Vec3)> {
 }
 
 /// Computes the world-space AABB `(min, max)` for `node_id` if its local `Transform` were
-/// replaced with `override_transform` (supports `LowPolyMesh`, `VoxelVolume`, and `Group` subtrees).
+/// replaced with `override_transform` (supports `PolyMesh`, `VoxelVolume`, and `Group` subtrees).
 pub fn node_world_bounds_with_override(
     scene: &SceneState,
     node_id: NodeId,
@@ -182,7 +182,7 @@ fn subtree_world_bounds_under(
     }
     let node = scene.nodes.get(&id)?;
     match node.kind {
-        NodeKind::LowPolyMesh => {
+        NodeKind::PolyMesh => {
             let mesh = scene.lowpoly_meshes.get(&id)?;
             if mesh.vertices.is_empty() {
                 return None;
@@ -292,7 +292,7 @@ fn accumulate_support_point(
         }
     };
     match node.kind {
-        NodeKind::LowPolyMesh => {
+        NodeKind::PolyMesh => {
             if let Some(mesh) = scene.lowpoly_meshes.get(&id) {
                 for &v in &mesh.vertices {
                     consider(world_mat.transform_point3(v));
@@ -968,7 +968,7 @@ mod tests {
             SceneNode {
                 id,
                 name: name.into(),
-                kind: NodeKind::LowPolyMesh,
+                kind: NodeKind::PolyMesh,
                 visible: true,
                 parent: None,
                 transform: Transform {

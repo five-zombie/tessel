@@ -9,7 +9,7 @@ use crate::character::{
 };
 use crate::error::CoreError;
 use crate::mesh::{
-    ops as mesh_ops, FaceId, LowPolyMesh, MeshMaterial, MeshPaintLayer, MeshTexture, PrimitiveKind,
+    ops as mesh_ops, FaceId, MeshMaterial, MeshPaintLayer, MeshTexture, PolyMesh, PrimitiveKind,
     UvProjection, DEFAULT_MESH_TEX_SIZE,
 };
 use crate::palette::{PaletteEntry, PaletteIndex, Rgba8};
@@ -47,7 +47,7 @@ pub(super) fn ensure_node_allows_morph_targets(
             return Err(CoreError::GroupTypeMismatch {
                 group_path,
                 expected: tier.to_string(),
-                kind: NodeKind::LowPolyMesh,
+                kind: NodeKind::PolyMesh,
             });
         }
     }
@@ -58,7 +58,7 @@ pub(super) fn ensure_mesh_within_poly_tier(
     tier: crate::scene::GroupTypeFile,
     group_path: &str,
     operation: &str,
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
 ) -> Result<(), CoreError> {
     let limit = tier.max_triangles_per_mesh();
     if limit == 0 {
@@ -86,7 +86,7 @@ pub(super) fn ensure_node_mesh_within_poly_tier(
     scene: &SceneState,
     node_id: NodeId,
     operation: &str,
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
 ) -> Result<(), CoreError> {
     if let Some((group_path, tier)) = owning_poly_tier(scene, node_id) {
         ensure_mesh_within_poly_tier(tier, &group_path, operation, mesh)?;

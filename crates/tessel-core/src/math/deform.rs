@@ -7,7 +7,7 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::mesh::{Face, LowPolyMesh};
+use crate::mesh::{Face, PolyMesh};
 use crate::palette::PaletteIndex;
 
 use super::nano::{ensure_finite_f32, ensure_finite_vec3, MATH_EPSILON};
@@ -196,11 +196,8 @@ pub fn deform_point_bend(
     ensure_finite_vec3(out)
 }
 
-/// Applies analytic `Bend` deformation to a cloned `LowPolyMesh`.
-pub fn deform_mesh_bend(
-    mesh: &LowPolyMesh,
-    params: &BendDeformParams,
-) -> Result<LowPolyMesh, CoreError> {
+/// Applies analytic `Bend` deformation to a cloned `PolyMesh`.
+pub fn deform_mesh_bend(mesh: &PolyMesh, params: &BendDeformParams) -> Result<PolyMesh, CoreError> {
     if mesh.vertices.is_empty() {
         return Ok(mesh.clone());
     }
@@ -245,11 +242,11 @@ pub fn deform_point_twist(
     ensure_finite_vec3(out)
 }
 
-/// Applies longitudinal `Twist` deformation to a cloned `LowPolyMesh`.
+/// Applies longitudinal `Twist` deformation to a cloned `PolyMesh`.
 pub fn deform_mesh_twist(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     params: &TwistDeformParams,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if mesh.vertices.is_empty() {
         return Ok(mesh.clone());
     }
@@ -297,11 +294,11 @@ pub fn deform_point_taper(
     ensure_finite_vec3(out)
 }
 
-/// Applies longitudinal `Taper` deformation to a cloned `LowPolyMesh`.
+/// Applies longitudinal `Taper` deformation to a cloned `PolyMesh`.
 pub fn deform_mesh_taper(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     params: &TaperDeformParams,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if mesh.vertices.is_empty() {
         return Ok(mesh.clone());
     }
@@ -474,11 +471,8 @@ impl FfdLattice3D {
     }
 }
 
-/// Applies a 3D FFD Bernstein lattice deformation to a cloned `LowPolyMesh`.
-pub fn deform_mesh_ffd(
-    mesh: &LowPolyMesh,
-    lattice: &FfdLattice3D,
-) -> Result<LowPolyMesh, CoreError> {
+/// Applies a 3D FFD Bernstein lattice deformation to a cloned `PolyMesh`.
+pub fn deform_mesh_ffd(mesh: &PolyMesh, lattice: &FfdLattice3D) -> Result<PolyMesh, CoreError> {
     if mesh.vertices.is_empty() {
         return Ok(mesh.clone());
     }
@@ -521,7 +515,7 @@ impl Default for ShellSolidifyParams {
 /// Result report of [`solidify_mesh_shell`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShellSolidifyResult {
-    pub mesh: LowPolyMesh,
+    pub mesh: PolyMesh,
     pub outer_face_count: usize,
     pub inner_face_count: usize,
     pub rim_face_count: usize,
@@ -530,7 +524,7 @@ pub struct ShellSolidifyResult {
 
 /// Computes angle-weighted vertex normals and miter-clamped per-vertex offset vectors for `mesh`.
 pub fn compute_angle_weighted_miter_offsets(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     miter_limit: f32,
 ) -> (Vec<Vec3>, usize) {
     let n_verts = mesh.vertices.len();
@@ -631,10 +625,10 @@ pub fn compute_angle_weighted_miter_offsets(
     (offsets, clamped_count)
 }
 
-/// Solidifies a `LowPolyMesh` into a uniform-wall-thickness shell using angle-weighted
+/// Solidifies a `PolyMesh` into a uniform-wall-thickness shell using angle-weighted
 /// miter-clamped vertex normals (`p_inner = p - t * n_miter`) and optional boundary rim bridging.
 pub fn solidify_mesh_shell(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     params: &ShellSolidifyParams,
 ) -> Result<ShellSolidifyResult, CoreError> {
     let thickness = ensure_finite_f32(params.thickness)?;

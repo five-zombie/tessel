@@ -139,7 +139,7 @@ pub(super) fn request_mode_switch(
     }
     if let Some(target_kind) = NewProjectKind::from_app_mode(target_mode) {
         let returning_to_origin_poly =
-            target_mode == tessel_core::AppMode::LowPoly && character_origin.is_poly();
+            target_mode == tessel_core::AppMode::Poly && character_origin.is_poly();
         let matches_origin = target_kind == *character_origin || returning_to_origin_poly;
         let must_start_new_project = is_canvas_mode(scene.active_mode) || !matches_origin;
         if must_start_new_project {
@@ -188,7 +188,7 @@ pub(super) type ImportMeshJobResult = Option<(
     TabId,
     u64,
     std::path::PathBuf,
-    Result<(String, tessel_core::LowPolyMesh), String>,
+    Result<(String, tessel_core::PolyMesh), String>,
 )>;
 pub(super) type ImportVoxJobResult = Option<(
     TabId,
@@ -319,7 +319,7 @@ pub(super) fn prepare_scene_for_bundle_save(scene: &mut SceneState, kind: tessel
         match scene.active_mode {
             tessel_core::AppMode::Pixel => GroupTypeFile::Pixel,
             tessel_core::AppMode::Voxel => GroupTypeFile::Voxel,
-            tessel_core::AppMode::LowPoly | tessel_core::AppMode::Character => {
+            tessel_core::AppMode::Poly | tessel_core::AppMode::Character => {
                 if active_poly_tier.is_poly() {
                     active_poly_tier
                 } else {

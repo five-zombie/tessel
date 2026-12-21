@@ -271,7 +271,7 @@ pub fn pick_viewport_light_or_decal_badge(
     best.map(|(_, _, nid)| nid)
 }
 
-/// Picks the closest visible `LowPolyMesh`, `VoxelVolume`, `SceneLight` (when `include_lights` is `true`), or `DecalNode` intersected by `(orig, dir)`.
+/// Picks the closest visible `PolyMesh`, `VoxelVolume`, `SceneLight` (when `include_lights` is `true`), or `DecalNode` intersected by `(orig, dir)`.
 pub fn pick_scene_node(
     scene: &SceneState,
     orig: glam::Vec3,

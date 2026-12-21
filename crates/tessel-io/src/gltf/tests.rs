@@ -1834,7 +1834,7 @@ fn c2b_glb_export_writes_safe_alpha_fallback_and_roundtrips_wrap_sss_and_dissolv
 fn d2b_billboard_glb_export_and_roundtrip_preserves_alpha_and_mode() {
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
-    scene.active_mode = tessel_core::AppMode::LowPoly;
+    scene.active_mode = tessel_core::AppMode::Poly;
     history
         .execute(
             &mut scene,
@@ -1874,7 +1874,7 @@ fn d2b_billboard_glb_export_and_roundtrip_preserves_alpha_and_mode() {
 fn d2d_gi_lightmap_and_vertex_gi_glb_export_roundtrip() {
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
-    scene.active_mode = tessel_core::AppMode::LowPoly;
+    scene.active_mode = tessel_core::AppMode::Poly;
     history
         .execute(
             &mut scene,
@@ -2060,7 +2060,7 @@ fn d3b_glb_export_preserves_palette_material_names_shared_mesh_instancing_lods_a
     }
     .apply(&mut scene)
     .unwrap();
-    // Also duplicate node (shared Arc<LowPolyMesh>) to confirm linked-node instancing shares the same glTF mesh.
+    // Also duplicate node (shared Arc<PolyMesh>) to confirm linked-node instancing shares the same glTF mesh.
     Command::DuplicateNode {
         node_id: pillar_id,
         name: Some("WallPillarLinked".into()),
@@ -2270,7 +2270,7 @@ fn ar4_1_glb_exports_orm_roughness_map_and_rebaked_lod_normals() {
         SceneNode {
             id: nid,
             name: "SmartStone".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform::default(),
@@ -2415,7 +2415,7 @@ fn d12_01_02_nan_morph_weight_sanitized_to_zero_and_empty_quantize_bounds() {
     .apply(&mut scene)
     .unwrap();
     let id = scene.selected_node.unwrap();
-    let mesh = tessel_core::LowPolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&id).unwrap());
+    let mesh = tessel_core::PolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&id).unwrap());
     let mut deltas = std::collections::BTreeMap::new();
     deltas.insert(0, glam::Vec3::new(0.0, 0.25, 0.0));
     let morph = tessel_core::MorphTarget {

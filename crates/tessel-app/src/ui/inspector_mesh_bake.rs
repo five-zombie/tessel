@@ -1285,7 +1285,7 @@ fn commit_generated_mesh_for_node(
     scene: &mut SceneState,
     node_id: NodeId,
     name: String,
-    mesh: tessel_core::LowPolyMesh,
+    mesh: tessel_core::PolyMesh,
     replace_existing: bool,
 ) {
     if replace_existing {
@@ -2154,7 +2154,7 @@ pub fn show_mesh_deformers_and_pipeline_section(
     );
     if other_meshes.is_empty() {
         ui.label(
-            RichText::new("Add a second Low-Poly mesh for Boolean / Bridge.")
+            RichText::new("Add a second Poly mesh for Boolean / Bridge.")
                 .size(10.0)
                 .color(tokens::ON_SURFACE_VARIANT),
         );

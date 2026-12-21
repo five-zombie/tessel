@@ -164,7 +164,7 @@ pub fn grouped_tool_definitions() -> Vec<Value> {
         ),
         thin_grouped_tool(
             "voxel",
-            "3D Voxel Volume sculpting, primitives, reading, slicing, volume ops, rig split, flipbook frames, SDF cutout, .vox I/O, and Low-Poly conversion.",
+            "3D Voxel Volume sculpting, primitives, reading, slicing, volume ops, rig split, flipbook frames, SDF cutout, .vox I/O, and Poly mesh conversion.",
             "Voxel volume operation (or 'describe').",
             true,
         ),

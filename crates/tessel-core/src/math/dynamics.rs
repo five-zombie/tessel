@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::character::{AnimationClip, Bone, BoneChannel, BoneId, Keyframe, KeyframeInterpolation};
 use crate::error::CoreError;
-use crate::mesh::LowPolyMesh;
+use crate::mesh::PolyMesh;
 use crate::palette::PaletteIndex;
 use crate::scene::{Transform, DEFAULT_GRAVITY_MPS2};
 
@@ -92,13 +92,13 @@ pub fn eval_foliage_sway_offset(
     dir * (w_pin * (primary + secondary))
 }
 
-/// Applies foliage wind sway to a cloned `LowPolyMesh` using normalized height `(y - y_min) / H`
+/// Applies foliage wind sway to a cloned `PolyMesh` using normalized height `(y - y_min) / H`
 /// as the base-to-tip pin weight `w_pin in [0, 1]`.
 pub fn apply_foliage_sway_to_mesh(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     time_s: f32,
     params: &FoliageWindParams,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     let time_s = ensure_finite_f32(time_s)?;
     ensure_finite_vec3(params.wind_dir)?;
     ensure_finite_f32(params.amp_primary)?;
@@ -498,13 +498,13 @@ pub fn step_verlet_rope(
     Ok(())
 }
 
-/// Builds a 6–8 sided Dynamic Swept Tube `LowPolyMesh` from live rope particle positions (`§2.10`).
+/// Builds a 6–8 sided Dynamic Swept Tube `PolyMesh` from live rope particle positions (`§2.10`).
 pub fn build_rope_swept_tube_mesh(
     positions: &[Vec3],
     radius: f32,
     radial_sides: usize,
     material: PaletteIndex,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     let sides = radial_sides.clamp(6, 12);
     generate_curve_tube_mesh_from_points(positions, radius, sides, material, true)
 }

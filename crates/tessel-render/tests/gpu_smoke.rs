@@ -5,7 +5,7 @@ static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use glam::Vec3;
 use tessel_core::{
-    AppMode, Face, LowPolyMesh, MeshTexture, NodeKind, PaletteIndex, PixelCanvas, PixelCoord,
+    AppMode, Face, MeshTexture, NodeKind, PaletteIndex, PixelCanvas, PixelCoord, PolyMesh,
     SceneNode, SceneState, Transform, ViewportShadingMode, VoxelCoord, VoxelVolume,
 };
 use tessel_render::{OrbitCamera, PixelCamera2D, ViewportRenderer};
@@ -106,13 +106,13 @@ fn smoke_nonfiltering_sampler_3d_pipelines_and_readback() {
         SceneNode {
             id: mesh_id,
             name: "SmokeMesh".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform::default(),
         },
     );
-    let mut mesh = LowPolyMesh::new();
+    let mut mesh = PolyMesh::new();
     mesh.vertices = vec![
         Vec3::new(-0.5, 0.0, 0.5),
         Vec3::new(0.5, 0.0, 0.5),
@@ -259,7 +259,7 @@ fn smoke_4x_msaa_and_npr_slots_pipeline_and_readback() {
     assert_eq!(viewport.sample_count(), 1);
 
     let mut scene = SceneState::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     scene.shading_mode = ViewportShadingMode::NprSumie;
     scene.npr_look.msaa_samples = 4;
 
@@ -269,7 +269,7 @@ fn smoke_4x_msaa_and_npr_slots_pipeline_and_readback() {
         SceneNode {
             id: mesh_id,
             name: "NprHead".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform::default(),
@@ -572,13 +572,13 @@ fn smoke_h3_glass_refraction_split_voxel_and_4x_msaa() {
             SceneNode {
                 id: mid,
                 name: name.into(),
-                kind: NodeKind::LowPolyMesh,
+                kind: NodeKind::PolyMesh,
                 visible: true,
                 parent: None,
                 transform: Transform::default(),
             },
         );
-        let mut mesh = LowPolyMesh::new();
+        let mut mesh = PolyMesh::new();
         mesh.vertices = vec![
             Vec3::new(-0.4, 0.0, z),
             Vec3::new(0.4, 0.0, z),
@@ -652,7 +652,7 @@ fn smoke_q1_large_scene_distance_grid_and_shadow() {
 
     let mut viewport = ViewportRenderer::new(&device, 64, 64);
     let mut scene = SceneState::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     tessel_core::Command::CreatePrimitiveMesh {
         name: "GiantMonolith".into(),
         kind: tessel_core::PrimitiveKind::Cube,
@@ -708,7 +708,7 @@ fn smoke_s3_dynamic_environment_lighting_grid_and_sumie() {
 
     let mut viewport = ViewportRenderer::new(&device, 64, 64);
     let mut scene = SceneState::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     tessel_core::Command::CreatePrimitiveMesh {
         name: "S3Cube".into(),
         kind: tessel_core::PrimitiveKind::Cube,
@@ -816,7 +816,7 @@ fn smoke_b3_draft_mode_grid_and_encoded_formats() {
 
     let mut viewport = ViewportRenderer::new(&device, 64, 64);
     let mut scene = SceneState::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     scene.post_process.bloom_enabled = true;
     tessel_core::Command::CreatePrimitiveMesh {
         name: "B3Box".into(),
@@ -1487,7 +1487,7 @@ fn x3_glass_shadow_softness_parity_and_composed_shaders_gpu_smoke() {
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
     history
-        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Poly))
         .unwrap();
 
     // Large refractive glass slab receiving a cast shadow from an opaque caster above.
@@ -1703,7 +1703,7 @@ fn smoke_b4_viewport_background_modes_3d_and_pixel_fallback() {
 
     let mut viewport = ViewportRenderer::new(&device, 64, 64);
     let mut scene = SceneState::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     scene.environment.show_grid = false;
     scene.environment.show_ground_shadow = false;
     scene.post_process.bloom_enabled = false;
@@ -1869,7 +1869,7 @@ fn smoke_c1a_ibl_and_hemisphere_lighting_3d() {
 
     let mut viewport = ViewportRenderer::new(&device, 64, 64);
     let mut scene = SceneState::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     let white_idx = PaletteIndex::new(1).unwrap();
     tessel_core::Command::SetPaletteEntry {
         index: white_idx,
@@ -2074,7 +2074,7 @@ fn smoke_c1b_multi_light_point_spot_rim_3d() {
 
     let mut viewport = ViewportRenderer::new(&device, 64, 64);
     let mut scene = SceneState::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
     scene.environment.background_color = [0.0, 0.0, 0.0];
     scene.environment.show_grid = false;
@@ -2355,7 +2355,7 @@ fn smoke_mf4b_structural_clay_bypasses_textures_shadow_glass_bloom() {
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
     history
-        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Poly))
         .unwrap();
 
     // 1. Bright-red textured low-poly cube centered in front of the camera.
@@ -2564,7 +2564,7 @@ fn smoke_mf4b_per_group_arena_and_gpu_model_matrix_zero_reupload_on_transform() 
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
     history
-        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Poly))
         .unwrap();
 
     // Register two distinct modular groups in `scene.render_refs` (`O1`).
@@ -2804,7 +2804,7 @@ fn smoke_mf4b_hardware_gpu_instancing_mesh_instances_and_shared_arc() {
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
     history
-        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Poly))
         .unwrap();
     scene.environment.show_grid = false;
     scene.environment.show_ground_shadow = false;
@@ -2868,10 +2868,10 @@ fn smoke_mf4b_hardware_gpu_instancing_mesh_instances_and_shared_arc() {
     );
     assert_eq!(viewport.last_instanced_count(), 64);
 
-    // Part B: 10 distinct SceneNodes sharing the exact same `Arc<LowPolyMesh>` also coalesce
+    // Part B: 10 distinct SceneNodes sharing the exact same `Arc<PolyMesh>` also coalesce
     // into 1 single hardware instanced draw call and triangulate the shared mesh only once!
     let mut shared_scene = SceneState::new();
-    shared_scene.active_mode = AppMode::LowPoly;
+    shared_scene.active_mode = AppMode::Poly;
     shared_scene.environment.show_grid = false;
     shared_scene.environment.show_ground_shadow = false;
     shared_scene.studio_render_config = tessel_core::StudioRenderConfig::studio_default();
@@ -2893,7 +2893,7 @@ fn smoke_mf4b_hardware_gpu_instancing_mesh_instances_and_shared_arc() {
             SceneNode {
                 id: nid,
                 name: format!("SharedPillar_{i}"),
-                kind: NodeKind::LowPolyMesh,
+                kind: NodeKind::PolyMesh,
                 visible: true,
                 parent: None,
                 transform: Transform {
@@ -2951,7 +2951,7 @@ fn smoke_mf4c_unified_culling_zone_portal_view_range_and_wall_occluder_vs_transp
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
     history
-        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Poly))
         .unwrap();
     scene.environment.show_grid = false;
     scene.environment.show_ground_shadow = false;
@@ -3219,7 +3219,7 @@ fn smoke_mf4c_near_mid_shadow_frustum_32_ref_rebuild_budget_and_config_isolation
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
     history
-        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Poly))
         .unwrap();
     scene.environment.show_grid = false;
     scene.environment.show_ground_shadow = false;
@@ -3651,7 +3651,7 @@ fn smoke_c1c_realtime_ssao_contact_shadows_draft_bypass_and_msaa_parity() {
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
     history
-        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Poly))
         .unwrap();
 
     // Neutral light-gray matte material so contact darkening is unambiguous.
@@ -3857,7 +3857,7 @@ fn smoke_c2b_wrap_sss_warm_shift_and_fresnel_noise_dissolve() {
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
     history
-        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Poly))
         .unwrap();
 
     let orb_idx = PaletteIndex::new(12).unwrap();
@@ -4048,7 +4048,7 @@ fn smoke_c2c_color_grading_split_toning_vignette_and_dof() {
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
     history
-        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Poly))
         .unwrap();
 
     // Vivid red foreground box at z = +2.5 (camera at z = +5.5 -> distance = 3.0m)
@@ -4360,7 +4360,7 @@ fn smoke_c2d_mipmaps_anisotropy_cubemap_and_planar_reflections() {
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
     history
-        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Poly))
         .unwrap();
 
     // 1. Grazing-angle checkerboard floor verifying mipmapping + 16x anisotropic filtering.
@@ -4658,7 +4658,7 @@ fn smoke_c2e_projected_decals_crack_moss_stain_zero_zfighting_and_msaa_parity() 
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
     history
-        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Poly))
         .unwrap();
     scene.environment.show_grid = false;
     scene.environment.show_ground_shadow = false;
@@ -4883,7 +4883,7 @@ fn smoke_c2f_static_draw_call_batching_reduces_draws_preserves_hierarchy_outline
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
     history
-        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Poly))
         .unwrap();
     scene.environment.show_grid = false;
     scene.environment.show_ground_shadow = false;
@@ -5100,7 +5100,7 @@ fn smoke_c3a_smart_material_noise_triplanar_patterns_and_pbr_presets() {
     let mut viewport = ViewportRenderer::new(&device, 128, 128);
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     scene.npr_look.msaa_samples = 1;
 
     let cam = OrbitCamera {
@@ -5324,7 +5324,7 @@ fn smoke_d1b_and_d1c_radial_array_scatter_instancing_and_auto_smooth_split_norma
     let mut viewport = ViewportRenderer::new(&device, 128, 128);
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     scene.environment.show_grid = false;
     scene.environment.show_ground_shadow = false;
     scene.studio_render_config = tessel_core::StudioRenderConfig::studio_default();
@@ -5501,7 +5501,7 @@ fn smoke_d2b_billboard_crossed_and_camera_facing_alpha_cards() {
     // A static XY quad disappears edge-on, whereas a camera-facing billboard stays full width!
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     scene.environment.show_grid = false;
     scene.environment.show_ground_shadow = false;
     scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
@@ -5574,7 +5574,7 @@ fn smoke_d2b_billboard_crossed_and_camera_facing_alpha_cards() {
     // 2. Crossed-plane alpha-masked foliage card renders lush interior with transparent corners.
     let mut foliage_scene = SceneState::new();
     let mut foliage_hist = tessel_core::HistoryStack::new();
-    foliage_scene.active_mode = AppMode::LowPoly;
+    foliage_scene.active_mode = AppMode::Poly;
     foliage_scene.environment.show_grid = false;
     foliage_scene.environment.show_ground_shadow = false;
     foliage_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
@@ -5645,7 +5645,7 @@ fn smoke_d2d_single_bounce_gi_lightmap_and_vertex_bounce_preview() {
 
     let mut scene = SceneState::new();
     let mut history = tessel_core::HistoryStack::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     scene.environment.show_grid = false;
     scene.environment.show_ground_shadow = false;
     scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
@@ -5670,7 +5670,7 @@ fn smoke_d2d_single_bounce_gi_lightmap_and_vertex_bounce_preview() {
         tessel_core::PaletteEntry::matte("RedBounceWall", tessel_core::Rgba8::rgb(245, 18, 18)),
     );
 
-    let mut floor = tessel_core::LowPolyMesh::new();
+    let mut floor = tessel_core::PolyMesh::new();
     floor.vertices = vec![
         Vec3::new(-1.0, 0.0, -1.0),
         Vec3::new(1.0, 0.0, -1.0),
@@ -5693,7 +5693,7 @@ fn smoke_d2d_single_bounce_gi_lightmap_and_vertex_bounce_preview() {
         .unwrap();
     let floor_id = scene.active_lowpoly_node().unwrap();
 
-    let mut red_wall = tessel_core::LowPolyMesh::new();
+    let mut red_wall = tessel_core::PolyMesh::new();
     red_wall.vertices = vec![
         Vec3::new(-1.5, 0.0, 1.05),
         Vec3::new(1.5, 0.0, 1.05),
@@ -5864,9 +5864,9 @@ fn smoke_d2d_single_bounce_gi_lightmap_and_vertex_bounce_preview() {
     );
 }
 
-fn make_smoke_cube_mesh(half: f32, pal_raw: u8) -> LowPolyMesh {
+fn make_smoke_cube_mesh(half: f32, pal_raw: u8) -> PolyMesh {
     let pal = PaletteIndex::new(pal_raw).unwrap();
-    let mut mesh = LowPolyMesh::new();
+    let mut mesh = PolyMesh::new();
     mesh.vertices = vec![
         Vec3::new(-half, 0.0, half),
         Vec3::new(half, 0.0, half),
@@ -5926,7 +5926,7 @@ fn smoke_ar3_1_indirect_multidraw_slab_compaction_gpu_skinning_and_cascade_shado
     let mut viewport = ViewportRenderer::new(&device, 128, 128);
     viewport.set_gpu_rebuild_budget(None);
     let mut scene = SceneState::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     scene.environment.show_grid = false;
     scene.environment.show_ground_shadow = false;
     scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
@@ -5955,7 +5955,7 @@ fn smoke_ar3_1_indirect_multidraw_slab_compaction_gpu_skinning_and_cascade_shado
             SceneNode {
                 id: nid,
                 name: name.to_string(),
-                kind: NodeKind::LowPolyMesh,
+                kind: NodeKind::PolyMesh,
                 visible: true,
                 parent: Some(gid),
                 transform: Transform {
@@ -6039,7 +6039,7 @@ fn smoke_ar3_1_indirect_multidraw_slab_compaction_gpu_skinning_and_cascade_shado
         SceneNode {
             id: rig_nid,
             name: "SkinnedChar".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform::default(),
@@ -6118,13 +6118,13 @@ fn smoke_ar3_1_indirect_multidraw_slab_compaction_gpu_skinning_and_cascade_shado
         SceneNode {
             id: floor_id,
             name: "CascadeFloor".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform::default(),
         },
     );
-    let mut floor = LowPolyMesh::new();
+    let mut floor = PolyMesh::new();
     floor.vertices = vec![
         Vec3::new(-22.0, 0.0, 22.0),
         Vec3::new(22.0, 0.0, 22.0),
@@ -6198,7 +6198,7 @@ fn smoke_ar3_2_ssao_halfres_cutout_ambient_split_dissolve_shadow_burn_edge_tilte
 
     // 1. Half-res SSAO bilateral upsample + Ambient/IBL-only split vs post-composite
     let mut scene = SceneState::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     scene.environment.show_grid = false;
     scene.environment.show_ground_shadow = false;
     scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
@@ -6224,13 +6224,13 @@ fn smoke_ar3_2_ssao_halfres_cutout_ambient_split_dissolve_shadow_burn_edge_tilte
         SceneNode {
             id: corner_id,
             name: "Corner".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform::default(),
         },
     );
-    let mut corner = LowPolyMesh::new();
+    let mut corner = PolyMesh::new();
     corner.vertices = vec![
         // Floor y=0
         Vec3::new(-3.0, 0.0, 3.0),
@@ -6306,13 +6306,13 @@ fn smoke_ar3_2_ssao_halfres_cutout_ambient_split_dissolve_shadow_burn_edge_tilte
         SceneNode {
             id: cutout_id,
             name: "TransparentCutoutCard".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform::default(),
         },
     );
-    let mut card = LowPolyMesh::new();
+    let mut card = PolyMesh::new();
     card.vertices = vec![
         Vec3::new(-1.5, 0.05, 0.1),
         Vec3::new(1.5, 0.05, 0.1),
@@ -6346,7 +6346,7 @@ fn smoke_ar3_2_ssao_halfres_cutout_ambient_split_dissolve_shadow_burn_edge_tilte
 
     // 3. Noise Dissolve Shadow Perforation + Emissive Burn-Edge VFX
     let mut dis_scene = SceneState::new();
-    dis_scene.active_mode = AppMode::LowPoly;
+    dis_scene.active_mode = AppMode::Poly;
     dis_scene.environment.show_grid = false;
     dis_scene.environment.show_ground_shadow = false;
     dis_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
@@ -6374,13 +6374,13 @@ fn smoke_ar3_2_ssao_halfres_cutout_ambient_split_dissolve_shadow_burn_edge_tilte
         SceneNode {
             id: fl_id,
             name: "ShadowFloor".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform::default(),
         },
     );
-    let mut fl = LowPolyMesh::new();
+    let mut fl = PolyMesh::new();
     fl.vertices = vec![
         Vec3::new(-4.0, 0.0, 4.0),
         Vec3::new(4.0, 0.0, 4.0),
@@ -6402,14 +6402,14 @@ fn smoke_ar3_2_ssao_halfres_cutout_ambient_split_dissolve_shadow_burn_edge_tilte
         SceneNode {
             id: blocker_id,
             name: "DissolveBlocker".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform::default(),
         },
     );
     let make_blocker = |thresh: f32, edge_intensity: f32| {
-        let mut m = LowPolyMesh::new();
+        let mut m = PolyMesh::new();
         m.vertices = vec![
             Vec3::new(-2.0, 1.8, 2.0),
             Vec3::new(2.0, 1.8, 2.0),
@@ -6490,7 +6490,7 @@ fn smoke_ar3_2_ssao_halfres_cutout_ambient_split_dissolve_shadow_burn_edge_tilte
 
     // 4. Tilted Arbitrary-Plane Planar Reflection + Multi-Mip Roughness Blur
     let mut refl_scene = SceneState::new();
-    refl_scene.active_mode = AppMode::LowPoly;
+    refl_scene.active_mode = AppMode::Poly;
     refl_scene.environment.show_grid = false;
     refl_scene.environment.show_ground_shadow = false;
     refl_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
@@ -6518,13 +6518,13 @@ fn smoke_ar3_2_ssao_halfres_cutout_ambient_split_dissolve_shadow_burn_edge_tilte
         SceneNode {
             id: ramp_id,
             name: "TiltedMirror".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform::default(),
         },
     );
-    let mut ramp = LowPolyMesh::new();
+    let mut ramp = PolyMesh::new();
     ramp.vertices = vec![
         Vec3::new(-3.0, -2.0, 2.0),
         Vec3::new(3.0, -2.0, 2.0),
@@ -6550,7 +6550,7 @@ fn smoke_ar3_2_ssao_halfres_cutout_ambient_split_dissolve_shadow_burn_edge_tilte
         SceneNode {
             id: red_id,
             name: "ReflectedRedCube".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform {
@@ -6708,7 +6708,7 @@ fn smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_
 
     // 1. Custom Decal Texture Upload (`Command::SetDecalTexture`) + Normal-Map Blending (`DecalPass`).
     let mut decal_scene = SceneState::new();
-    decal_scene.active_mode = AppMode::LowPoly;
+    decal_scene.active_mode = AppMode::Poly;
     decal_scene.environment.show_grid = false;
     decal_scene.environment.show_ground_shadow = false;
     decal_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
@@ -6739,7 +6739,7 @@ fn smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_
         SceneNode {
             id: wall_id,
             name: "Wall".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform::default(),
@@ -6847,7 +6847,7 @@ fn smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_
     // 2. Local-Space Triplanar Mapping (`triplanar_local_space = true`): translating mesh + camera
     // identically must produce zero texture swimming (pixel-identical surface pattern).
     let mut tri_scene = SceneState::new();
-    tri_scene.active_mode = AppMode::LowPoly;
+    tri_scene.active_mode = AppMode::Poly;
     tri_scene.environment.show_grid = false;
     tri_scene.environment.show_ground_shadow = false;
     tri_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
@@ -6884,7 +6884,7 @@ fn smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_
         SceneNode {
             id: tri_id,
             name: "TriCube".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform::default(),
@@ -6924,7 +6924,7 @@ fn smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_
 
     // 3. Live Non-Destructive Modifier Stack Preview (`MeshModifier::Mirror` before `ApplyMeshModifiers`).
     let mut mod_scene = SceneState::new();
-    mod_scene.active_mode = AppMode::LowPoly;
+    mod_scene.active_mode = AppMode::Poly;
     mod_scene.environment.show_grid = false;
     mod_scene.environment.show_ground_shadow = false;
     mod_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
@@ -6949,7 +6949,7 @@ fn smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_
         SceneNode {
             id: mod_id,
             name: "HalfModel".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform::default(),
@@ -6990,7 +6990,7 @@ fn smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_
 
     // 4. HDR RGBM -> `Rgba16Float` Lightmap preserving irradiance > 1.0 without LDR clamping.
     let mut lm_scene = SceneState::new();
-    lm_scene.active_mode = AppMode::LowPoly;
+    lm_scene.active_mode = AppMode::Poly;
     lm_scene.environment.show_grid = false;
     lm_scene.environment.show_ground_shadow = false;
     lm_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
@@ -7019,7 +7019,7 @@ fn smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_
         SceneNode {
             id: lm_id,
             name: "LightmapCube".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform::default(),
@@ -7040,7 +7040,7 @@ fn smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_
     for _ in 0..16 {
         hdr_rgba.extend_from_slice(&hdr_px);
     }
-    let lm_mut = LowPolyMesh::cow_mut(lm_scene.lowpoly_meshes.get_mut(&lm_id).unwrap());
+    let lm_mut = PolyMesh::cow_mut(lm_scene.lowpoly_meshes.get_mut(&lm_id).unwrap());
     lm_mut.lightmap = Some(MeshTexture {
         width: 4,
         height: 4,
@@ -7058,7 +7058,7 @@ fn smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_
 
     // 5. AR4.2 Per-instance GPU `InstanceRaw::inst_color_tint` via `SceneState::mesh_instance_tints`.
     let mut tint_scene = SceneState::new();
-    tint_scene.active_mode = AppMode::LowPoly;
+    tint_scene.active_mode = AppMode::Poly;
     tint_scene.environment.show_grid = false;
     tint_scene.environment.show_ground_shadow = false;
     tint_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
@@ -7078,7 +7078,7 @@ fn smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_
         SceneNode {
             id: inst_id,
             name: "MasterCube".into(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: Transform {

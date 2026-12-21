@@ -5,7 +5,7 @@ use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::mesh::{check_generated_triangle_limit, Face, LowPolyMesh, MeshBvh};
+use crate::mesh::{check_generated_triangle_limit, Face, MeshBvh, PolyMesh};
 use crate::palette::PaletteIndex;
 
 use super::nano::{ensure_finite_f32, ensure_finite_vec3, MATH_EPSILON};
@@ -121,7 +121,7 @@ pub struct SurfaceAttachment {
 /// Output summary & generated mesh for surface relief features (`§2.1`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceReliefResult {
-    pub mesh: LowPolyMesh,
+    pub mesh: PolyMesh,
     pub branch_count: usize,
     pub point_count: usize,
 }
@@ -226,9 +226,9 @@ fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     a + ab * v + ac * w
 }
 
-/// Projects `query` onto the closest surface point and outward normal on `host` (`LowPolyMesh`).
+/// Projects `query` onto the closest surface point and outward normal on `host` (`PolyMesh`).
 /// Uses BVH branch-and-bound pruning for larger meshes (`IM-12`).
-pub fn closest_point_on_mesh(host: &LowPolyMesh, query: Vec3) -> Option<(Vec3, Vec3)> {
+pub fn closest_point_on_mesh(host: &PolyMesh, query: Vec3) -> Option<(Vec3, Vec3)> {
     if host.faces.len() > 24 {
         return MeshBvh::from_mesh(host).closest_point(query);
     }
@@ -267,7 +267,7 @@ pub fn closest_point_on_mesh(host: &LowPolyMesh, query: Vec3) -> Option<(Vec3, V
 /// Crawls branching roots/vines/veins over `host` (or a planar fallback surface when `host` is
 /// `None`) using tangent projection + closest-point re-projection + Murray's Law branching (`§2.1`).
 pub fn crawl_surface_branches(
-    host: Option<&LowPolyMesh>,
+    host: Option<&PolyMesh>,
     params: &CreepingRootParams,
 ) -> Result<Vec<SurfaceReliefBranch>, CoreError> {
     ensure_finite_vec3(params.start_point)?;
@@ -554,10 +554,10 @@ fn append_swept_relief_tube(
     }
 }
 
-/// Generates a branching Low/Mid-Poly creeping-roots / veins [`LowPolyMesh`] crawling over `host`
+/// Generates a branching Low/Mid-Poly creeping-roots / veins [`PolyMesh`] crawling over `host`
 /// (`§2.1`).
 pub fn generate_creeping_roots_mesh(
-    host: Option<&LowPolyMesh>,
+    host: Option<&PolyMesh>,
     params: &CreepingRootParams,
 ) -> Result<SurfaceReliefResult, CoreError> {
     let branches = crawl_surface_branches(host, params)?;
@@ -583,7 +583,7 @@ pub fn generate_creeping_roots_mesh(
         );
     }
 
-    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    let mut mesh = PolyMesh::from_geometry(vertices, faces);
     mesh.smooth_shading = true;
     mesh.auto_smooth_angle_deg = Some(60.0);
     Ok(SurfaceReliefResult {
@@ -596,7 +596,7 @@ pub fn generate_creeping_roots_mesh(
 /// Generates branching raised surface veins whose arch cross-section is shaped by
 /// [`eval_vein_profile`] (`Cosine` or `Semicircle`) (`§2.1` / `IM-12`).
 pub fn generate_surface_veins_mesh(
-    host: Option<&LowPolyMesh>,
+    host: Option<&PolyMesh>,
     params: &CreepingRootParams,
     profile: VeinProfileKind,
 ) -> Result<SurfaceReliefResult, CoreError> {
@@ -623,7 +623,7 @@ pub fn generate_surface_veins_mesh(
         );
     }
 
-    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    let mut mesh = PolyMesh::from_geometry(vertices, faces);
     mesh.smooth_shading = true;
     mesh.auto_smooth_angle_deg = Some(60.0);
     Ok(SurfaceReliefResult {
@@ -709,7 +709,7 @@ pub fn generate_weld_seam_mesh(params: &WeldSeamParams) -> Result<SurfaceReliefR
         params.material,
     );
 
-    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    let mut mesh = PolyMesh::from_geometry(vertices, faces);
     mesh.smooth_shading = true;
     mesh.auto_smooth_angle_deg = Some(60.0);
     Ok(SurfaceReliefResult {
@@ -771,10 +771,10 @@ pub fn scatter_surface_rivets_poisson(
 /// Applies raised height emboss `+H * mask(u, v)` along vertex normals of `mesh` (returning a new mesh,
 /// `§2.1`).
 pub fn apply_height_emboss_to_mesh<F>(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     max_height: f32,
     mask_fn: F,
-) -> Result<LowPolyMesh, CoreError>
+) -> Result<PolyMesh, CoreError>
 where
     F: Fn(Vec2) -> f32,
 {

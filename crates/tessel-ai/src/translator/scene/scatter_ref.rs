@@ -215,7 +215,7 @@ pub(super) fn execute(
             }
             if mode == "instances" && !scene.lowpoly_meshes.contains_key(&node_id) {
                 return Err(AiError::InvalidArguments(
-                    "'instances' mode requires a LowPolyMesh source node; use mode='nodes' for other node kinds"
+                    "'instances' mode requires a PolyMesh source node; use mode='nodes' for other node kinds"
                         .into(),
                 ));
             }

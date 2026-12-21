@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-/// Nano-Unit: Index into `LowPolyMesh::vertices`.
+/// Nano-Unit: Index into `PolyMesh::vertices`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct VertexId(pub usize);
 
-/// Nano-Unit: Canonical undirected mesh edge `(min(a, b), max(a, b))` indexing `LowPolyMesh::vertices` (`UX3`).
+/// Nano-Unit: Canonical undirected mesh edge `(min(a, b), max(a, b))` indexing `PolyMesh::vertices` (`UX3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EdgeId(pub usize, pub usize);
 
@@ -24,7 +24,7 @@ impl EdgeId {
     }
 }
 
-/// Nano-Unit: Index into `LowPolyMesh::faces`.
+/// Nano-Unit: Index into `PolyMesh::faces`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FaceId(pub usize);
 

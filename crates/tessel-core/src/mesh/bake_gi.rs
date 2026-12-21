@@ -16,7 +16,7 @@ use super::bake::{
     collect_initial_frontier, edge_fn, fibonacci_cosine_hemisphere, float_to_u8, ray_aabb_hit,
     rgb_to_texture, tangent_basis, BakeMapKind, BakeParams, DILATION_OFFSETS,
 };
-use super::lowpoly::LowPolyMesh;
+use super::poly::PolyMesh;
 use super::polyguard::{evaluate_texture_bake_guard, ABSOLUTE_POLYGUARD_MAX_TRIANGLES};
 use super::texture::{MeshTexture, MAX_MESH_TEX_SIZE};
 
@@ -928,11 +928,11 @@ impl<'a> GiLightingContext<'a> {
     }
 }
 
-/// Pushes a `LowPolyMesh` instance's world-space triangles into `tris`, returning the starting
+/// Pushes a `PolyMesh` instance's world-space triangles into `tris`, returning the starting
 /// `tri_uid` for target-mesh triangles.
 #[allow(clippy::too_many_arguments)]
 fn append_lowpoly_to_gi_tris<'a>(
-    mesh: &'a LowPolyMesh,
+    mesh: &'a PolyMesh,
     world_mat: Mat4,
     palette: &Palette,
     node_tint: Vec3,
@@ -1244,7 +1244,7 @@ fn dilate_hdr_linear(buf: &mut [Vec3], covered: &[bool], res: u32, passes: u32) 
 /// Evaluates Single-Bounce GI Lightmap and/or Vertex Bounce GI for `mesh` in standalone mode
 /// (self-shadowing + self-bounce using default studio lighting & palette).
 pub(crate) fn bake_single_bounce_gi_standalone(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     params: &BakeParams,
     gi_params: &GiBakeParams,
 ) -> Result<GiBakeOutput, CoreError> {
@@ -1413,7 +1413,7 @@ pub(crate) fn bake_single_bounce_gi_in_scene(
 
 #[allow(clippy::too_many_arguments)]
 fn bake_gi_core<'a>(
-    target_mesh: &'a LowPolyMesh,
+    target_mesh: &'a PolyMesh,
     target_world_mat: Mat4,
     target_start_uid: usize,
     tris: Vec<GiTri>,
@@ -1804,7 +1804,7 @@ mod tests {
         );
 
         // White horizontal floor at y=0, x in [-1, 1], z in [-1, 1]
-        let mut floor = LowPolyMesh::new();
+        let mut floor = PolyMesh::new();
         floor.vertices = vec![
             Vec3::new(-1.0, 0.0, -1.0),
             Vec3::new(1.0, 0.0, -1.0),
@@ -1826,7 +1826,7 @@ mod tests {
 
         // Tall bright-red vertical wall on +Z facing -Z so sunlight from -Z hits it directly
         // and bounces red light back onto the white floor!
-        let mut red_wall = LowPolyMesh::new();
+        let mut red_wall = PolyMesh::new();
         red_wall.vertices = vec![
             Vec3::new(-1.5, 0.0, 0.8),
             Vec3::new(1.5, 0.0, 0.8),
@@ -2068,7 +2068,7 @@ mod tests {
             crate::scene::SceneNode {
                 id: floor_id,
                 name: "Floor".into(),
-                kind: crate::scene::NodeKind::LowPolyMesh,
+                kind: crate::scene::NodeKind::PolyMesh,
                 visible: true,
                 parent: None,
                 transform: crate::scene::Transform::default(),
@@ -2129,14 +2129,14 @@ mod tests {
             crate::palette::PaletteEntry::matte("Red", crate::palette::Rgba8::rgb(240, 40, 40)),
         );
 
-        let add_lp = |sc: &mut SceneState, name: &str, mesh: LowPolyMesh, pos: Vec3| -> NodeId {
+        let add_lp = |sc: &mut SceneState, name: &str, mesh: PolyMesh, pos: Vec3| -> NodeId {
             let id = sc.allocate_node_id();
             sc.nodes.insert(
                 id,
                 crate::scene::SceneNode {
                     id,
                     name: name.into(),
-                    kind: crate::scene::NodeKind::LowPolyMesh,
+                    kind: crate::scene::NodeKind::PolyMesh,
                     visible: true,
                     parent: None,
                     transform: crate::scene::Transform {
@@ -2290,7 +2290,7 @@ mod tests {
             crate::scene::SceneNode {
                 id: mesh_id,
                 name: "Box".into(),
-                kind: crate::scene::NodeKind::LowPolyMesh,
+                kind: crate::scene::NodeKind::PolyMesh,
                 visible: true,
                 parent: None,
                 transform: crate::scene::Transform::default(),

@@ -5,7 +5,7 @@
 //! buffers during `ViewportRenderer::sync_scene`, without modifying user `SceneNode` hierarchy
 //! or glTF export output.
 
-use tessel_core::{AlphaMode, LowPolyMesh, MeshMaterial, MeshTexture, NodeMaterialOverride};
+use tessel_core::{AlphaMode, MeshMaterial, MeshTexture, NodeMaterialOverride, PolyMesh};
 
 use crate::arena::GroupArenaKey;
 use crate::vertex::{pack_vec3_scalar_snorm8, unpack_snorm8, StudioVertex3D};
@@ -157,9 +157,9 @@ fn hash_optional_mesh_texture(mut h: u64, slot_tag: u8, tex: Option<&MeshTexture
     h
 }
 
-/// Computes a content fingerprint over all 6 optional texture slots of a [`LowPolyMesh`].
+/// Computes a content fingerprint over all 6 optional texture slots of a [`PolyMesh`].
 /// Fast O(1) when the mesh has no custom texture maps.
-pub(crate) fn hash_mesh_texture_set(mesh: &LowPolyMesh) -> u64 {
+pub(crate) fn hash_mesh_texture_set(mesh: &PolyMesh) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     h = hash_optional_mesh_texture(h, 1, mesh.texture.as_ref());
     h = hash_optional_mesh_texture(h, 2, mesh.normal_map.as_ref());

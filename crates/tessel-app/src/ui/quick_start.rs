@@ -549,7 +549,7 @@ pub fn show_about_dialog(ctx: &egui::Context, open: &mut bool) {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "AI-first cross-platform desktop studio built in Pure Rust (wgpu, winit, egui) for Pixel, Voxel, Low-Poly, and Character assets with glTF 2.0 (.glb) export and MCP integration.",
+                    "AI-first cross-platform desktop studio built in Pure Rust (wgpu, winit, egui) for Pixel, Voxel, Poly, and Character assets with glTF 2.0 (.glb) export and MCP integration.",
                 )
                 .size(11.5)
                 .color(tokens::ON_SURFACE),
@@ -575,7 +575,7 @@ mod tests {
         let expected = [
             (BuiltinExample::PixelRoninFox, AppMode::Pixel),
             (BuiltinExample::VoxelRamenTortoise, AppMode::Voxel),
-            (BuiltinExample::LowPolySkyShrine, AppMode::LowPoly),
+            (BuiltinExample::LowPolySkyShrine, AppMode::Poly),
             (BuiltinExample::CharacterRoninIaijutsu, AppMode::Character),
         ];
         for (example, expected_mode) in expected {

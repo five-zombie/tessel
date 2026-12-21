@@ -919,7 +919,7 @@ pub fn show_ux4_dialogs(ctx: &egui::Context, scene: &mut SceneState, history: &m
                     }
                 } else {
                     ui.label(
-                        egui::RichText::new("Select a Low-Poly mesh first.")
+                        egui::RichText::new("Select a Poly mesh first.")
                             .size(11.0)
                             .color(theme::tokens::ERROR),
                     );

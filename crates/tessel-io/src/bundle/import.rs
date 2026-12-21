@@ -365,10 +365,7 @@ fn infer_standalone_existing_type_file(scene: &SceneState) -> Option<GroupTypeFi
             .values()
             .any(|n| n.kind == NodeKind::VoxelVolume);
     let has_mesh = !scene.lowpoly_meshes.is_empty()
-        || scene
-            .nodes
-            .values()
-            .any(|n| n.kind == NodeKind::LowPolyMesh);
+        || scene.nodes.values().any(|n| n.kind == NodeKind::PolyMesh);
     match (has_pixel, has_voxel, has_mesh) {
         (true, false, false) => Some(GroupTypeFile::Pixel),
         (false, true, false) => Some(GroupTypeFile::Voxel),
@@ -709,7 +706,7 @@ pub fn prepare_module_import(
                 part_nodes.push(PrefabSubtreeNode {
                     local_id: (idx as u64) + 1,
                     name: part.name,
-                    kind: NodeKind::LowPolyMesh,
+                    kind: NodeKind::PolyMesh,
                     visible: true,
                     parent_local_id: None,
                     transform: part.transform,
@@ -755,7 +752,7 @@ pub fn prepare_module_import(
                 part_nodes.push(PrefabSubtreeNode {
                     local_id: (idx as u64) + 1,
                     name: sanitize_node_label(&label, &format!("ObjPart_{idx}")),
-                    kind: NodeKind::LowPolyMesh,
+                    kind: NodeKind::PolyMesh,
                     visible: true,
                     parent_local_id: None,
                     transform: Transform::default(),

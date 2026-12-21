@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use glam::{Vec2, Vec3};
 
-use super::lowpoly::LowPolyMesh;
+use super::poly::PolyMesh;
 use super::texture::box_atlas_uv;
 
 /// Summary returned by [`normalize_texel_density`].
@@ -22,7 +22,7 @@ pub fn canonical_edge(a: usize, b: usize) -> (usize, usize) {
     }
 }
 
-fn face_normal(mesh: &LowPolyMesh, fi: usize) -> Vec3 {
+fn face_normal(mesh: &PolyMesh, fi: usize) -> Vec3 {
     let face = &mesh.faces[fi];
     if face.vertices.len() < 3 {
         return Vec3::Y;
@@ -43,7 +43,7 @@ fn face_normal(mesh: &LowPolyMesh, fi: usize) -> Vec3 {
 }
 
 /// Collects face-connected UV islands separated by `mesh.uv_seams` (and optionally UV discontinuities).
-fn collect_uv_islands(mesh: &LowPolyMesh, respect_uv_splits: bool) -> Vec<Vec<usize>> {
+fn collect_uv_islands(mesh: &PolyMesh, respect_uv_splits: bool) -> Vec<Vec<usize>> {
     let seam_set: BTreeSet<(usize, usize)> = mesh
         .uv_seams
         .iter()
@@ -132,7 +132,7 @@ fn collect_uv_islands(mesh: &LowPolyMesh, respect_uv_splits: bool) -> Vec<Vec<us
     islands
 }
 
-fn ensure_face_uvs(mesh: &mut LowPolyMesh) {
+fn ensure_face_uvs(mesh: &mut PolyMesh) {
     let (bmin, bmax) = mesh.bounds();
     for fi in 0..mesh.faces.len() {
         if mesh.faces[fi].uvs.len() == mesh.faces[fi].vertices.len() {
@@ -149,7 +149,7 @@ fn ensure_face_uvs(mesh: &mut LowPolyMesh) {
     }
 }
 
-fn face_area_3d(mesh: &LowPolyMesh, fi: usize) -> f32 {
+fn face_area_3d(mesh: &PolyMesh, fi: usize) -> f32 {
     let face = &mesh.faces[fi];
     if face.vertices.len() < 3 {
         return 0.0;
@@ -170,7 +170,7 @@ fn face_area_3d(mesh: &LowPolyMesh, fi: usize) -> f32 {
     area
 }
 
-fn face_area_uv(mesh: &LowPolyMesh, fi: usize) -> f32 {
+fn face_area_uv(mesh: &PolyMesh, fi: usize) -> f32 {
     let uvs = &mesh.faces[fi].uvs;
     if uvs.len() < 3 {
         return 0.0;
@@ -187,11 +187,7 @@ fn face_area_uv(mesh: &LowPolyMesh, fi: usize) -> f32 {
 
 /// Packs UV islands cleanly into `[0, 1] x [0, 1]` using a deterministic shelf packer
 /// while preserving relative island scales (uniformly scaling down only if needed to fit).
-fn pack_islands_into_unit_square(
-    mesh: &mut LowPolyMesh,
-    islands: &[Vec<usize>],
-    padding: f32,
-) -> f32 {
+fn pack_islands_into_unit_square(mesh: &mut PolyMesh, islands: &[Vec<usize>], padding: f32) -> f32 {
     if islands.is_empty() {
         return 1.0;
     }
@@ -278,7 +274,7 @@ fn pack_islands_into_unit_square(
 
 /// Unwraps UV islands cut along `mesh.uv_seams` using per-island conformal tangent-plane
 /// projection and deterministic shelf packing into `[0, 1] x [0, 1]` (`M1`).
-pub fn unwrap_with_uv_seams(mesh: &mut LowPolyMesh, padding_uv: f32) -> usize {
+pub fn unwrap_with_uv_seams(mesh: &mut PolyMesh, padding_uv: f32) -> usize {
     if mesh.faces.is_empty() {
         return 0;
     }
@@ -314,7 +310,7 @@ pub fn unwrap_with_uv_seams(mesh: &mut LowPolyMesh, padding_uv: f32) -> usize {
 /// Equalizes UV island scales so every island shares uniform texel density (`px / world unit`)
 /// and repacks them cleanly into `[0, 1] x [0, 1]` (`M1`).
 pub fn normalize_texel_density(
-    mesh: &mut LowPolyMesh,
+    mesh: &mut PolyMesh,
     texture_size: u32,
     target_px_per_unit: Option<f32>,
     padding_uv: f32,

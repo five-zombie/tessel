@@ -473,7 +473,7 @@ fn ray_2d_and_3d_primitives_and_voxel_dda_work_accurately() {
     assert!((sky - 1.0).abs() < 1e-5);
 }
 
-fn count_boundary_and_non_manifold(mesh: &crate::mesh::LowPolyMesh) -> (usize, usize) {
+fn count_boundary_and_non_manifold(mesh: &crate::mesh::PolyMesh) -> (usize, usize) {
     let mut edge_counts: std::collections::BTreeMap<(usize, usize), u32> =
         std::collections::BTreeMap::new();
     for face in &mesh.faces {
@@ -1952,7 +1952,7 @@ fn r2_im08_to_im15_m2_m3_math_regressions() {
 
     // Emboss on a mesh without authored UVs: two vertices on +X face with same (x, y) and different z
     // must receive different displacements when mask depends on u (mapped to z via triplanar).
-    let side_plane = crate::mesh::LowPolyMesh::from_geometry(
+    let side_plane = crate::mesh::PolyMesh::from_geometry(
         vec![
             Vec3::new(1.0, 0.0, 0.0),
             Vec3::new(1.0, 0.0, 1.0),

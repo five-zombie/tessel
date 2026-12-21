@@ -366,7 +366,7 @@ pub(super) fn outliner_add_tooltip(scene: &SceneState) -> &'static str {
     match scene.active_mode {
         AppMode::Pixel => "Add Pixel Canvas",
         AppMode::Voxel => "Add Voxel Volume",
-        AppMode::LowPoly => "Add Low-Poly Mesh",
+        AppMode::Poly => "Add Poly Mesh",
         AppMode::Character => {
             if scene.character_rig.is_some() {
                 "Add Child Bone to Active Rig"
@@ -435,7 +435,7 @@ pub(super) fn create_outliner_node_command(scene: &SceneState) -> Command {
         AppMode::Voxel => Command::CreateVoxelVolume {
             name: next_outliner_node_name(scene, "Voxel Volume"),
         },
-        AppMode::LowPoly => Command::CreatePrimitiveMesh {
+        AppMode::Poly => Command::CreatePrimitiveMesh {
             name: next_outliner_node_name(scene, "Mesh"),
             kind: tessel_core::PrimitiveKind::Cube,
             size: 0.8,

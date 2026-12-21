@@ -21,7 +21,7 @@ use tessel_core::math::{
 };
 use tessel_core::{
     apply_primitive_anchor, check_generated_triangle_limit, validate_mesh_topology, Command,
-    GroupPath, HistoryStack, LowPolyMesh, NodeId, PaletteIndex, PrimitiveAnchor, SceneState,
+    GroupPath, HistoryStack, NodeId, PaletteIndex, PolyMesh, PrimitiveAnchor, SceneState,
     Transform,
 };
 
@@ -203,7 +203,7 @@ fn parse_palette_field(args: &Value, field: &str, default: u8) -> Result<Palette
 
 /// Returns `true` when `mesh` is an axis-aligned rectangular box whose faces are axis-aligned
 /// and whose vertices lie on the 6 planes of its own AABB (`IM-10` non-destructive host guard).
-fn is_axis_aligned_box_mesh(mesh: &LowPolyMesh) -> bool {
+fn is_axis_aligned_box_mesh(mesh: &PolyMesh) -> bool {
     if mesh.vertices.len() < 8 || mesh.faces.len() < 6 || mesh.triangle_count() > 12 {
         return false;
     }
@@ -270,7 +270,7 @@ fn parse_optional_transform_patch(
 fn commit_new_or_replaced_mesh(
     args: &Value,
     default_name: &str,
-    mesh: LowPolyMesh,
+    mesh: PolyMesh,
     replace_node_id: Option<NodeId>,
     scene: &mut SceneState,
     history: &mut HistoryStack,

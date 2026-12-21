@@ -58,9 +58,9 @@ const ACTIONS: &[ActionEntry] = &[
         action: PaletteAction::Mode(AppMode::Voxel),
     },
     ActionEntry {
-        label: "Switch Mode: Low-Poly",
+        label: "Switch Mode: Poly",
         shortcut: "3",
-        action: PaletteAction::Mode(AppMode::LowPoly),
+        action: PaletteAction::Mode(AppMode::Poly),
     },
     ActionEntry {
         label: "Switch Mode: Character",
@@ -93,7 +93,7 @@ const ACTIONS: &[ActionEntry] = &[
         action: PaletteAction::NewPixelCanvas,
     },
     ActionEntry {
-        label: "Create Low-Poly Cube",
+        label: "Create Poly Cube",
         shortcut: "",
         action: PaletteAction::NewLowPolyCube,
     },
@@ -485,7 +485,7 @@ fn execute_action(ctx: &egui::Context, action: PaletteAction, e: CommandPaletteE
             }
         }
         PaletteAction::NewLowPolyCube => {
-            if matches!(scene.active_mode, AppMode::LowPoly | AppMode::Character) {
+            if matches!(scene.active_mode, AppMode::Poly | AppMode::Character) {
                 super::exec_history(
                     ctx,
                     history,
@@ -498,7 +498,7 @@ fn execute_action(ctx: &egui::Context, action: PaletteAction, e: CommandPaletteE
                     },
                 );
             } else {
-                *requested_mode = Some(AppMode::LowPoly);
+                *requested_mode = Some(AppMode::Poly);
             }
         }
         PaletteAction::ApplyHumanoidRig => {
@@ -760,7 +760,7 @@ mod tests {
         assert_eq!(requested_mode, Some(AppMode::Pixel));
 
         // FocusCamera targets off-center node smoothly via camera_3d_target.
-        scene.active_mode = AppMode::LowPoly;
+        scene.active_mode = AppMode::Poly;
         history
             .execute(
                 &mut scene,

@@ -78,11 +78,11 @@ impl Default for GroundingOptions {
     }
 }
 
-/// Single surface source (either a `LowPolyMesh` with a prebuilt `MeshBvh`, or a `VoxelVolume`) in world space.
+/// Single surface source (either a `PolyMesh` with a prebuilt `MeshBvh`, or a `VoxelVolume`) in world space.
 #[derive(Debug, Clone)]
 pub enum SurfaceSource<'a> {
     Mesh {
-        mesh: &'a crate::mesh::LowPolyMesh,
+        mesh: &'a crate::mesh::PolyMesh,
         bvh: crate::mesh::MeshBvh,
         world_mat: Mat4,
         world_inv: Mat4,
@@ -118,7 +118,7 @@ impl<'a> SurfaceTarget<'a> {
         Self::from_scene_nodes(scene, &[node_id])
     }
 
-    /// Collects all valid `LowPolyMesh` and `VoxelVolume` surface sources for `node_ids`.
+    /// Collects all valid `PolyMesh` and `VoxelVolume` surface sources for `node_ids`.
     pub fn from_scene_nodes(
         scene: &'a crate::scene::SceneState,
         node_ids: &[NodeId],
@@ -617,7 +617,7 @@ impl CharacterRig {
     }
 
     /// Domain-aware single source of truth for whether `node_id` participates in rig deformation (`RV-01`).
-    /// - `LowPolyMesh`: skinned by default unless listed in `unrigged_nodes`.
+    /// - `PolyMesh`: skinned by default unless listed in `unrigged_nodes`.
     /// - `VoxelVolume`: defaults to Rigid Segment Binding (`bindings`) so blocky cubes are not
     ///   distorted by smooth auto-skinning; participates only when rigidly bound to a bone OR
     ///   explicitly opted in via `smooth_skinned_voxel_nodes` (and not in `unrigged_nodes`).
@@ -626,7 +626,7 @@ impl CharacterRig {
             return false;
         }
         match kind {
-            NodeKind::LowPolyMesh => true,
+            NodeKind::PolyMesh => true,
             NodeKind::VoxelVolume => {
                 self.is_node_rigidly_bound(node_id)
                     || self.smooth_skinned_voxel_nodes.contains(&node_id)
@@ -2238,7 +2238,7 @@ mod tests {
             crate::scene::SceneNode {
                 id: floor_id,
                 name: "Floor".into(),
-                kind: crate::scene::NodeKind::LowPolyMesh,
+                kind: crate::scene::NodeKind::PolyMesh,
                 visible: true,
                 parent: None,
                 transform: Transform::default(),
@@ -2259,7 +2259,7 @@ mod tests {
             crate::scene::SceneNode {
                 id: bridge_id,
                 name: "Bridge".into(),
-                kind: crate::scene::NodeKind::LowPolyMesh,
+                kind: crate::scene::NodeKind::PolyMesh,
                 visible: true,
                 parent: None,
                 transform: Transform {

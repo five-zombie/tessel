@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::mesh::face::Face;
-use crate::mesh::lowpoly::LowPolyMesh;
+use crate::mesh::poly::PolyMesh;
 use crate::palette::PaletteIndex;
 use crate::voxel::{VoxelCoord, VoxelVolume};
 
@@ -16,7 +16,7 @@ pub const MAX_ORGANIC_REMESH_GRID_CELLS: usize = 4_194_304;
 /// Maximum Taubin / Laplacian smoothing iterations permitted during voxel conversion.
 pub const MAX_VOXEL_REMESH_SMOOTH_ITERATIONS: u32 = 32;
 
-/// Remeshing mode used when converting a `VoxelVolume` into a `LowPolyMesh` (`D2b`).
+/// Remeshing mode used when converting a `VoxelVolume` into a `PolyMesh` (`D2b`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoxelRemeshMode {
@@ -129,13 +129,13 @@ impl VoxelRemeshParams {
     }
 }
 
-/// Converts a `VoxelVolume` into a `LowPolyMesh` using either blocky Greedy Meshing
+/// Converts a `VoxelVolume` into a `PolyMesh` using either blocky Greedy Meshing
 /// or organic smooth remeshing (`DualContouring` / `Laplacian`) (`D2b`).
 pub fn voxel_to_lowpoly_with_params(
     volume: &VoxelVolume,
     unit_scale: f32,
     params: &VoxelRemeshParams,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if !unit_scale.is_finite()
         || unit_scale <= 0.0
         || !params.smooth_strength.is_finite()
@@ -177,15 +177,15 @@ fn dual_contouring_voxel_remesh(
     volume: &VoxelVolume,
     unit_scale: f32,
     params: &VoxelRemeshParams,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     let Some((min_b, max_b)) = volume.bounds() else {
-        return Ok(LowPolyMesh::new());
+        return Ok(PolyMesh::new());
     };
     let dx = i64::from(max_b.x) - i64::from(min_b.x) + 1;
     let dy = i64::from(max_b.y) - i64::from(min_b.y) + 1;
     let dz = i64::from(max_b.z) - i64::from(min_b.z) + 1;
     if dx <= 0 || dy <= 0 || dz <= 0 {
-        return Ok(LowPolyMesh::new());
+        return Ok(PolyMesh::new());
     }
     let nx = (dx + 4) as usize;
     let ny = (dy + 4) as usize;
@@ -479,7 +479,7 @@ fn dual_contouring_voxel_remesh(
         }
     }
 
-    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    let mut mesh = PolyMesh::from_geometry(vertices, faces);
     let iters = params.effective_smooth_iterations();
     if iters > 0 {
         smooth_mesh_vertices(
@@ -605,15 +605,15 @@ fn laplacian_voxel_remesh(
     volume: &VoxelVolume,
     unit_scale: f32,
     params: &VoxelRemeshParams,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     let Some((min_b, max_b)) = volume.bounds() else {
-        return Ok(LowPolyMesh::new());
+        return Ok(PolyMesh::new());
     };
     let dx = i64::from(max_b.x) - i64::from(min_b.x) + 1;
     let dy = i64::from(max_b.y) - i64::from(min_b.y) + 1;
     let dz = i64::from(max_b.z) - i64::from(min_b.z) + 1;
     if dx <= 0 || dy <= 0 || dz <= 0 {
-        return Ok(LowPolyMesh::new());
+        return Ok(PolyMesh::new());
     }
     let total_voxels = (dx as usize)
         .checked_mul(dy as usize)
@@ -678,7 +678,7 @@ fn laplacian_voxel_remesh(
         }
     }
 
-    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    let mut mesh = PolyMesh::from_geometry(vertices, faces);
     let iters = params.effective_smooth_iterations();
     if iters > 0 {
         smooth_mesh_vertices(
@@ -694,7 +694,7 @@ fn laplacian_voxel_remesh(
 /// Applies Taubin (`preserve_volume == true`) or pure Laplacian (`preserve_volume == false`)
 /// smoothing to all vertices of `mesh`.
 fn smooth_mesh_vertices(
-    mesh: &mut LowPolyMesh,
+    mesh: &mut PolyMesh,
     iterations: u32,
     strength: f32,
     preserve_volume: bool,
@@ -759,7 +759,7 @@ mod tests {
     use super::*;
     use crate::mesh::validate_mesh_topology;
 
-    fn signed_mesh_volume(mesh: &LowPolyMesh) -> f32 {
+    fn signed_mesh_volume(mesh: &PolyMesh) -> f32 {
         let mut vol6 = 0.0_f32;
         for f in &mesh.faces {
             if f.vertices.len() < 3 {
@@ -775,7 +775,7 @@ mod tests {
         vol6 / 6.0
     }
 
-    fn count_boundary_edges(mesh: &LowPolyMesh) -> usize {
+    fn count_boundary_edges(mesh: &PolyMesh) -> usize {
         let mut counts: BTreeMap<(usize, usize), u32> = BTreeMap::new();
         for f in &mesh.faces {
             let n = f.vertices.len();

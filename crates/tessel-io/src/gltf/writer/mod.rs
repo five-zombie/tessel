@@ -57,7 +57,7 @@ pub struct GlbExportOptions {
     /// Texture atlas packing configuration when `merge_texture_atlas` is enabled (`D3b`).
     #[serde(default)]
     pub atlas_options: tessel_core::AtlasOptions,
-    /// Preserve shared `Arc<LowPolyMesh>` links and `SceneState::mesh_instances` as glTF
+    /// Preserve shared `Arc<PolyMesh>` links and `SceneState::mesh_instances` as glTF
     /// shared-mesh nodes (`D3b`, default `true`).
     #[serde(default = "default_true")]
     pub preserve_instances: bool,

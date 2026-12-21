@@ -164,7 +164,7 @@ fn compute_scene_light_sig(light: &crate::scene::SceneLight) -> u64 {
     h
 }
 
-fn compute_mesh_material_sig(mesh: &crate::mesh::LowPolyMesh) -> u64 {
+fn compute_mesh_material_sig(mesh: &crate::mesh::PolyMesh) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let mix = |acc: &mut u64, v: u64| {
         *acc ^= v;

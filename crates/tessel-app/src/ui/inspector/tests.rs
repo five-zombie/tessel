@@ -209,7 +209,7 @@ fn c1_gui_parity_controls_render_and_dispatch_commands() {
         )
         .unwrap();
     history
-        .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, Command::SetMode(AppMode::Poly))
         .unwrap();
     history
         .execute(
@@ -325,7 +325,7 @@ fn c1_click_simulation_bake_smart_mat_validate_and_floor() {
         .unwrap();
     let node_id = scene.selected_node.unwrap();
     history
-        .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, Command::SetMode(AppMode::Poly))
         .unwrap();
 
     let ctx = egui::Context::default();
@@ -568,7 +568,7 @@ fn outliner_add_button_creates_unique_mode_appropriate_nodes() {
     assert_eq!(scene.pixel_canvases.len(), 1);
 
     // LowPoly mode: adds LowPolyMesh.
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     let cmd_lp = create_outliner_node_command(&scene);
     history.execute(&mut scene, cmd_lp).unwrap();
     assert_eq!(scene.lowpoly_meshes.len(), 1);
@@ -1379,7 +1379,7 @@ fn h4b_post_process_and_lowpoly_material_inspector_modes_and_undo() {
         .unwrap();
     let node_id = scene.selected_node.unwrap();
     history
-        .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, Command::SetMode(AppMode::Poly))
         .unwrap();
 
     let ctx = egui::Context::default();
@@ -1594,7 +1594,7 @@ fn right_sidebar_groups_are_collapsible_and_expose_camera_and_fog_controls() {
         )
         .unwrap();
     history
-        .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, Command::SetMode(AppMode::Poly))
         .unwrap();
 
     let mut ai_state = DirectAiUiState::default();
@@ -1933,7 +1933,7 @@ fn s2_controls_render_and_delete_camera_bookmark_is_undoable() {
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
     history
-        .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, Command::SetMode(AppMode::Poly))
         .unwrap();
     let create_cmd = create_outliner_node_command(&scene);
     history.execute(&mut scene, create_cmd).unwrap();
@@ -2043,7 +2043,7 @@ fn s3_s4_inspector_panels_render_and_trigger_commands() {
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
     history
-        .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, Command::SetMode(AppMode::Poly))
         .unwrap();
     history
         .execute(
@@ -2243,7 +2243,7 @@ fn s5_character_rigging_solvers_and_cloth_panels_render_and_trigger_commands() {
 fn c1b_scene_lights_outliner_and_inspector_controls() {
     let ctx = egui::Context::default();
     let mut scene = SceneState::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     let mut history = HistoryStack::new();
     let mut outliner_rename = OutlinerRenameState::default();
 
@@ -2461,8 +2461,8 @@ fn mf5b_outliner_and_rig_targets_virtual_scroll_limits_visible_widgets() {
     );
     // Virtual scrolling only renders the visible slice (~12 rows) inside the 280px scroll area,
     // so nodes deep in the list (e.g. VirtNode_250) are not tessellated.
-    assert!(find_label_center(&out_outliner.shapes, "VirtNode_000 (LowPolyMesh)").is_some());
-    assert!(find_label_center(&out_outliner.shapes, "VirtNode_250 (LowPolyMesh)").is_none());
+    assert!(find_label_center(&out_outliner.shapes, "VirtNode_000 (PolyMesh)").is_some());
+    assert!(find_label_center(&out_outliner.shapes, "VirtNode_250 (PolyMesh)").is_none());
 
     let out_rig = ctx.run(raw_input, |c| {
         egui::CentralPanel::default().show(c, |ui| {
@@ -2478,7 +2478,7 @@ fn s5_morph_weight_key_and_remove_key_are_undoable() {
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
     history
-        .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, Command::SetMode(AppMode::Poly))
         .unwrap();
     history
         .execute(&mut scene, Command::ApplyHumanoidRig)
@@ -2826,7 +2826,7 @@ fn f1_f5_studio_outliner_enforces_strict_main_child_object_creation_and_phosphor
     let main_x = find_label_left_x(&out3.shapes, "[Main Group]").expect("main label");
     let child1_x = find_label_left_x(&out3.shapes, "child [Child Group]").expect("child");
     let child2_x = find_label_left_x(&out3.shapes, "child_2 [Child Group]").expect("child_2");
-    let mesh_x = find_label_left_x(&out3.shapes, "Mesh (LowPolyMesh)").expect("mesh label");
+    let mesh_x = find_label_left_x(&out3.shapes, "Mesh (PolyMesh)").expect("mesh label");
     assert!(
         (child1_x - child2_x).abs() < 0.5,
         "Sibling ChildGroups must align identically (empty={child1_x}, non-empty={child2_x})"
@@ -2910,7 +2910,7 @@ fn f1_f5_studio_outliner_enforces_strict_main_child_object_creation_and_phosphor
     let out_idle = ctx.run(base_in.clone(), |c| {
         render_outliner(c, &mut scene, &mut history, &mut rename_state)
     });
-    let renamed_y = find_label_center(&out_idle.shapes, "RenamedMesh (LowPolyMesh)")
+    let renamed_y = find_label_center(&out_idle.shapes, "RenamedMesh (PolyMesh)")
         .expect("RenamedMesh row")
         .y;
     let mesh_del_pos = find_label_on_same_row(&out_idle.shapes, ToolIcon::Close.glyph(), renamed_y)
@@ -2996,7 +2996,7 @@ fn ux4_parity_controls_toolbar_modifiers_boolean_bridge_unwrap_and_polyguard() {
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
     history
-        .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, Command::SetMode(AppMode::Poly))
         .unwrap();
     history
         .execute(

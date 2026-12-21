@@ -6,12 +6,12 @@ use crate::error::CoreError;
 use crate::palette::PaletteIndex;
 
 use super::super::face::Face;
-use super::super::lowpoly::LowPolyMesh;
 use super::super::nano::FaceId;
+use super::super::poly::PolyMesh;
 
 /// Simplifies `mesh` by clustering vertices on a 3D grid scaled to `target_ratio` (`0.1..=0.9`).
 /// Clears manual skin weights (full rebuild reindexes every vertex).
-pub fn decimate_mesh(mesh: &LowPolyMesh, target_ratio: f32) -> Result<LowPolyMesh, CoreError> {
+pub fn decimate_mesh(mesh: &PolyMesh, target_ratio: f32) -> Result<PolyMesh, CoreError> {
     if !target_ratio.is_finite() || mesh.faces.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
@@ -74,7 +74,7 @@ pub fn decimate_mesh(mesh: &LowPolyMesh, target_ratio: f32) -> Result<LowPolyMes
 
     // Full rebuild: vertex indices stop meaning the same corners, so manual
     // skin weights and morphs cannot be carried over and are cleared.
-    Ok(LowPolyMesh {
+    Ok(PolyMesh {
         vertices: new_vertices,
         faces: new_faces,
         texture: mesh.texture.clone(),
@@ -106,10 +106,10 @@ pub fn decimate_mesh(mesh: &LowPolyMesh, target_ratio: f32) -> Result<LowPolyMes
 
 /// Extrudes `face_id` along its face normal by `distance`.
 pub fn extrude_face(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     face_id: FaceId,
     distance: f32,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if !distance.is_finite() {
         return Err(CoreError::OutOfBounds);
     }
@@ -165,11 +165,7 @@ pub fn extrude_face(
 }
 
 /// Insets `face_id` toward its centroid by `factor` (clamped to `0.05..=0.9`) and adds side quads.
-pub fn inset_face(
-    mesh: &LowPolyMesh,
-    face_id: FaceId,
-    factor: f32,
-) -> Result<LowPolyMesh, CoreError> {
+pub fn inset_face(mesh: &PolyMesh, face_id: FaceId, factor: f32) -> Result<PolyMesh, CoreError> {
     if !factor.is_finite() {
         return Err(CoreError::OutOfBounds);
     }
@@ -213,7 +209,7 @@ pub fn inset_face(
 /// Chamfers/bevels all shared edges and corners of `mesh` by `amount` (`0.05..=0.45`)
 /// while keeping main face centers flat (Doo-Sabin edge/corner bevel).
 /// Clears manual skin weights (full rebuild reindexes every vertex).
-pub fn bevel_mesh(mesh: &LowPolyMesh, amount: f32) -> Result<LowPolyMesh, CoreError> {
+pub fn bevel_mesh(mesh: &PolyMesh, amount: f32) -> Result<PolyMesh, CoreError> {
     if !amount.is_finite() || mesh.faces.is_empty() || mesh.faces.len() > 8_000 {
         return Err(CoreError::OutOfBounds);
     }
@@ -316,7 +312,7 @@ pub fn bevel_mesh(mesh: &LowPolyMesh, amount: f32) -> Result<LowPolyMesh, CoreEr
 
     // Full rebuild: vertex indices stop meaning the same corners, so manual
     // skin weights and morphs cannot be carried over and are cleared.
-    Ok(LowPolyMesh {
+    Ok(PolyMesh {
         vertices: new_vertices,
         faces: new_faces,
         texture: mesh.texture.clone(),
@@ -349,16 +345,16 @@ pub fn bevel_mesh(mesh: &LowPolyMesh, amount: f32) -> Result<LowPolyMesh, CoreEr
 /// Applies one iteration of Catmull-Clark smooth subdivision to `mesh`.
 /// Turns sharp corners (e.g. a Cube) into a rounded box and progressively into a smooth sphere.
 /// Clears manual skin weights (full rebuild reindexes every vertex).
-pub fn smooth_subdivide_mesh(mesh: &LowPolyMesh) -> Result<LowPolyMesh, CoreError> {
+pub fn smooth_subdivide_mesh(mesh: &PolyMesh) -> Result<PolyMesh, CoreError> {
     smooth_subdivide_mesh_with_limit(mesh, None)
 }
 
 /// Applies one iteration of Catmull-Clark smooth subdivision to `mesh`, enforcing an optional
 /// Polycount Guard triangle cap (`max_triangles`, bounded by `ABSOLUTE_POLYGUARD_MAX_TRIANGLES`) (`D2c`).
 pub fn smooth_subdivide_mesh_with_limit(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     max_triangles: Option<usize>,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if mesh.faces.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
@@ -484,7 +480,7 @@ pub fn smooth_subdivide_mesh_with_limit(
 
     // Full rebuild: vertex indices stop meaning the same corners, so manual
     // skin weights and morphs cannot be carried over and are cleared.
-    Ok(LowPolyMesh {
+    Ok(PolyMesh {
         vertices: new_vertices,
         faces: new_faces,
         texture: mesh.texture.clone(),
@@ -514,12 +510,12 @@ pub fn smooth_subdivide_mesh_with_limit(
     })
 }
 
-/// Joins multiple `(mesh, world_matrix)` parts into one unified `LowPolyMesh` in `target_inv` space,
+/// Joins multiple `(mesh, world_matrix)` parts into one unified `PolyMesh` in `target_inv` space,
 /// preserving per-face materials and manual UVs.
 pub fn join_meshes(
-    parts: &[(&LowPolyMesh, glam::Mat4)],
+    parts: &[(&PolyMesh, glam::Mat4)],
     target_inv: glam::Mat4,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     let Some((first, _)) = parts.first() else {
         return Err(CoreError::OutOfBounds);
     };
@@ -558,7 +554,7 @@ pub fn join_meshes(
             faces.push(next);
         }
     }
-    Ok(LowPolyMesh {
+    Ok(PolyMesh {
         vertices,
         faces,
         texture: first.texture.clone(),
@@ -590,7 +586,7 @@ pub fn join_meshes(
 
 /// Locally subdivides a single face into `N` quads around its centroid and edge midpoints
 /// without subdividing the rest of the mesh (ideal for local joint/face topology density).
-pub fn subdivide_face(mesh: &LowPolyMesh, face_id: FaceId) -> Result<LowPolyMesh, CoreError> {
+pub fn subdivide_face(mesh: &PolyMesh, face_id: FaceId) -> Result<PolyMesh, CoreError> {
     let face = mesh.faces.get(face_id.0).ok_or(CoreError::OutOfBounds)?;
     let n = face.vertices.len();
     if n < 3 {
@@ -660,10 +656,7 @@ pub fn subdivide_face(mesh: &LowPolyMesh, face_id: FaceId) -> Result<LowPolyMesh
 /// Welds coincident vertices within `tolerance` (`1e-5..=0.5`), remapping all face indices
 /// (ideal for removing center-seam creases after `mesh_mirror` or `mesh_join`).
 /// Returns `(welded_mesh, removed_vertex_count)`.
-pub fn weld_vertices(
-    mesh: &LowPolyMesh,
-    tolerance: f32,
-) -> Result<(LowPolyMesh, usize), CoreError> {
+pub fn weld_vertices(mesh: &PolyMesh, tolerance: f32) -> Result<(PolyMesh, usize), CoreError> {
     if !tolerance.is_finite() || tolerance <= 0.0 || mesh.vertices.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
@@ -732,10 +725,7 @@ pub fn weld_vertices(
 }
 
 /// Reverses face winding (flipping outward normals) on all faces or on explicit `face_ids`.
-pub fn flip_normals(
-    mesh: &LowPolyMesh,
-    face_ids: Option<&[FaceId]>,
-) -> Result<LowPolyMesh, CoreError> {
+pub fn flip_normals(mesh: &PolyMesh, face_ids: Option<&[FaceId]>) -> Result<PolyMesh, CoreError> {
     if mesh.faces.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
@@ -762,7 +752,7 @@ pub fn flip_normals(
     Ok(out)
 }
 
-/// Detailed raycast hit on a `LowPolyMesh`, including the auto-UV coordinate for 3D texture painting.
+/// Detailed raycast hit on a `PolyMesh`, including the auto-UV coordinate for 3D texture painting.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshRayHit {
     pub face_id: FaceId,
@@ -772,7 +762,7 @@ pub struct MeshRayHit {
 }
 
 /// Möller–Trumbore raycast returning closest hit face, 3D point, normal, and box-atlas UV.
-pub fn raycast_mesh_hit(mesh: &LowPolyMesh, ray_origin: Vec3, ray_dir: Vec3) -> Option<MeshRayHit> {
+pub fn raycast_mesh_hit(mesh: &PolyMesh, ray_origin: Vec3, ray_dir: Vec3) -> Option<MeshRayHit> {
     if !ray_origin.is_finite() || !ray_dir.is_finite() {
         return None;
     }
@@ -820,7 +810,7 @@ pub fn raycast_mesh_hit(mesh: &LowPolyMesh, ray_origin: Vec3, ray_dir: Vec3) -> 
 }
 
 /// Möller–Trumbore raycast picking returning the closest hit `FaceId` on `mesh`.
-pub fn raycast_mesh_face(mesh: &LowPolyMesh, ray_origin: Vec3, ray_dir: Vec3) -> Option<FaceId> {
+pub fn raycast_mesh_face(mesh: &PolyMesh, ray_origin: Vec3, ray_dir: Vec3) -> Option<FaceId> {
     raycast_mesh_hit(mesh, ray_origin, ray_dir).map(|h| h.face_id)
 }
 
@@ -849,7 +839,7 @@ fn ray_triangle_intersect(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -
 }
 
 /// Counts boundary (unshared) edges across all faces with at least 3 vertices.
-pub fn count_mesh_boundary_edges(mesh: &LowPolyMesh) -> usize {
+pub fn count_mesh_boundary_edges(mesh: &PolyMesh) -> usize {
     let mut counts: BTreeMap<(usize, usize), u32> = BTreeMap::new();
     for face in &mesh.faces {
         let len = face.vertices.len();
@@ -867,7 +857,7 @@ pub fn count_mesh_boundary_edges(mesh: &LowPolyMesh) -> usize {
 }
 
 /// Computes `(centroid, area_weighted_unit_normal)` for face `fi` if all vertex indices are valid.
-pub(crate) fn face_centroid_and_normal(mesh: &LowPolyMesh, fi: usize) -> Option<(Vec3, Vec3)> {
+pub(crate) fn face_centroid_and_normal(mesh: &PolyMesh, fi: usize) -> Option<(Vec3, Vec3)> {
     let f = mesh.faces.get(fi)?;
     let n = f.vertices.len();
     if n < 3 {

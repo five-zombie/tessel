@@ -7,7 +7,7 @@ use crate::error::CoreError;
 use crate::palette::Rgba8;
 
 use super::bake::{bake_mesh_maps, BakeMapKind, BakeParams};
-use super::lowpoly::LowPolyMesh;
+use super::poly::PolyMesh;
 use super::texture::{MeshTexture, DEFAULT_MESH_TEX_SIZE, MAX_MESH_TEX_SIZE};
 
 /// Procedural surface micro-noise type for `SmartMaterialParams` (`C3a`).
@@ -169,7 +169,7 @@ pub struct SmartMaterialOutput {
 /// by combining `base_color`, curvature-driven edge wear, AO/concavity cavity dirt, and optional
 /// 2D/3D triplanar procedural surface noise (`stone_grain`, `plaster`, `wood`, `organic_muscle`).
 pub fn generate_smart_material_texture(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     params: &SmartMaterialParams,
 ) -> Result<SmartMaterialOutput, CoreError> {
     let res = params.resolution.clamp(16, MAX_MESH_TEX_SIZE);
@@ -513,7 +513,7 @@ pub(super) fn fbm_2d(x: f32, y: f32, octaves: u32, seed: u32) -> f32 {
 
 /// Rasterizes mesh-local positions and normals into UV space (`res × res`) with automatic `[0, 1]` UV clamping.
 pub(super) fn rasterize_mesh_pos_normal(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     res: u32,
 ) -> (Vec<bool>, Vec<Vec3>, Vec<Vec3>) {
     let pixel_count = (res as usize).saturating_mul(res as usize);
@@ -889,7 +889,7 @@ mod tests {
     fn smart_material_applies_edge_wear_on_convex_ridge() {
         let mat = PaletteIndex::new(3).unwrap();
         let plane = create_primitive(PrimitiveKind::Plane, 2.0, mat);
-        let mut ridge = LowPolyMesh::new();
+        let mut ridge = PolyMesh::new();
         ridge.vertices = vec![
             Vec3::new(-1.0, 0.0, -1.0),
             Vec3::new(1.0, 0.0, -1.0),
@@ -930,7 +930,7 @@ mod tests {
     fn smart_material_applies_cavity_dirt_in_concave_corner() {
         let mat = PaletteIndex::new(3).unwrap();
         let plane = create_primitive(PrimitiveKind::Plane, 2.0, mat);
-        let mut l_corner = LowPolyMesh::new();
+        let mut l_corner = PolyMesh::new();
         l_corner.vertices = vec![
             Vec3::new(-1.0, 0.0, -1.0),
             Vec3::new(1.0, 0.0, -1.0),

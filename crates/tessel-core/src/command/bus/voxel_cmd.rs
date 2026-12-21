@@ -9,7 +9,7 @@ use crate::character::{
 };
 use crate::error::CoreError;
 use crate::mesh::{
-    ops as mesh_ops, FaceId, LowPolyMesh, MeshMaterial, MeshPaintLayer, MeshTexture, PrimitiveKind,
+    ops as mesh_ops, FaceId, MeshMaterial, MeshPaintLayer, MeshTexture, PolyMesh, PrimitiveKind,
     UvProjection, DEFAULT_MESH_TEX_SIZE,
 };
 use crate::palette::{PaletteEntry, PaletteIndex, Rgba8};
@@ -147,7 +147,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let (id, previous_selection) = insert_validated_scene_node(
                 scene,
                 name,
-                NodeKind::LowPolyMesh,
+                NodeKind::PolyMesh,
                 None,
                 Transform::default(),
             )?;

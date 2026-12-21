@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-use super::lowpoly::LowPolyMesh;
+use super::poly::PolyMesh;
 
 /// Organic sculpting brush mode (`M2`, extended in `D2b`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -104,7 +104,7 @@ pub struct SculptStrokeParams {
     pub falloff: SculptFalloff,
 }
 
-fn build_vertex_adjacency(mesh: &LowPolyMesh) -> Vec<Vec<usize>> {
+fn build_vertex_adjacency(mesh: &PolyMesh) -> Vec<Vec<usize>> {
     let mut adj = vec![Vec::new(); mesh.vertices.len()];
     for face in &mesh.faces {
         let n = face.vertices.len();
@@ -129,10 +129,7 @@ fn build_vertex_adjacency(mesh: &LowPolyMesh) -> Vec<Vec<usize>> {
 
 /// Applies one deterministic sculpting brush stroke to `mesh` with configurable radial falloff
 /// (`SculptFalloff`) and optional X-mirror symmetry. Returns `(vertex_index, previous_position)` pairs for undo.
-pub fn apply_sculpt_stroke(
-    mesh: &mut LowPolyMesh,
-    params: SculptStrokeParams,
-) -> Vec<(usize, Vec3)> {
+pub fn apply_sculpt_stroke(mesh: &mut PolyMesh, params: SculptStrokeParams) -> Vec<(usize, Vec3)> {
     if mesh.vertices.is_empty()
         || !params.radius.is_finite()
         || !params.strength.is_finite()

@@ -12,7 +12,7 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::mesh::{check_generated_triangle_limit, Face, LowPolyMesh};
+use crate::mesh::{check_generated_triangle_limit, Face, PolyMesh};
 use crate::palette::PaletteIndex;
 
 use super::nano::{ensure_finite_f32, ensure_finite_vec3, lerp_f32, smoothstep, MATH_EPSILON};
@@ -313,7 +313,7 @@ pub fn eval_blade_half_thickness(params: &BladeParams, u: f32, v: f32) -> f32 {
     z
 }
 
-fn append_mesh_into(target: &mut LowPolyMesh, other: &LowPolyMesh) {
+fn append_mesh_into(target: &mut PolyMesh, other: &PolyMesh) {
     let base = target.vertices.len();
     target.vertices.extend_from_slice(&other.vertices);
     for face in &other.faces {
@@ -329,7 +329,7 @@ fn append_mesh_into(target: &mut LowPolyMesh, other: &LowPolyMesh) {
 
 /// Generates an ergonomic Superellipse handle loft `(y/a)^k + (z/b)^k = 1` (`k ≈ 2.2..=2.8`) with
 /// finger choil contour and raised bolster rivets along `-X` (`§2.1`).
-fn generate_ergonomic_handle(params: &BladeParams, x_start: f32) -> LowPolyMesh {
+fn generate_ergonomic_handle(params: &BladeParams, x_start: f32) -> PolyMesh {
     let segs_len = 8usize;
     let segs_ring = 10usize;
     let k = params.handle_superellipse_k.clamp(1.5, 4.0);
@@ -418,7 +418,7 @@ fn generate_ergonomic_handle(params: &BladeParams, x_start: f32) -> LowPolyMesh 
     }
 
     // Two subtle low-poly tang rivets on both ±Z handle faces.
-    let mut handle = LowPolyMesh::from_geometry(vertices, faces);
+    let mut handle = PolyMesh::from_geometry(vertices, faces);
     for u_rivet in [0.32f32, 0.72f32] {
         let rx = x_start - u_rivet * params.handle_length;
         let r_ext = Vec3::new(0.003, 0.003, params.handle_half_width * 1.18);
@@ -438,8 +438,8 @@ fn generate_ergonomic_handle(params: &BladeParams, x_start: f32) -> LowPolyMesh 
     handle
 }
 
-/// Generates a complete parametric Low/Mid-Poly blade/knife [`LowPolyMesh`] (`§2.1`).
-pub fn generate_blade_mesh(params: &BladeParams) -> Result<LowPolyMesh, CoreError> {
+/// Generates a complete parametric Low/Mid-Poly blade/knife [`PolyMesh`] (`§2.1`).
+pub fn generate_blade_mesh(params: &BladeParams) -> Result<PolyMesh, CoreError> {
     ensure_finite_f32(params.length)?;
     ensure_finite_f32(params.width)?;
     ensure_finite_f32(params.spine_thickness)?;
@@ -738,7 +738,7 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<LowPolyMesh, CoreErro
     crease_edges.sort_unstable();
     crease_edges.dedup();
 
-    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    let mut mesh = PolyMesh::from_geometry(vertices, faces);
     mesh.smooth_shading = true;
     mesh.auto_smooth_angle_deg = Some(32.0);
     mesh.crease_edges = crease_edges;

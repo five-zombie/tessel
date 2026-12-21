@@ -85,14 +85,14 @@ pub(super) fn execute(
                 None | Some(Value::Null) => match explicit_type_file {
                     Some(GroupTypeFile::Pixel) => AppMode::Pixel,
                     Some(GroupTypeFile::Voxel) => AppMode::Voxel,
-                    Some(tf) if tf.is_poly() => AppMode::LowPoly,
-                    _ if workspace_kind == "tesselstudio" => AppMode::LowPoly,
+                    Some(tf) if tf.is_poly() => AppMode::Poly,
+                    _ if workspace_kind == "tesselstudio" => AppMode::Poly,
                     _ => AppMode::Voxel,
                 },
                 Some(Value::String(s)) => match s.as_str() {
                     "pixel" => AppMode::Pixel,
                     "voxel" => AppMode::Voxel,
-                    "poly" | "lowpoly" => AppMode::LowPoly,
+                    "poly" | "lowpoly" => AppMode::Poly,
                     "character" => AppMode::Character,
                     other => {
                         return Err(AiError::InvalidArguments(format!(

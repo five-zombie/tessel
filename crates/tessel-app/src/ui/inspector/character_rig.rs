@@ -224,7 +224,7 @@ pub(super) fn show_character_rig_section(
                     .filter(|n| {
                         matches!(
                             n.kind,
-                            tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::LowPolyMesh
+                            tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::PolyMesh
                         )
                     })
                     .map(|n| {
@@ -311,7 +311,7 @@ pub(super) fn show_character_rig_section(
     } else {
         let poly_targets: Vec<&RigTargetSnapshot> = rig_targets
             .iter()
-            .filter(|t| t.kind == tessel_core::NodeKind::LowPolyMesh)
+            .filter(|t| t.kind == tessel_core::NodeKind::PolyMesh)
             .collect();
         let voxel_targets: Vec<&RigTargetSnapshot> = rig_targets
             .iter()
@@ -694,7 +694,7 @@ pub(super) fn show_character_rig_section(
                     .color(tokens::ON_SURFACE_VARIANT),
                 );
                 ui.add_space(6.0);
-            } else if node_kind == tessel_core::NodeKind::LowPolyMesh {
+            } else if node_kind == tessel_core::NodeKind::PolyMesh {
                 let selected_skinned = scene
                     .character_rig
                     .as_ref()

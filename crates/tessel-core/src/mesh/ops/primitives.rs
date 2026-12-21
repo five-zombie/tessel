@@ -9,8 +9,8 @@ use crate::scene::GroupTypeFile;
 use crate::voxel::{greedy_mesh_volume, VoxelVolume};
 
 use super::super::face::Face;
-use super::super::lowpoly::LowPolyMesh;
 use super::super::nano::{PrimitiveAnchor, PrimitiveKind};
+use super::super::poly::PolyMesh;
 
 pub const MIN_PRIMITIVE_SIZE: f32 = 0.0005;
 pub const MIN_PRIMITIVE_SEGMENTS: u32 = 3;
@@ -60,7 +60,7 @@ pub struct TerrainParams {
 /// Generates a faceted (or smooth) low-poly terrain mesh centered on X/Z from an explicit
 /// heightmap (`heights`) or deterministic seeded 2D fBm noise, with planar UVs and optional
 /// elevation-banded palette coloring.
-pub fn create_terrain_mesh(params: &TerrainParams) -> Result<LowPolyMesh, CoreError> {
+pub fn create_terrain_mesh(params: &TerrainParams) -> Result<PolyMesh, CoreError> {
     if !params.width.is_finite()
         || params.width < MIN_PRIMITIVE_SIZE
         || !params.depth.is_finite()
@@ -163,8 +163,8 @@ pub fn create_terrain_mesh(params: &TerrainParams) -> Result<LowPolyMesh, CoreEr
     Ok(build_lowpoly_mesh(vertices, faces, params.smooth_shading))
 }
 
-fn build_lowpoly_mesh(vertices: Vec<Vec3>, faces: Vec<Face>, smooth_shading: bool) -> LowPolyMesh {
-    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+fn build_lowpoly_mesh(vertices: Vec<Vec3>, faces: Vec<Face>, smooth_shading: bool) -> PolyMesh {
+    let mut mesh = PolyMesh::from_geometry(vertices, faces);
     mesh.smooth_shading = smooth_shading;
     mesh
 }
@@ -245,7 +245,7 @@ fn terrain_fbm_2d(x: f32, z: f32, seed: u64, octaves: u32) -> f32 {
 }
 
 /// Shifts `mesh` vertices vertically so its local `Y = 0` pivot matches `anchor` (`Bottom`, `Center`, or `Top`).
-pub fn apply_primitive_anchor(mesh: &mut LowPolyMesh, anchor: PrimitiveAnchor) {
+pub fn apply_primitive_anchor(mesh: &mut PolyMesh, anchor: PrimitiveAnchor) {
     if mesh.vertices.is_empty() {
         return;
     }
@@ -263,7 +263,7 @@ pub fn apply_primitive_anchor(mesh: &mut LowPolyMesh, anchor: PrimitiveAnchor) {
 }
 
 /// Generates a starter low-poly primitive mesh centered on X/Z with base at Y = 0.
-pub fn create_primitive(kind: PrimitiveKind, size: f32, material: PaletteIndex) -> LowPolyMesh {
+pub fn create_primitive(kind: PrimitiveKind, size: f32, material: PaletteIndex) -> PolyMesh {
     create_primitive_with_options(
         kind,
         size,
@@ -282,7 +282,7 @@ pub fn create_primitive_with_options(
     material: PaletteIndex,
     tier: GroupTypeFile,
     options: PrimitiveOptions,
-) -> LowPolyMesh {
+) -> PolyMesh {
     let s = if size.is_finite() {
         size.max(MIN_PRIMITIVE_SIZE)
     } else {
@@ -462,12 +462,7 @@ pub fn create_primitive_with_options(
     mesh
 }
 
-fn create_cylinder(
-    segments: usize,
-    radius: f32,
-    height: f32,
-    material: PaletteIndex,
-) -> LowPolyMesh {
+fn create_cylinder(segments: usize, radius: f32, height: f32, material: PaletteIndex) -> PolyMesh {
     let mut vertices = Vec::with_capacity(segments * 2);
     for i in 0..segments {
         let angle = (i as f32 / segments as f32) * std::f32::consts::TAU;
@@ -496,7 +491,7 @@ fn create_cylinder(
     build_lowpoly_mesh(vertices, faces, false)
 }
 
-fn create_cone(segments: usize, radius: f32, height: f32, material: PaletteIndex) -> LowPolyMesh {
+fn create_cone(segments: usize, radius: f32, height: f32, material: PaletteIndex) -> PolyMesh {
     let mut vertices = Vec::with_capacity(segments + 1);
     for i in 0..segments {
         let angle = (i as f32 / segments as f32) * std::f32::consts::TAU;
@@ -516,12 +511,7 @@ fn create_cone(segments: usize, radius: f32, height: f32, material: PaletteIndex
     build_lowpoly_mesh(vertices, faces, false)
 }
 
-fn create_uv_sphere(
-    rings: usize,
-    sectors: usize,
-    radius: f32,
-    material: PaletteIndex,
-) -> LowPolyMesh {
+fn create_uv_sphere(rings: usize, sectors: usize, radius: f32, material: PaletteIndex) -> PolyMesh {
     let mut vertices = Vec::with_capacity(2 + (rings - 1) * sectors);
     vertices.push(Vec3::new(0.0, 0.0, 0.0)); // 0: bottom pole
     for r in 1..rings {
@@ -570,7 +560,7 @@ fn create_torus(
     major_r: f32,
     minor_r: f32,
     material: PaletteIndex,
-) -> LowPolyMesh {
+) -> PolyMesh {
     let mut vertices = Vec::with_capacity(major_seg * minor_seg);
     for i in 0..major_seg {
         let theta = std::f32::consts::TAU * (i as f32 / major_seg as f32);
@@ -603,7 +593,7 @@ fn create_capsule(
     radius: f32,
     total_height: f32,
     material: PaletteIndex,
-) -> LowPolyMesh {
+) -> PolyMesh {
     let r = radius.min(total_height * 0.45);
     let cyl_h = (total_height - 2.0 * r).max(1e-5);
     let mut vertices = Vec::new();
@@ -669,7 +659,7 @@ pub fn create_curve_tube(
     radius: f32,
     flatness: f32,
     material: PaletteIndex,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     create_curve_tube_with_radii(points, radius, None, flatness, material)
 }
 
@@ -681,7 +671,7 @@ pub fn create_curve_tube_with_radii(
     radii: Option<&[f32]>,
     flatness: f32,
     material: PaletteIndex,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if points.len() < 2
         || points.len() > 128
         || !radius.is_finite()
@@ -758,7 +748,7 @@ pub fn create_sweep_mesh(
     smooth_path: bool,
     scale_end: f32,
     material: PaletteIndex,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if profile.len() < 2
         || profile.len() > 128
         || path.len() < 2
@@ -847,7 +837,7 @@ pub fn create_lathe_mesh(
     angle_deg: f32,
     cap_ends: bool,
     material: PaletteIndex,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if profile.len() < 2
         || profile.len() > 128
         || !angle_deg.is_finite()
@@ -947,7 +937,7 @@ pub fn create_extruded_polygon(
     points: &[[f32; 2]],
     depth: f32,
     material: PaletteIndex,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if points.len() < 3
         || points.len() > 64
         || !depth.is_finite()
@@ -1158,7 +1148,7 @@ pub fn create_loft_mesh(
     sections: &[Vec<Vec3>],
     cap_ends: bool,
     material: PaletteIndex,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if sections.len() < 2 || sections.len() > 32 {
         return Err(CoreError::OutOfBounds);
     }
@@ -1216,8 +1206,8 @@ pub fn create_loft_mesh(
     Ok(build_lowpoly_mesh(vertices, faces, false))
 }
 
-/// Converts a `VoxelVolume` into an optimized welded `LowPolyMesh` via Greedy Meshing.
-pub fn voxel_to_lowpoly(volume: &VoxelVolume, unit_scale: f32) -> LowPolyMesh {
+/// Converts a `VoxelVolume` into an optimized welded `PolyMesh` via Greedy Meshing.
+pub fn voxel_to_lowpoly(volume: &VoxelVolume, unit_scale: f32) -> PolyMesh {
     let greedy = greedy_mesh_volume(volume, unit_scale);
     let mut weld_map: BTreeMap<[i64; 3], usize> = BTreeMap::new();
     let mut vertices = Vec::new();
@@ -1250,12 +1240,12 @@ pub fn voxel_to_lowpoly(volume: &VoxelVolume, unit_scale: f32) -> LowPolyMesh {
     build_lowpoly_mesh(vertices, faces, false)
 }
 
-/// Validates and builds a custom `LowPolyMesh` directly from explicit vertices and faces.
+/// Validates and builds a custom `PolyMesh` directly from explicit vertices and faces.
 pub fn create_raw_mesh(
     vertices: Vec<Vec3>,
     faces: Vec<Face>,
     smooth_shading: bool,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if vertices.is_empty() || faces.is_empty() {
         return Err(CoreError::OutOfBounds);
     }

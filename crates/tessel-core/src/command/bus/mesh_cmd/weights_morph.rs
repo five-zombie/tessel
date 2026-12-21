@@ -8,7 +8,7 @@ use crate::command::bus::insert_validated_scene_node;
 use crate::command::bus::{Command, UndoDelta};
 use crate::error::CoreError;
 use crate::mesh::{
-    ops as mesh_ops, FaceId, LowPolyMesh, MeshMaterial, MeshPaintLayer, MeshTexture, PrimitiveKind,
+    ops as mesh_ops, FaceId, MeshMaterial, MeshPaintLayer, MeshTexture, PolyMesh, PrimitiveKind,
     UvProjection, DEFAULT_MESH_TEX_SIZE,
 };
 use crate::palette::{PaletteEntry, PaletteIndex, Rgba8};
@@ -38,7 +38,7 @@ pub(super) fn try_apply(
                         return Err(CoreError::GroupTypeMismatch {
                             group_path,
                             expected: tier.to_string(),
-                            kind: NodeKind::LowPolyMesh,
+                            kind: NodeKind::PolyMesh,
                         });
                     }
                 }
@@ -137,7 +137,7 @@ pub(super) fn try_apply(
                         return Err(CoreError::GroupTypeMismatch {
                             group_path,
                             expected: tier.to_string(),
-                            kind: NodeKind::LowPolyMesh,
+                            kind: NodeKind::PolyMesh,
                         });
                     }
                 }
@@ -226,7 +226,7 @@ pub(super) fn try_apply(
                 .get(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
-            let mut next: LowPolyMesh = (*current).clone();
+            let mut next: PolyMesh = (*current).clone();
             let vcount = next.vertices.len();
             for &(vi, d) in position_deltas {
                 if vi >= vcount || !d.is_finite() {
@@ -293,7 +293,7 @@ pub(super) fn try_apply(
                 .get(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
-            let mut next: LowPolyMesh = (*current).clone();
+            let mut next: PolyMesh = (*current).clone();
             let target = next
                 .morphs
                 .iter_mut()
@@ -330,7 +330,7 @@ pub(super) fn try_apply(
                 .clone();
             let mut cage = crate::mesh::ProxyCage::from_mesh_bounds(&current, *divisions, 0.0);
             cage.apply_control_deltas(control_deltas)?;
-            let mut next: LowPolyMesh = (*current).clone();
+            let mut next: PolyMesh = (*current).clone();
             if let Some(morph_name) = bake_as_morph {
                 let trimmed = morph_name.trim();
                 if trimmed.is_empty() {

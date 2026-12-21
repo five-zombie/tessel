@@ -10,7 +10,7 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::mesh::{check_generated_triangle_limit, Face, LowPolyMesh};
+use crate::mesh::{check_generated_triangle_limit, Face, PolyMesh};
 use crate::palette::PaletteIndex;
 
 use super::nano::{ensure_finite_f32, ensure_finite_vec3, MATH_EPSILON};
@@ -228,8 +228,8 @@ pub fn eval_quad_sphere_point(
     (center + local, safe_normal)
 }
 
-/// Generates a watertight all-quad `Cube → Quad Sphere` [`LowPolyMesh`] (`§2.1`).
-pub fn generate_quad_sphere_mesh(params: &QuadSphereParams) -> Result<LowPolyMesh, CoreError> {
+/// Generates a watertight all-quad `Cube → Quad Sphere` [`PolyMesh`] (`§2.1`).
+pub fn generate_quad_sphere_mesh(params: &QuadSphereParams) -> Result<PolyMesh, CoreError> {
     ensure_finite_vec3(params.center)?;
     ensure_finite_f32(params.radius)?;
     ensure_finite_f32(params.morph)?;
@@ -311,7 +311,7 @@ pub fn generate_quad_sphere_mesh(params: &QuadSphereParams) -> Result<LowPolyMes
         }
     }
 
-    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    let mut mesh = PolyMesh::from_geometry(vertices, faces);
     mesh.smooth_shading = params.smooth_shading;
     mesh.auto_smooth_angle_deg = if params.smooth_shading && !use_analytic_radial {
         Some(55.0)
@@ -355,9 +355,9 @@ pub fn half_cylinder_analytic_normal(region: HalfCylinderRegion, local_pos: Vec3
     }
 }
 
-/// Generates a watertight all-quad `Cube → All-Quad Half-Cylinder` [`LowPolyMesh`] with clean
+/// Generates a watertight all-quad `Cube → All-Quad Half-Cylinder` [`PolyMesh`] with clean
 /// hard-edge split shading between curved wall, flat cut plane, and top/bottom caps (`§2.1`).
-pub fn generate_half_cylinder_mesh(params: &HalfCylinderParams) -> Result<LowPolyMesh, CoreError> {
+pub fn generate_half_cylinder_mesh(params: &HalfCylinderParams) -> Result<PolyMesh, CoreError> {
     ensure_finite_vec3(params.center)?;
     ensure_finite_f32(params.radius)?;
     ensure_finite_f32(params.height)?;
@@ -474,7 +474,7 @@ pub fn generate_half_cylinder_mesh(params: &HalfCylinderParams) -> Result<LowPol
         }
     }
 
-    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    let mut mesh = PolyMesh::from_geometry(vertices, faces);
     // Adaptive auto-smooth keeps curved wall smooth even at coarse radial subdivisions (e.g. n=2,
     // where adjacent curved wall dihedral reaches ~67.5°) while still splitting 90° caps & cut plane.
     let smooth_threshold = (90.0_f32 / (n as f32) + 25.0).clamp(55.0, 82.0);
@@ -593,10 +593,10 @@ fn push_oriented_tri(
     faces.push(Face::new(idxs.to_vec(), material));
 }
 
-/// Generates a watertight, polygon-efficient `Bevel of Cube` [`LowPolyMesh`] using Inner-Core Clamp
+/// Generates a watertight, polygon-efficient `Bevel of Cube` [`PolyMesh`] using Inner-Core Clamp
 /// $L_k$ Superellipse projection and Edge-Only Subdivision (`12 + 24s + 8s²` triangles; `44` tris at
 /// `edge_segments = 1`, `§2.1`).
-pub fn generate_beveled_cube_mesh(params: &BeveledCubeParams) -> Result<LowPolyMesh, CoreError> {
+pub fn generate_beveled_cube_mesh(params: &BeveledCubeParams) -> Result<PolyMesh, CoreError> {
     ensure_finite_vec3(params.center)?;
     ensure_finite_vec3(params.half_extents)?;
     ensure_finite_f32(params.bevel_radius)?;
@@ -639,7 +639,7 @@ pub fn generate_beveled_cube_mesh(params: &BeveledCubeParams) -> Result<LowPolyM
             Face::with_uvs(vec![7, 6, 2, 3], m, unit_uv.clone()),
             Face::with_uvs(vec![0, 1, 5, 4], m, unit_uv),
         ];
-        return Ok(LowPolyMesh::from_geometry(verts, faces));
+        return Ok(PolyMesh::from_geometry(verts, faces));
     }
 
     let s = params.edge_segments;
@@ -906,7 +906,7 @@ pub fn generate_beveled_cube_mesh(params: &BeveledCubeParams) -> Result<LowPolyM
             .collect();
     }
 
-    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    let mut mesh = PolyMesh::from_geometry(vertices, faces);
     // Flat chamfer (k ~ 1.0) uses hard-angle split; rounded/squircle fillets use smooth weighted shading.
     mesh.smooth_shading = true;
     mesh.auto_smooth_angle_deg = if k <= 1.15 || s == 1 {

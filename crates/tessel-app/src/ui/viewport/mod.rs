@@ -778,7 +778,7 @@ pub fn handle_viewport_navigation_shortcuts(
         return false;
     }
 
-    if key_tab && scene.active_mode == AppMode::LowPoly {
+    if key_tab && scene.active_mode == AppMode::Poly {
         cancel_edit_marquee(ctx);
         if scene.is_mesh_edit_active() {
             scene.set_mesh_edit_mode(MeshEditMode::Object);
@@ -1071,7 +1071,7 @@ pub fn show_viewport(
         let view_locked = scene.is_view_renderer_locked();
         let is_pixel_2d = scene.active_mode == AppMode::Pixel && !view_locked;
 
-        if (scene.active_mode != AppMode::LowPoly || view_locked)
+        if (scene.active_mode != AppMode::Poly || view_locked)
             && matches!(
                 *interaction_tool,
                 ViewportInteractionTool::PlacePrimitive(_)
@@ -1555,7 +1555,7 @@ pub fn show_viewport(
                                 }
                             }
                         }
-                        AppMode::LowPoly => {
+                        AppMode::Poly => {
                             #[derive(Clone)]
                             struct SculptDragSession {
                                 scene_uid: u64,
@@ -1665,7 +1665,7 @@ pub fn show_viewport(
                                                         {
                                                             let prev =
                                                                 tessel_core::apply_sculpt_stroke(
-                                                                    tessel_core::LowPolyMesh::cow_mut(mesh_arc),
+                                                                    tessel_core::PolyMesh::cow_mut(mesh_arc),
                                                                     tessel_core::SculptStrokeParams {
                                                                         brush: scene.sculpt_brush,
                                                                         center: h.point.to_array(),
@@ -1860,7 +1860,7 @@ pub fn show_viewport(
                                             if let Some(mesh_arc) =
                                                 scene.lowpoly_meshes.get_mut(&sess.node_id)
                                             {
-                                                let mesh = tessel_core::LowPolyMesh::cow_mut(mesh_arc);
+                                                let mesh = tessel_core::PolyMesh::cow_mut(mesh_arc);
                                                 mesh.vertices = sess.original_vertices;
                                                 mesh.mark_dirty();
                                             }
@@ -2169,7 +2169,7 @@ pub fn show_viewport(
         if !is_pixel_2d
             && !*render_preview
             && !view_locked
-            && scene.active_mode == AppMode::LowPoly
+            && scene.active_mode == AppMode::Poly
             && scene.active_lowpoly_node().is_some()
         {
             show_lowpoly_edit_mode_bar(

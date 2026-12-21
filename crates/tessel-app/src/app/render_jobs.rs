@@ -342,7 +342,7 @@ fn poll_export_and_import_jobs(studio: &mut StudioState, dirty: &mut bool) {
                                     name,
                                     mesh: Box::new(mesh),
                                 },
-                                Command::SetMode(tessel_core::AppMode::LowPoly),
+                                Command::SetMode(tessel_core::AppMode::Poly),
                             ]),
                         ) {
                             let msg = format!("Import 3D mesh failed: {err}");

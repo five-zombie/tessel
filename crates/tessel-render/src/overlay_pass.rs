@@ -14,10 +14,10 @@ use crate::shaders;
 use crate::vertex::CameraUniform;
 
 pub const GIZMO_AXIS_LEN: f32 = 0.85;
-/// Total visible low-poly face count above which `AppMode::LowPoly` switches to
+/// Total visible low-poly face count above which `AppMode::Poly` switches to
 /// selected-only wireframe (`O5`) to keep overlay vertex buffers & overdraw bounded.
 pub const LOWPOLY_SELECTED_ONLY_FACE_THRESHOLD: usize = 512;
-/// Hard per-frame line-segment budget for `AppMode::LowPoly` wireframe overlays (`O5`).
+/// Hard per-frame line-segment budget for `AppMode::Poly` wireframe overlays (`O5`).
 pub const MAX_LOWPOLY_WIREFRAME_SEGMENTS: usize = 8_192;
 /// Maximum unselected vertex crosshair markers drawn per frame in Edit Mode (`UX3`).
 pub const MAX_EDIT_VERTEX_MARKERS: usize = 1_024;
@@ -244,7 +244,7 @@ impl OverlayPass {
                         push_transformed_wire_box(&mut lines, world_mat, min, max, amber);
                     }
                 }
-                AppMode::LowPoly => {
+                AppMode::Poly => {
                     append_lowpoly_wireframe_lines(scene, &mut lines, amber, wire_color);
                 }
                 AppMode::Character => {
@@ -1445,7 +1445,7 @@ fn push_vertex_octahedron(out: &mut Vec<OverlayVertex>, pos: Vec3, radius: f32, 
 fn append_edit_mode_sub_element_overlays(
     scene: &SceneState,
     node_id: NodeId,
-    mesh: &tessel_core::LowPolyMesh,
+    mesh: &tessel_core::PolyMesh,
     world_verts: &[Vec3],
     lines: &mut Vec<OverlayVertex>,
     seen_edges: &mut HashSet<(usize, usize)>,
@@ -1905,14 +1905,14 @@ fn push_decal_gizmo(
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use tessel_core::{Command, FaceId, HistoryStack, LowPolyMesh, PaletteIndex, PrimitiveKind};
+    use tessel_core::{Command, FaceId, HistoryStack, PaletteIndex, PolyMesh, PrimitiveKind};
 
     #[test]
     fn lowpoly_wireframe_deduplicates_shared_edges_and_highlights_selected_face() {
         let mut scene = SceneState::new();
         let mut history = HistoryStack::new();
         history
-            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .execute(&mut scene, Command::SetMode(AppMode::Poly))
             .unwrap();
         history
             .execute(
@@ -1948,7 +1948,7 @@ mod tests {
         let mut scene = SceneState::new();
         let mut history = HistoryStack::new();
         history
-            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .execute(&mut scene, Command::SetMode(AppMode::Poly))
             .unwrap();
 
         // Create a small selected cube (6 faces) and a dense background mesh (> 512 faces).
@@ -1971,13 +1971,13 @@ mod tests {
             tessel_core::SceneNode {
                 id: dense_id,
                 name: "DenseBackdrop".into(),
-                kind: tessel_core::NodeKind::LowPolyMesh,
+                kind: tessel_core::NodeKind::PolyMesh,
                 visible: true,
                 parent: None,
                 transform: tessel_core::Transform::default(),
             },
         );
-        let mut dense_mesh = LowPolyMesh::new();
+        let mut dense_mesh = PolyMesh::new();
         for i in 0..700 {
             let x = i as f32 * 0.1;
             let base = dense_mesh.vertices.len();
@@ -2012,13 +2012,13 @@ mod tests {
             tessel_core::SceneNode {
                 id: huge_id,
                 name: "HugeUnselected".into(),
-                kind: tessel_core::NodeKind::LowPolyMesh,
+                kind: tessel_core::NodeKind::PolyMesh,
                 visible: true,
                 parent: None,
                 transform: tessel_core::Transform::default(),
             },
         );
-        let mut huge_mesh = LowPolyMesh::new();
+        let mut huge_mesh = PolyMesh::new();
         for i in 0..5_000 {
             let x = i as f32 * 0.1;
             let base = huge_mesh.vertices.len();
@@ -2102,7 +2102,7 @@ mod tests {
         let mut scene = SceneState::new();
         let mut history = HistoryStack::new();
         history
-            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .execute(&mut scene, Command::SetMode(AppMode::Poly))
             .unwrap();
         history
             .execute(

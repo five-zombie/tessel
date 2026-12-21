@@ -10,7 +10,7 @@ use crate::mesh::texture::{MeshTexture, MAX_MESH_TEX_SIZE};
 use crate::palette::PaletteIndex;
 
 use super::super::face::Face;
-use super::super::lowpoly::LowPolyMesh;
+use super::super::poly::PolyMesh;
 
 /// Maximum number of LOD levels allowed in a single export request (`D3b`).
 pub const MAX_LOD_LEVELS: usize = 6;
@@ -262,10 +262,7 @@ fn blend_skin_weights(
 /// iterative edge collapse (`D3b`), preserving UVs, palette materials, vertex colors, and skin weights.
 ///
 /// Ratios `>= 0.999` return an exact lossless clone of `mesh`.
-pub fn decimate_mesh_for_lod(
-    mesh: &LowPolyMesh,
-    target_ratio: f32,
-) -> Result<LowPolyMesh, CoreError> {
+pub fn decimate_mesh_for_lod(mesh: &PolyMesh, target_ratio: f32) -> Result<PolyMesh, CoreError> {
     if !target_ratio.is_finite() || !(MIN_LOD_RATIO..=1.0).contains(&target_ratio) {
         return Err(CoreError::OutOfBounds);
     }
@@ -719,7 +716,7 @@ pub fn decimate_mesh_for_lod(
         return Ok(mesh.clone());
     }
 
-    Ok(LowPolyMesh {
+    Ok(PolyMesh {
         vertices: new_vertices,
         faces: new_faces,
         texture: mesh.texture.clone(),
@@ -751,9 +748,9 @@ pub fn decimate_mesh_for_lod(
 
 /// Generates an ordered LOD chain `(ratio, LowPolyMesh)` from highest to lowest detail (`D3b`).
 pub fn generate_mesh_lods(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     ratios: &[f32],
-) -> Result<Vec<(f32, LowPolyMesh)>, CoreError> {
+) -> Result<Vec<(f32, PolyMesh)>, CoreError> {
     let normalized = normalize_lod_ratios(ratios)?;
     let mut out = Vec::with_capacity(normalized.len());
     for ratio in normalized {
@@ -766,8 +763,8 @@ pub fn generate_mesh_lods(
 /// Re-bakes a tangent-space normal map transferring high-poly (`high_poly`) surface detail onto
 /// a decimated low-poly (`low_poly`) LOD mesh in `low_poly`'s UV space (`AR4.1`, `au-028`).
 pub fn rebake_lod_tangent_normal_map(
-    high_poly: &LowPolyMesh,
-    low_poly: &LowPolyMesh,
+    high_poly: &PolyMesh,
+    low_poly: &PolyMesh,
     resolution: u32,
     dilation_px: u32,
 ) -> Result<MeshTexture, CoreError> {
@@ -929,7 +926,7 @@ pub fn rebake_lod_tangent_normal_map(
 }
 
 fn sample_high_poly_smooth_normal(
-    high_poly: &LowPolyMesh,
+    high_poly: &PolyMesh,
     smooth_normals: &[Vec3],
     face_idx: usize,
     hit_point: Vec3,
@@ -999,7 +996,7 @@ mod tests {
     use crate::mesh::PrimitiveKind;
     use crate::palette::PaletteIndex;
 
-    fn tri_count(mesh: &LowPolyMesh) -> usize {
+    fn tri_count(mesh: &PolyMesh) -> usize {
         mesh.faces
             .iter()
             .map(|f| f.vertices.len().saturating_sub(2))

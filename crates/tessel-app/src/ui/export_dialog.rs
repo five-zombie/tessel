@@ -645,7 +645,7 @@ mod tests {
     #[test]
     fn is_3d_turntable_gif_routes_by_mode_and_canvas() {
         let mut scene = SceneState::new();
-        scene.active_mode = AppMode::LowPoly;
+        scene.active_mode = AppMode::Poly;
         assert!(is_3d_turntable_gif(&scene, ExportFormat::Gif));
         assert!(!is_3d_turntable_gif(&scene, ExportFormat::Glb));
 

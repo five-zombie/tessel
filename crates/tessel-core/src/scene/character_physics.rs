@@ -1471,11 +1471,11 @@ fn transform_aabb_bounds(mat: Mat4, min: Vec3, max: Vec3) -> Option<(Vec3, Vec3)
 mod tests {
     use super::*;
     use crate::command::{Command, HistoryStack};
-    use crate::mesh::{Face, LowPolyMesh, PrimitiveKind};
+    use crate::mesh::{Face, PolyMesh, PrimitiveKind};
     use crate::palette::PaletteIndex;
     use crate::scene::{GroupPath, GroupTypeFile, NodeId, OccluderRole, Transform};
 
-    fn make_box_mesh(min: Vec3, max: Vec3) -> LowPolyMesh {
+    fn make_box_mesh(min: Vec3, max: Vec3) -> PolyMesh {
         let mat = PaletteIndex::new(1).unwrap();
         let vertices = vec![
             Vec3::new(min.x, min.y, min.z),
@@ -1519,14 +1519,14 @@ mod tests {
                 uvs: vec![],
             },
         ];
-        LowPolyMesh {
+        PolyMesh {
             vertices,
             faces,
             ..Default::default()
         }
     }
 
-    fn make_ramp_mesh(x_half: f32, z_start: f32, z_end: f32, y_top: f32) -> LowPolyMesh {
+    fn make_ramp_mesh(x_half: f32, z_start: f32, z_end: f32, y_top: f32) -> PolyMesh {
         let mat = PaletteIndex::new(1).unwrap();
         // Wedge rising from y=0 at z_start to y=y_top at z_end (with z_end < z_start).
         let vertices = vec![
@@ -1557,7 +1557,7 @@ mod tests {
                 uvs: vec![],
             },
         ];
-        LowPolyMesh {
+        PolyMesh {
             vertices,
             faces,
             ..Default::default()
@@ -1568,7 +1568,7 @@ mod tests {
         scene: &mut SceneState,
         history: &mut HistoryStack,
         name: &str,
-        mesh: LowPolyMesh,
+        mesh: PolyMesh,
         group: &str,
         profile: CollisionProfile,
         role: OccluderRole,

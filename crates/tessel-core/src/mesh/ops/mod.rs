@@ -36,7 +36,7 @@ pub use voxel_remesh::*;
 /// Computes area-weighted smooth per-vertex normals across all faces of `mesh`,
 /// fanning every polygon `1..(len - 1)` so quads and n-gons with non-planar or
 /// collinear initial corners receive accurate normals.
-pub(crate) fn compute_smooth_vertex_normals(mesh: &super::lowpoly::LowPolyMesh) -> Vec<glam::Vec3> {
+pub(crate) fn compute_smooth_vertex_normals(mesh: &super::poly::PolyMesh) -> Vec<glam::Vec3> {
     let mut normals = vec![glam::Vec3::ZERO; mesh.vertices.len()];
     for face in &mesh.faces {
         let len = face.vertices.len();

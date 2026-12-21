@@ -3,11 +3,11 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::voxel::{VoxelCoord, VoxelVolume};
 
-use super::lowpoly::LowPolyMesh;
 use super::ops::{
     MeshBridgeMode, MeshBridgeParams, VoxelRemeshMode, VoxelRemeshParams, MAX_CSG_INPUT_TRIANGLES,
     MAX_ORGANIC_REMESH_GRID_CELLS,
 };
+use super::poly::PolyMesh;
 use super::texture::MAX_MESH_TEX_SIZE;
 
 /// Soft warning threshold for a single mesh's triangle count on heavy geometry/baking operations (`D2c`).
@@ -103,7 +103,7 @@ pub fn resolve_polyguard_hard_limit(max_triangles_override: Option<usize>) -> us
 ///
 /// Iteration 1 turns every `k`-gon into `k` quads (`2*k` triangles). Every subsequent iteration
 /// turns each quad into 4 quads (`4x` faces and `4x` triangles).
-pub fn estimate_smooth_subdivide_counts(mesh: &LowPolyMesh, iterations: u32) -> (usize, usize) {
+pub fn estimate_smooth_subdivide_counts(mesh: &PolyMesh, iterations: u32) -> (usize, usize) {
     let cur_faces = mesh.faces.len();
     let cur_tris = mesh.triangle_count();
     if iterations == 0 || cur_faces == 0 {
@@ -122,7 +122,7 @@ pub fn estimate_smooth_subdivide_counts(mesh: &LowPolyMesh, iterations: u32) -> 
 
 /// Evaluates the Polycount Guard for `mesh_smooth_subdivide` before running subdivision (`D2c`).
 pub fn evaluate_smooth_subdivide_guard(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     iterations: u32,
     max_triangles_override: Option<usize>,
 ) -> PolyGuardReport {
@@ -294,7 +294,7 @@ pub fn evaluate_texture_bake_guard(
 }
 
 /// Quickly estimates `(padded_grid_cells, estimated_triangles)` for converting `volume` into a
-/// `LowPolyMesh` under `mode`, counting exposed voxel faces in `O(V)` without allocating geometry (`D2c`).
+/// `PolyMesh` under `mode`, counting exposed voxel faces in `O(V)` without allocating geometry (`D2c`).
 pub fn estimate_voxel_remesh_counts(volume: &VoxelVolume, mode: VoxelRemeshMode) -> (usize, usize) {
     let Some((bmin, bmax)) = volume.bounds() else {
         return (0, 0);
@@ -450,14 +450,14 @@ pub fn evaluate_voxel_remesh_guard(
 
 /// Evaluates the Polycount Guard for `mesh_bridge` (`voxel_remesh` and `edge_loop` modes) (`D2c`).
 pub fn evaluate_bridge_remesh_guard(
-    target: &LowPolyMesh,
-    other: Option<&LowPolyMesh>,
+    target: &PolyMesh,
+    other: Option<&PolyMesh>,
     params: &MeshBridgeParams,
     max_triangles_override: Option<usize>,
 ) -> PolyGuardReport {
     let operation = "mesh_bridge".to_string();
     let target_tris = target.triangle_count();
-    let other_tris = other.map_or(0, LowPolyMesh::triangle_count);
+    let other_tris = other.map_or(0, PolyMesh::triangle_count);
     let current_triangles = target_tris.saturating_add(other_tris);
     let hard_limit = resolve_polyguard_hard_limit(max_triangles_override);
     let warn_threshold = DEFAULT_POLYGUARD_WARN_TRIANGLES.min(hard_limit);

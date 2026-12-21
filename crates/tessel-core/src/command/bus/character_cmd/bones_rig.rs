@@ -6,7 +6,7 @@ use crate::character::{
 use crate::command::bus::PropertyPatch;
 use crate::command::bus::{Command, UndoDelta};
 use crate::error::CoreError;
-use crate::mesh::LowPolyMesh;
+use crate::mesh::PolyMesh;
 use crate::scene::NodeKind;
 use crate::scene::SceneState;
 use crate::scene::{NodeId, Transform};
@@ -138,7 +138,7 @@ pub(super) fn try_apply(
                         node_id: nid,
                         previous_mesh: Arc::clone(mesh_arc),
                     });
-                    let mesh = LowPolyMesh::cow_mut(mesh_arc);
+                    let mesh = PolyMesh::cow_mut(mesh_arc);
                     for sw in mesh.skin_weights.values_mut() {
                         for k in 0..4 {
                             if sw.weights[k] > 0.0 {
@@ -319,7 +319,7 @@ pub(super) fn try_apply(
                     node_id: nid,
                     previous_mesh: Arc::clone(mesh_arc),
                 });
-                let mesh = LowPolyMesh::cow_mut(mesh_arc);
+                let mesh = PolyMesh::cow_mut(mesh_arc);
                 if !has_remaining_bones {
                     mesh.skin_weights.clear();
                 } else {
@@ -601,7 +601,7 @@ pub(super) fn try_apply(
                 .get(node_id)
                 .ok_or(CoreError::NodeNotFound(*node_id))?;
             let node_kind = node.kind;
-            if !matches!(node_kind, NodeKind::VoxelVolume | NodeKind::LowPolyMesh) {
+            if !matches!(node_kind, NodeKind::VoxelVolume | NodeKind::PolyMesh) {
                 return Err(CoreError::OutOfBounds);
             }
             let rig = scene

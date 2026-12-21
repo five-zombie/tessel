@@ -208,7 +208,7 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "project_export",
-            "description": "Export the current scene inside the allowed export directory (or active authorized workspace root when workspace_id / X-Tessel-Workspace-Id is supplied). Format matrix: glb/obj/stl export 3D geometry (Voxel/LowPoly/Character) with optional custom_scale, up_axis (y_up/z_up), pivot (keep/bottom_center/center/min_corner), and selected_only; glb also supports generate_lods (e.g. [1.0, 0.5, 0.25] emitting MSFT_lod + sibling _lodN.glb files), merge_texture_atlas (atlas_max_size/atlas_padding), preserve_instances (default true), split_palette_materials (default true, consistent Palette_NNN_Name materials), deduplicate_vertices, and quantize_mesh (Phase D3b); vox exports the active VoxelVolume; png/gif export the active PixelCanvas (gif supports gif_quality 1..=100 and gif_loop_count).",
+            "description": "Export the current scene inside the allowed export directory (or active authorized workspace root when workspace_id / X-Tessel-Workspace-Id is supplied). Format matrix: glb/obj/stl export 3D geometry (Voxel/Poly/Character) with optional custom_scale, up_axis (y_up/z_up), pivot (keep/bottom_center/center/min_corner), and selected_only; glb also supports generate_lods (e.g. [1.0, 0.5, 0.25] emitting MSFT_lod + sibling _lodN.glb files), merge_texture_atlas (atlas_max_size/atlas_padding), preserve_instances (default true), split_palette_materials (default true, consistent Palette_NNN_Name materials), deduplicate_vertices, and quantize_mesh (Phase D3b); vox exports the active VoxelVolume; png/gif export the active PixelCanvas (gif supports gif_quality 1..=100 and gif_loop_count).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -244,7 +244,7 @@ pub(super) fn project_tools() -> Vec<Value> {
                     },
                     "preserve_instances": {
                         "type": "boolean",
-                        "description": "Preserve shared Arc<LowPolyMesh> links and mesh_instances as shared glTF mesh nodes (default true, Phase D3b)"
+                        "description": "Preserve shared Arc<PolyMesh> links and mesh_instances as shared glTF mesh nodes (default true, Phase D3b)"
                     },
                     "split_palette_materials": {
                         "type": "boolean",

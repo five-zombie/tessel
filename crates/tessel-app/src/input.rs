@@ -186,7 +186,7 @@ pub fn handle_global_shortcuts(
             } else if i.key_pressed(egui::Key::Num2) {
                 Some(AppMode::Voxel)
             } else if i.key_pressed(egui::Key::Num3) {
-                Some(AppMode::LowPoly)
+                Some(AppMode::Poly)
             } else if i.key_pressed(egui::Key::Num4) {
                 Some(AppMode::Character)
             } else {
@@ -280,7 +280,7 @@ pub fn handle_global_shortcuts(
             match target_mode {
                 AppMode::Pixel => scene.set_sub_element_mode(tessel_core::SubElementMode::Vertex),
                 AppMode::Voxel => scene.set_sub_element_mode(tessel_core::SubElementMode::Edge),
-                AppMode::LowPoly => scene.set_sub_element_mode(tessel_core::SubElementMode::Face),
+                AppMode::Poly => scene.set_sub_element_mode(tessel_core::SubElementMode::Face),
                 AppMode::Character => {}
             }
         } else if scene.active_mode != target_mode {
@@ -451,7 +451,7 @@ pub fn handle_global_shortcuts(
                 }
             }
         }
-        AppMode::Voxel | AppMode::LowPoly => {}
+        AppMode::Voxel | AppMode::Poly => {}
     }
 
     last_err
@@ -607,7 +607,7 @@ mod tests {
                 },
             )
             .unwrap();
-        scene.active_mode = AppMode::LowPoly;
+        scene.active_mode = AppMode::Poly;
 
         let ctx = egui::Context::default();
         let mut cam3d = OrbitCamera::new();
@@ -791,7 +791,7 @@ mod tests {
         let mut scene = SceneState::new();
         let mut history = HistoryStack::new();
         history
-            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .execute(&mut scene, Command::SetMode(AppMode::Poly))
             .unwrap();
         history
             .execute(

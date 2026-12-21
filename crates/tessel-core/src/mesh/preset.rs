@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::palette::{PaletteEntry, Rgba8};
 
-use super::lowpoly::MeshMaterial;
+use super::poly::MeshMaterial;
 use super::smart_material::SmartMaterialNoiseKind;
 
 /// Built-in physically-motivated PBR material presets for rapid look-dev (`C3a`).

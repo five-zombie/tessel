@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
-use super::super::lowpoly::LowPolyMesh;
+use super::super::poly::PolyMesh;
 use super::super::texture::MeshTexture;
 
 /// Minimum allowed texture atlas side length in pixels (`D3b`).
@@ -84,7 +84,7 @@ pub struct PackedAtlas {
 
 /// Returns `true` when every face UV on `mesh` is finite and lies within `[-0.01, 1.01]`,
 /// ensuring repeating/tiling meshes are not distorted by atlas remapping.
-pub fn mesh_uvs_in_unit_square(mesh: &LowPolyMesh) -> bool {
+pub fn mesh_uvs_in_unit_square(mesh: &PolyMesh) -> bool {
     if mesh.faces.is_empty() {
         return false;
     }
@@ -108,7 +108,7 @@ pub fn mesh_uvs_in_unit_square(mesh: &LowPolyMesh) -> bool {
 }
 
 /// Remaps every face corner UV on `mesh` from `[0, 1]^2` into `rect`.
-pub fn remap_mesh_uvs_to_atlas(mesh: &mut LowPolyMesh, rect: &AtlasUvRect) {
+pub fn remap_mesh_uvs_to_atlas(mesh: &mut PolyMesh, rect: &AtlasUvRect) {
     for face in &mut mesh.faces {
         for uv in &mut face.uvs {
             let u = uv[0].clamp(0.0, 1.0);

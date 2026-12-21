@@ -512,7 +512,7 @@ pub(super) fn execute(
                             return Err(AiError::Core(tessel_core::CoreError::GroupTypeMismatch {
                                 group_path: entry.group_path.to_string(),
                                 expected: entry.type_file.to_string(),
-                                kind: tessel_core::NodeKind::LowPolyMesh,
+                                kind: tessel_core::NodeKind::PolyMesh,
                             }));
                         }
                     }
@@ -620,7 +620,7 @@ pub(super) fn execute(
                         tessel_core::PrefabSubtreeNode {
                             local_id: 2,
                             name: name.clone(),
-                            kind: tessel_core::NodeKind::LowPolyMesh,
+                            kind: tessel_core::NodeKind::PolyMesh,
                             visible: true,
                             parent_local_id: Some(1),
                             transform: tessel_core::Transform::default(),

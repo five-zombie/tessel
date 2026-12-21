@@ -3,7 +3,7 @@ use std::io::Cursor;
 
 use glam::Mat4;
 use image::{ImageFormat, RgbaImage};
-use tessel_core::{LowPolyMesh, MeshMaterial, NodeId, SceneState};
+use tessel_core::{MeshMaterial, NodeId, PolyMesh, SceneState};
 
 use crate::error::IoError;
 
@@ -218,7 +218,7 @@ pub(super) fn collect_node_transform_animated(
 pub(super) fn is_morphed_export_node(
     scene: &SceneState,
     node_id: tessel_core::NodeId,
-    mesh: &tessel_core::LowPolyMesh,
+    mesh: &tessel_core::PolyMesh,
     vis_animated: &std::collections::BTreeSet<tessel_core::NodeId>,
     trs_animated: &std::collections::BTreeSet<tessel_core::NodeId>,
 ) -> bool {
@@ -260,12 +260,12 @@ pub(super) fn collect_visibility_animated_nodes(scene: &SceneState) -> BTreeSet<
     set
 }
 
-/// Returns `true` when a `LowPolyMesh` requires a dedicated glTF primitive/node
+/// Returns `true` when a `PolyMesh` requires a dedicated glTF primitive/node
 /// rather than being merged into the shared palette-indexed static mesh.
 pub(super) fn is_custom_export_mesh(
     scene: &SceneState,
     node_id: NodeId,
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     vis_animated: &BTreeSet<NodeId>,
     node_trs_animated: &BTreeSet<NodeId>,
 ) -> bool {

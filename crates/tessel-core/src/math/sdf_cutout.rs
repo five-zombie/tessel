@@ -11,7 +11,7 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::mesh::{check_generated_triangle_limit, Face, LowPolyMesh};
+use crate::mesh::{check_generated_triangle_limit, Face, PolyMesh};
 use crate::palette::PaletteIndex;
 
 use super::nano::{ensure_finite_f32, ensure_finite_vec3, lerp_f32, MATH_EPSILON};
@@ -183,7 +183,7 @@ pub struct SdfCutoutParams {
 /// Output summary & generated mesh for an adaptive localized SDF cutout (`§2.1`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SdfCutoutResult {
-    pub mesh: LowPolyMesh,
+    pub mesh: PolyMesh,
     /// Exact analytic opening width (`CylinderFraction`) or opening radius (`SphereFraction`), when applicable.
     pub opening_metric: Option<f32>,
     /// Effective local cell spacing inside the cutout AABB (guaranteed `<= slit_width / 2` for `ThinSlit` within budget).
@@ -1000,7 +1000,7 @@ pub fn generate_sdf_cutout_mesh(params: &SdfCutoutParams) -> Result<SdfCutoutRes
     let est_tris = faces.len() * 2;
     check_generated_triangle_limit("sdf_cutout", est_tris, params.max_triangles)?;
 
-    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    let mut mesh = PolyMesh::from_geometry(vertices, faces);
     mesh.smooth_shading = true;
     mesh.auto_smooth_angle_deg = Some(42.0);
 

@@ -9,7 +9,7 @@ use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::mesh::{check_generated_triangle_limit, Face, LowPolyMesh};
+use crate::mesh::{check_generated_triangle_limit, Face, PolyMesh};
 use crate::palette::PaletteIndex;
 
 use super::nano::{
@@ -121,7 +121,7 @@ impl Default for KnifeCutParams {
 /// Output summary & generated mesh for localized knife-cut ribbon engraving (`§2.1`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct KnifeCutResult {
-    pub mesh: LowPolyMesh,
+    pub mesh: PolyMesh,
     pub groove_length: f32,
     pub effective_half_width: f32,
     pub ribbon_segments: usize,
@@ -793,7 +793,7 @@ pub fn generate_knife_cut_mesh(params: &KnifeCutParams) -> Result<KnifeCutResult
     crease_edges.sort_unstable();
     crease_edges.dedup();
 
-    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    let mut mesh = PolyMesh::from_geometry(vertices, faces);
     mesh.smooth_shading = true;
     mesh.auto_smooth_angle_deg = Some(35.0);
     mesh.crease_edges = crease_edges;

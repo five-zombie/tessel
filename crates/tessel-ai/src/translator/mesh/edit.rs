@@ -288,7 +288,7 @@ pub(super) fn execute(
                 "ok": true,
                 "node_id": node_id.0,
                 "type_file": node_tf.as_str(),
-                "entity_kind": tessel_core::NodeKind::LowPolyMesh.entity_label_for_tier(Some(node_tf)),
+                "entity_kind": tessel_core::NodeKind::PolyMesh.entity_label_for_tier(Some(node_tf)),
                 "max_triangles_per_mesh": node_tf.max_triangles_per_mesh(),
                 "vertex_count": mesh.vertices.len(),
                 "face_count": mesh.faces.len(),

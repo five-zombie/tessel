@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::mesh::face::Face;
-use crate::mesh::lowpoly::LowPolyMesh;
 use crate::mesh::npr::validate_mesh_topology;
+use crate::mesh::poly::PolyMesh;
 use crate::palette::PaletteIndex;
 
 /// Maximum input triangles per operand accepted by CSG Boolean (`D2a`).
@@ -52,7 +52,7 @@ impl CsgOperation {
 /// Summary and output mesh returned by [`boolean_meshes`] (`D2a`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CsgBooleanResult {
-    pub mesh: LowPolyMesh,
+    pub mesh: PolyMesh,
     pub operation: CsgOperation,
     pub non_manifold_edges: usize,
     pub boundary_edges: usize,
@@ -615,7 +615,7 @@ struct TriConstraints {
 }
 
 fn extract_input_triangles(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     rel_mat: DMat4,
     flip_winding: bool,
     pool: &mut VertexPool,
@@ -1523,16 +1523,16 @@ fn subdivide_constrained_triangle(
     (out_tris, new_edge_splits)
 }
 
-fn count_boundary_edges(mesh: &LowPolyMesh) -> usize {
+fn count_boundary_edges(mesh: &PolyMesh) -> usize {
     super::topology::count_mesh_boundary_edges(mesh)
 }
 
 fn run_csg_pass(
-    mesh_a: &LowPolyMesh,
-    mesh_b: &LowPolyMesh,
+    mesh_a: &PolyMesh,
+    mesh_b: &PolyMesh,
     b_to_a: DMat4,
     operation: CsgOperation,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     let flip_b = b_to_a.determinant() < 0.0;
     let mut pool = VertexPool::new(WELD_TOL);
 
@@ -1703,7 +1703,7 @@ fn run_csg_pass(
         deduped.push(Some((v, mat)));
     }
 
-    // Compact used vertices deterministically into output `LowPolyMesh`.
+    // Compact used vertices deterministically into output `PolyMesh`.
     let mut vert_remap: BTreeMap<usize, usize> = BTreeMap::new();
     let mut out_vertices: Vec<Vec3> = Vec::new();
     let mut out_faces: Vec<Face> = Vec::new();
@@ -1731,7 +1731,7 @@ fn run_csg_pass(
         return Err(CoreError::OutOfBounds);
     }
 
-    let mut out_mesh = LowPolyMesh {
+    let mut out_mesh = PolyMesh {
         vertices: out_vertices,
         faces: out_faces,
         texture: mesh_a.texture.clone(),
@@ -1766,7 +1766,7 @@ fn run_csg_pass(
 /// Dissolves unnecessary interior triangulation diagonals shared by coplanar, same-material
 /// triangle pairs into strictly convex manifold quads (`AR4.2`, `au-024`), producing cleaner
 /// architectural CSG topology ready for `mesh_loop_cut`. Returns the number of merged quads.
-pub fn remerge_coplanar_quads(mesh: &mut LowPolyMesh) -> usize {
+pub fn remerge_coplanar_quads(mesh: &mut PolyMesh) -> usize {
     const COPLANAR_MIN_DOT: f32 = 0.9995;
     const MIN_CORNER_SIN: f32 = 0.08;
 
@@ -1947,9 +1947,9 @@ pub fn remerge_coplanar_quads(mesh: &mut LowPolyMesh) -> usize {
 /// `mesh_a` (with `world_a`) and `mesh_b` (with `world_b`), returning the result in `mesh_a`'s
 /// local coordinate space (`D2a`).
 pub fn boolean_meshes(
-    mesh_a: &LowPolyMesh,
+    mesh_a: &PolyMesh,
     world_a: Mat4,
-    mesh_b: &LowPolyMesh,
+    mesh_b: &PolyMesh,
     world_b: Mat4,
     operation: CsgOperation,
 ) -> Result<CsgBooleanResult, CoreError> {
@@ -2017,8 +2017,8 @@ pub fn boolean_meshes(
 
 /// Convenience wrapper for [`boolean_meshes`] when both meshes already share the same local space.
 pub fn boolean_meshes_local(
-    mesh_a: &LowPolyMesh,
-    mesh_b: &LowPolyMesh,
+    mesh_a: &PolyMesh,
+    mesh_b: &PolyMesh,
     operation: CsgOperation,
 ) -> Result<CsgBooleanResult, CoreError> {
     boolean_meshes(mesh_a, Mat4::IDENTITY, mesh_b, Mat4::IDENTITY, operation)
@@ -2030,7 +2030,7 @@ mod tests {
     use crate::mesh::ops::create_primitive;
     use crate::mesh::PrimitiveKind;
 
-    fn signed_mesh_volume(mesh: &LowPolyMesh) -> f64 {
+    fn signed_mesh_volume(mesh: &PolyMesh) -> f64 {
         let mut vol6 = 0.0_f64;
         for f in &mesh.faces {
             if f.vertices.len() < 3 {

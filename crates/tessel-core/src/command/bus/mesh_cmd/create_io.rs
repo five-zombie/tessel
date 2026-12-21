@@ -5,7 +5,7 @@ use crate::command::bus::insert_validated_scene_node;
 use crate::command::bus::{Command, UndoDelta};
 use crate::error::CoreError;
 use crate::mesh::{
-    ops as mesh_ops, FaceId, LowPolyMesh, MeshMaterial, MeshPaintLayer, MeshTexture, PrimitiveKind,
+    ops as mesh_ops, FaceId, MeshMaterial, MeshPaintLayer, MeshTexture, PolyMesh, PrimitiveKind,
     UvProjection, DEFAULT_MESH_TEX_SIZE,
 };
 use crate::palette::{PaletteEntry, PaletteIndex, Rgba8};
@@ -29,7 +29,7 @@ pub(super) fn try_apply(
             let (id, previous_selection) = insert_validated_scene_node(
                 scene,
                 name,
-                NodeKind::LowPolyMesh,
+                NodeKind::PolyMesh,
                 None,
                 Transform::default(),
             )?;
@@ -46,7 +46,7 @@ pub(super) fn try_apply(
         } => {
             let mesh = mesh_ops::create_terrain_mesh(params)?;
             let (id, previous_selection) =
-                insert_validated_scene_node(scene, name, NodeKind::LowPolyMesh, None, *transform)?;
+                insert_validated_scene_node(scene, name, NodeKind::PolyMesh, None, *transform)?;
             scene.lowpoly_meshes.insert(id, Arc::new(mesh));
             UndoDelta::RemoveNode {
                 id,
@@ -71,7 +71,7 @@ pub(super) fn try_apply(
             let (id, previous_selection) = insert_validated_scene_node(
                 scene,
                 name,
-                NodeKind::LowPolyMesh,
+                NodeKind::PolyMesh,
                 None,
                 Transform::default(),
             )?;
@@ -103,7 +103,7 @@ pub(super) fn try_apply(
             let (id, previous_selection) = insert_validated_scene_node(
                 scene,
                 name,
-                NodeKind::LowPolyMesh,
+                NodeKind::PolyMesh,
                 None,
                 Transform::default(),
             )?;
@@ -127,7 +127,7 @@ pub(super) fn try_apply(
             let (id, previous_selection) = insert_validated_scene_node(
                 scene,
                 name,
-                NodeKind::LowPolyMesh,
+                NodeKind::PolyMesh,
                 None,
                 Transform::default(),
             )?;
@@ -169,7 +169,7 @@ pub(super) fn try_apply(
                 .unwrap_or(Rgba8::rgb(235, 240, 248));
             let mesh = mesh_ops::create_billboard_mesh(params, base_color)?;
             let (id, previous_selection) =
-                insert_validated_scene_node(scene, name, NodeKind::LowPolyMesh, None, *transform)?;
+                insert_validated_scene_node(scene, name, NodeKind::PolyMesh, None, *transform)?;
             scene.lowpoly_meshes.insert(id, Arc::new(mesh));
             UndoDelta::RemoveNode {
                 id,
@@ -192,7 +192,7 @@ pub(super) fn try_apply(
                     SceneNode {
                         id,
                         name: format!("Ribbon_{}", id.0),
-                        kind: NodeKind::LowPolyMesh,
+                        kind: NodeKind::PolyMesh,
                         visible: true,
                         parent: None,
                         transform: Transform::default(),
@@ -204,7 +204,7 @@ pub(super) fn try_apply(
                 insert_validated_scene_node(
                     scene,
                     &params.name,
-                    NodeKind::LowPolyMesh,
+                    NodeKind::PolyMesh,
                     None,
                     Transform::default(),
                 )?

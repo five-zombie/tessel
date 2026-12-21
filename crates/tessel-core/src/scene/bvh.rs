@@ -141,7 +141,7 @@ impl TwoLevelBvh {
         self.geometry_gen = scene.geometry_gen();
         self.transform_gen = scene.transform_gen();
 
-        // Prune BLAS cache entries for nodes that no longer host a LowPolyMesh.
+        // Prune BLAS cache entries for nodes that no longer host a PolyMesh.
         self.blas_cache
             .retain(|id, _| scene.lowpoly_meshes.contains_key(id));
 
@@ -154,7 +154,7 @@ impl TwoLevelBvh {
         let mut max_y = f32::NEG_INFINITY;
 
         for (&id, node) in &scene.nodes {
-            if !matches!(node.kind, NodeKind::LowPolyMesh | NodeKind::VoxelVolume) {
+            if !matches!(node.kind, NodeKind::PolyMesh | NodeKind::VoxelVolume) {
                 continue;
             }
             let world_mat = self.world_matrices.matrix_or_identity(id);
@@ -162,7 +162,7 @@ impl TwoLevelBvh {
                 continue;
             }
             let (world_bounds, geom) = match node.kind {
-                NodeKind::LowPolyMesh => {
+                NodeKind::PolyMesh => {
                     let Some(mesh) = scene.lowpoly_meshes.get(&id) else {
                         continue;
                     };

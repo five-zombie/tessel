@@ -9,7 +9,7 @@ use glam::{DVec3, Mat3, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::mesh::{Face, LowPolyMesh};
+use crate::mesh::{Face, PolyMesh};
 use crate::palette::PaletteIndex;
 use crate::scene::{Transform, DEFAULT_STEP_UP_HEIGHT_M};
 
@@ -59,7 +59,7 @@ pub struct VoronoiCellShard {
     pub seed_point: Vec3,
     pub centroid: Vec3,
     pub volume: f32,
-    pub mesh: LowPolyMesh,
+    pub mesh: PolyMesh,
 }
 
 /// Result of [`fracture_mesh_voronoi`].
@@ -115,7 +115,7 @@ fn face_newell_normal(verts: &[Vec3]) -> Vec3 {
     normal.normalize_or_zero()
 }
 
-/// Converts a closed, watertight, convex [`LowPolyMesh`] into outward-oriented planar
+/// Converts a closed, watertight, convex [`PolyMesh`] into outward-oriented planar
 /// [`ClipPolyFace`] polygons and their half-space planes `(normal, d)` (`normal · x <= d`).
 ///
 /// Fails fast with [`CoreError::InvalidGeometry`] when `mesh` is open, non-manifold, degenerate,
@@ -127,7 +127,7 @@ struct ConvexPolyhedronData {
     clip_eps: f64,
 }
 
-fn mesh_to_convex_polyhedron(mesh: &LowPolyMesh) -> Result<ConvexPolyhedronData, CoreError> {
+fn mesh_to_convex_polyhedron(mesh: &PolyMesh) -> Result<ConvexPolyhedronData, CoreError> {
     if mesh.vertices.is_empty() || mesh.faces.len() < 4 {
         return Err(CoreError::InvalidGeometry {
             operation: "fracture_mesh_voronoi".into(),
@@ -546,8 +546,8 @@ fn clip_indexed_polyhedron_half_space(
     poly.faces = new_faces;
 }
 
-fn polyhedron_to_mesh(poly: &IndexedPolyhedron) -> LowPolyMesh {
-    let mut mesh = LowPolyMesh::new();
+fn polyhedron_to_mesh(poly: &IndexedPolyhedron) -> PolyMesh {
+    let mut mesh = PolyMesh::new();
     let mut remap = std::collections::BTreeMap::<usize, usize>::new();
 
     for pf in &poly.faces {
@@ -573,7 +573,7 @@ fn polyhedron_to_mesh(poly: &IndexedPolyhedron) -> LowPolyMesh {
     mesh
 }
 
-fn mesh_is_watertight_edges(mesh: &LowPolyMesh) -> bool {
+fn mesh_is_watertight_edges(mesh: &PolyMesh) -> bool {
     if mesh.faces.is_empty() {
         return false;
     }
@@ -596,7 +596,7 @@ fn mesh_is_watertight_edges(mesh: &LowPolyMesh) -> bool {
 /// Partitions `mesh`'s bounding volume into watertight 3D Voronoi cell shards using exact
 /// bisector half-space clipping, clustering seeds denser near `impact_point` (`§2.10`).
 pub fn fracture_mesh_voronoi(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     params: &VoronoiFractureParams,
 ) -> Result<VoronoiFractureResult, CoreError> {
     if mesh.vertices.is_empty() || mesh.faces.is_empty() {
@@ -844,12 +844,12 @@ pub fn solve_blondel_stairs(params: &BlondelStairParams) -> Result<BlondelStairS
     })
 }
 
-/// Generates a solid watertight stepped `LowPolyMesh` staircase complying with Blondel's Law (`§2.10`).
+/// Generates a solid watertight stepped `PolyMesh` staircase complying with Blondel's Law (`§2.10`).
 pub fn generate_blondel_stair_mesh(
     params: &BlondelStairParams,
-) -> Result<(BlondelStairSpec, LowPolyMesh), CoreError> {
+) -> Result<(BlondelStairSpec, PolyMesh), CoreError> {
     let spec = solve_blondel_stairs(params)?;
-    let mut mesh = LowPolyMesh::new();
+    let mut mesh = PolyMesh::new();
     let half_w = spec.width_m * 0.5;
     let mat = params.material;
     let n = spec.step_count;

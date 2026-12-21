@@ -1696,7 +1696,7 @@ fn show_cloth_grid_sub(
         let mesh_nodes: Vec<(NodeId, String)> = scene
             .nodes
             .values()
-            .filter(|n| n.kind == NodeKind::LowPolyMesh)
+            .filter(|n| n.kind == NodeKind::PolyMesh)
             .map(|n| (n.id, n.name.clone()))
             .collect();
         let explicit_tier = scene

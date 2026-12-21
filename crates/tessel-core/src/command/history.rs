@@ -1228,7 +1228,7 @@ mod tests {
             .execute(
                 &mut scene,
                 Command::Transaction(vec![
-                    Command::SetMode(AppMode::LowPoly),
+                    Command::SetMode(AppMode::Poly),
                     Command::SetViewRenderer {
                         active: true,
                         helper: None,
@@ -1283,7 +1283,7 @@ mod tests {
             .execute(&mut scene, Command::SetMode(AppMode::Pixel))
             .unwrap();
         history
-            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .execute(&mut scene, Command::SetMode(AppMode::Poly))
             .unwrap();
         history
             .execute(&mut scene, Command::SetMode(AppMode::Character))

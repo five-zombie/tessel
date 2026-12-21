@@ -56,7 +56,7 @@ enum LowPolyInstanceGroupKey {
 
 struct LowPolyMember<'a> {
     node_id: NodeId,
-    mesh: &'a Arc<tessel_core::LowPolyMesh>,
+    mesh: &'a Arc<tessel_core::PolyMesh>,
     node_mat: glam::Mat4,
     rest_node_mat: glam::Mat4,
     is_skinned: bool,
@@ -114,8 +114,8 @@ pub(super) struct PreparedPixel3D {
 fn evaluate_morphed_mesh(
     scene: &SceneState,
     leader_id: NodeId,
-    mesh: &tessel_core::LowPolyMesh,
-) -> Option<tessel_core::LowPolyMesh> {
+    mesh: &tessel_core::PolyMesh,
+) -> Option<tessel_core::PolyMesh> {
     let has_active_morph = mesh.morphs.iter().any(|m| {
         scene
             .effective_morph_weight(leader_id, &m.name)
@@ -453,7 +453,7 @@ impl ViewportRenderer {
             let (node_mat, has_parent_override) = frame.effective_node_world(*node_id);
             let skip_skin = has_parent_override
                 || !scene.character_rig.as_ref().is_some_and(|r| {
-                    r.should_skin_node_with_kind(*node_id, tessel_core::NodeKind::LowPolyMesh)
+                    r.should_skin_node_with_kind(*node_id, tessel_core::NodeKind::PolyMesh)
                 });
             let is_skinned = !skip_skin && frame.skin_solver.is_some();
             let rest_node_mat = if is_skinned {

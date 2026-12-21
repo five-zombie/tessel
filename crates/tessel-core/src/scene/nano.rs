@@ -11,28 +11,29 @@ pub enum AppMode {
     Pixel,
     #[default]
     Voxel,
-    LowPoly,
+    #[serde(alias = "LowPoly")]
+    Poly,
     Character,
 }
 
 impl AppMode {
-    pub const ALL: [Self; 4] = [Self::Pixel, Self::Voxel, Self::LowPoly, Self::Character];
+    pub const ALL: [Self; 4] = [Self::Pixel, Self::Voxel, Self::Poly, Self::Character];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Pixel => "Pixel",
             Self::Voxel => "Voxel",
-            Self::LowPoly => "Low-Poly",
+            Self::Poly => "Poly",
             Self::Character => "Character",
         }
     }
 
     /// Returns a tier-aware display label that distinguishes the four polygonal tiers
     /// (`Low-Poly`, `Low-Mid-Poly`, `Mid-Poly`, `Mid-High-Poly`) instead of collapsing
-    /// them into `"Low-Poly"` (`PE-01`).
+    /// them into `"Poly"` (`PE-01`, `PN1`).
     pub const fn label_for_tier(self, tier: Option<super::GroupTypeFile>) -> &'static str {
         match (self, tier) {
-            (Self::LowPoly, Some(tf)) if tf.is_poly() => tf.label(),
+            (Self::Poly, Some(tf)) if tf.is_poly() => tf.label(),
             _ => self.label(),
         }
     }
@@ -44,24 +45,26 @@ pub enum NodeKind {
     Group,
     PixelCanvas,
     VoxelVolume,
-    LowPolyMesh,
+    #[serde(alias = "LowPolyMesh")]
+    PolyMesh,
     RigRoot,
     Light,
     Decal,
 }
 
 impl NodeKind {
-    /// Returns a tier-explicit entity kind label for reports and inspection (`PE-01`, `PE-02`).
-    /// For polygonal mesh nodes, returns `LowPolyMesh`, `LowMidPolyMesh`, `MidPolyMesh`,
-    /// or `MidHighPolyMesh` according to the owning group's `GroupTypeFile`.
+    /// Returns a tier-explicit entity kind label for reports and inspection (`PE-01`, `PE-02`, `PN1`).
+    /// For polygonal mesh nodes, returns `PolyMesh`, `LowMidPolyMesh`, `MidPolyMesh`,
+    /// or `MidHighPolyMesh` according to the owning group's `GroupTypeFile`, falling back to
+    /// `"PolyMesh"` when no specific polygonal tier is provided.
     pub const fn entity_label_for_tier(self, tier: Option<super::GroupTypeFile>) -> &'static str {
         match self {
             Self::Group => "Group",
             Self::PixelCanvas => "PixelCanvas",
             Self::VoxelVolume => "VoxelVolume",
-            Self::LowPolyMesh => match tier {
+            Self::PolyMesh => match tier {
                 Some(tf) if tf.is_poly() => tf.mesh_entity_kind(),
-                _ => "LowPolyMesh",
+                _ => "PolyMesh",
             },
             Self::RigRoot => "RigRoot",
             Self::Light => "Light",
@@ -85,5 +88,39 @@ impl Default for Transform {
             rotation: Quat::IDENTITY,
             scale: Vec3::ONE,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::GroupTypeFile;
+
+    #[test]
+    fn pn1_poly_labels_and_tier_fallbacks() {
+        assert_eq!(AppMode::Poly.label(), "Poly");
+        assert_eq!(AppMode::Poly.label_for_tier(None), "Poly");
+        assert_eq!(
+            AppMode::Poly.label_for_tier(Some(GroupTypeFile::LowPoly)),
+            "Low-Poly"
+        );
+        assert_eq!(
+            AppMode::Poly.label_for_tier(Some(GroupTypeFile::MidPoly)),
+            "Mid-Poly"
+        );
+
+        assert_eq!(NodeKind::PolyMesh.entity_label_for_tier(None), "PolyMesh");
+        assert_eq!(
+            NodeKind::PolyMesh.entity_label_for_tier(Some(GroupTypeFile::Voxel)),
+            "PolyMesh"
+        );
+        assert_eq!(
+            NodeKind::PolyMesh.entity_label_for_tier(Some(GroupTypeFile::LowPoly)),
+            "LowPolyMesh"
+        );
+        assert_eq!(
+            NodeKind::PolyMesh.entity_label_for_tier(Some(GroupTypeFile::MidHighPoly)),
+            "MidHighPolyMesh"
+        );
     }
 }

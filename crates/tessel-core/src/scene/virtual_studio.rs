@@ -304,17 +304,17 @@ fn infer_isolated_mode(
             GroupTypeFile::LowPoly
             | GroupTypeFile::LowMidPoly
             | GroupTypeFile::MidPoly
-            | GroupTypeFile::MidHighPoly => AppMode::LowPoly,
+            | GroupTypeFile::MidHighPoly => AppMode::Poly,
         };
     }
     if !isolated.lowpoly_meshes.is_empty() {
-        AppMode::LowPoly
+        AppMode::Poly
     } else if !isolated.voxel_volumes.is_empty() {
         AppMode::Voxel
     } else if !isolated.pixel_canvases.is_empty() {
         AppMode::Pixel
     } else {
-        AppMode::LowPoly
+        AppMode::Poly
     }
 }
 

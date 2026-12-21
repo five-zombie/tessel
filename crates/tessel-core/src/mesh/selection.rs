@@ -3,11 +3,11 @@ use std::collections::BTreeSet;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-use super::lowpoly::LowPolyMesh;
 use super::nano::{EdgeId, FaceId, SubElementMode, VertexId};
+use super::poly::PolyMesh;
 
 /// Collects all unique canonical undirected edges belonging to valid faces of `mesh` (`UX3`).
-pub fn mesh_unique_edges(mesh: &LowPolyMesh) -> Vec<EdgeId> {
+pub fn mesh_unique_edges(mesh: &PolyMesh) -> Vec<EdgeId> {
     let vlen = mesh.vertices.len();
     let mut set = BTreeSet::new();
     for face in &mesh.faces {
@@ -124,7 +124,7 @@ impl MeshSelection {
     }
 
     /// Selects every valid sub-element of `mesh` for the active `mode`.
-    pub fn select_all_for_mode(&mut self, mesh: &LowPolyMesh, mode: SubElementMode) {
+    pub fn select_all_for_mode(&mut self, mesh: &PolyMesh, mode: SubElementMode) {
         self.clear();
         match mode {
             SubElementMode::Vertex => {
@@ -147,7 +147,7 @@ impl MeshSelection {
     }
 
     /// Returns `true` when every valid sub-element of `mesh` for `mode` is currently selected.
-    pub fn is_all_selected_for_mode(&self, mesh: &LowPolyMesh, mode: SubElementMode) -> bool {
+    pub fn is_all_selected_for_mode(&self, mesh: &PolyMesh, mode: SubElementMode) -> bool {
         match mode {
             SubElementMode::Vertex => {
                 !mesh.vertices.is_empty() && self.vertices.len() >= mesh.vertices.len()
@@ -161,7 +161,7 @@ impl MeshSelection {
     }
 
     /// Converts the active sub-element selection when switching between `Vertex`, `Edge`, and `Face` modes.
-    pub fn convert_mode(&mut self, mesh: &LowPolyMesh, from: SubElementMode, to: SubElementMode) {
+    pub fn convert_mode(&mut self, mesh: &PolyMesh, from: SubElementMode, to: SubElementMode) {
         if from == to {
             return;
         }
@@ -253,7 +253,7 @@ impl MeshSelection {
     }
 
     /// Removes out-of-bounds vertex, edge, and face indices after topology edits or Undo/Redo.
-    pub fn prune_for_mesh(&mut self, mesh: &LowPolyMesh) {
+    pub fn prune_for_mesh(&mut self, mesh: &PolyMesh) {
         let vlen = mesh.vertices.len();
         let flen = mesh.faces.len();
         self.vertices.retain(|v| v.0 < vlen);
@@ -272,9 +272,9 @@ impl MeshSelection {
         }
     }
 
-    /// Resolves all valid, deduplicated, deterministically sorted `LowPolyMesh::vertices` indices
+    /// Resolves all valid, deduplicated, deterministically sorted `PolyMesh::vertices` indices
     /// driven by the current selection under `mode`.
-    pub fn resolved_vertex_indices(&self, mesh: &LowPolyMesh, mode: SubElementMode) -> Vec<usize> {
+    pub fn resolved_vertex_indices(&self, mesh: &PolyMesh, mode: SubElementMode) -> Vec<usize> {
         let vlen = mesh.vertices.len();
         let mut out = BTreeSet::new();
         match mode {
@@ -309,13 +309,13 @@ impl MeshSelection {
     }
 
     /// Returns all valid selected faces in deterministic order.
-    pub fn resolved_faces(&self, mesh: &LowPolyMesh) -> Vec<FaceId> {
+    pub fn resolved_faces(&self, mesh: &PolyMesh) -> Vec<FaceId> {
         let flen = mesh.faces.len();
         self.faces.iter().copied().filter(|f| f.0 < flen).collect()
     }
 
     /// Returns all valid selected canonical edges in deterministic order.
-    pub fn resolved_edges(&self, mesh: &LowPolyMesh) -> Vec<EdgeId> {
+    pub fn resolved_edges(&self, mesh: &PolyMesh) -> Vec<EdgeId> {
         let vlen = mesh.vertices.len();
         self.edges
             .iter()
@@ -325,7 +325,7 @@ impl MeshSelection {
     }
 
     /// Computes the local-space centroid of the selected sub-elements under `mode`.
-    pub fn local_centroid(&self, mesh: &LowPolyMesh, mode: SubElementMode) -> Option<Vec3> {
+    pub fn local_centroid(&self, mesh: &PolyMesh, mode: SubElementMode) -> Option<Vec3> {
         let verts = self.resolved_vertex_indices(mesh, mode);
         if verts.is_empty() {
             return None;
@@ -347,7 +347,7 @@ impl MeshSelection {
     }
 
     /// Computes the local-space AABB `(min, max)` of the selected sub-elements under `mode`.
-    pub fn local_bounds(&self, mesh: &LowPolyMesh, mode: SubElementMode) -> Option<(Vec3, Vec3)> {
+    pub fn local_bounds(&self, mesh: &PolyMesh, mode: SubElementMode) -> Option<(Vec3, Vec3)> {
         let verts = self.resolved_vertex_indices(mesh, mode);
         if verts.is_empty() {
             return None;

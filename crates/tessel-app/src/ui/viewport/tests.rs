@@ -841,7 +841,7 @@ fn camera_helper_dock_switches_pan_axis_and_orbit_modes_and_paints_cleanly() {
 #[test]
 fn ux1_camera_gizmo_coexistence_wer_shortcuts_pan_locks_and_planar_move() {
     let mut scene = SceneState::new();
-    scene.active_mode = AppMode::LowPoly;
+    scene.active_mode = AppMode::Poly;
     // Gizmo stays enabled alongside free_view so camera navigation and gizmos coexist.
     assert!(is_transform_gizmo_enabled(
         &scene,
@@ -1183,7 +1183,7 @@ fn ux3_edit_mode_sub_element_picking_shortcuts_and_gizmo_transforms() {
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
     history
-        .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, Command::SetMode(AppMode::Poly))
         .unwrap();
     history
         .execute(
@@ -1402,7 +1402,7 @@ fn ux4_interactive_poly_tool_drag_preview_commit_cancel_and_prop_ring() {
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
     history
-        .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, Command::SetMode(AppMode::Poly))
         .unwrap();
     history
         .execute(
@@ -1796,7 +1796,7 @@ fn arp3_edit_mode_marquee_box_lasso_edge_loop_and_scroll_proportional_radius() {
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
     history
-        .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, Command::SetMode(AppMode::Poly))
         .unwrap();
     history
         .execute(
@@ -1908,7 +1908,7 @@ fn arp3_poly_normal_handle_and_loop_cut_scroll_wheel_adjust_cuts() {
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
     history
-        .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+        .execute(&mut scene, Command::SetMode(AppMode::Poly))
         .unwrap();
     history
         .execute(

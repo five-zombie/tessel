@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::palette::Rgba8;
 
-use super::lowpoly::LowPolyMesh;
+use super::poly::PolyMesh;
 use super::sculpt::SculptFalloff;
 use super::texture::MeshTexture;
 
@@ -20,7 +20,7 @@ pub enum GradientBlendMode {
     Mix,
 }
 
-/// Parameters for painting a directional/vertical vertex-color gradient across a `LowPolyMesh` (`C3b`).
+/// Parameters for painting a directional/vertical vertex-color gradient across a `PolyMesh` (`C3b`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PaintGradientParams {
     /// Projection axis in mesh-local space (default `[0.0, 1.0, 0.0]` for vertical Y gradient).
@@ -58,7 +58,7 @@ impl Default for PaintGradientParams {
 
 /// Computes per-vertex RGBA gradient colors along `params.axis`, blended with `mesh.vertex_colors` (`C3b`).
 pub fn paint_mesh_gradient(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     params: &PaintGradientParams,
 ) -> Result<BTreeMap<usize, [f32; 4]>, CoreError> {
     if params.axis.iter().any(|v| !v.is_finite())
@@ -242,7 +242,7 @@ impl PaintTri {
 /// back-facing or camera-occluded texels via raycast against the mesh geometry.
 /// Returns `(byte_offset, previous_rgba)` entries for lightweight undo.
 pub fn paint_mesh_spot_3d(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     tex: &mut MeshTexture,
     params: &PaintSpot3DParams,
 ) -> Vec<(usize, [u8; 4])> {
@@ -553,7 +553,7 @@ mod tests {
         let mat = PaletteIndex::new(3).unwrap();
         // Two parallel front-facing (+Z) quads stacked at z = +0.5 (front) and z = -0.5 (back).
         // Explicit non-overlapping UVs: front on left half [0..0.4], back on right half [0.6..1.0].
-        let mut mesh = LowPolyMesh::new();
+        let mut mesh = PolyMesh::new();
         mesh.vertices = vec![
             // Front quad (z = 0.5, normal +Z)
             Vec3::new(-1.0, -1.0, 0.5),
@@ -630,7 +630,7 @@ mod tests {
     #[test]
     fn d2b_soft_paint_falloff_produces_smooth_radial_gradient_in_3d_and_2d() {
         let mat = PaletteIndex::new(3).unwrap();
-        let mut quad = LowPolyMesh::new();
+        let mut quad = PolyMesh::new();
         quad.vertices = vec![
             Vec3::new(-1.0, -1.0, 0.0),
             Vec3::new(1.0, -1.0, 0.0),

@@ -1079,4 +1079,76 @@ mod tests {
         });
         assert!(decode_tessel_project(&pack_archive(&orphan_light_val)).is_err());
     }
+
+    #[test]
+    fn pn2_canonical_poly_serialization_and_legacy_lowpoly_archive_roundtrip() {
+        let mut scene = SceneState::new();
+        let mut history = tessel_core::HistoryStack::new();
+        history
+            .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Poly))
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::CreatePrimitiveMesh {
+                    name: "Crate".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: tessel_core::PaletteIndex::new(1).unwrap(),
+                },
+            )
+            .unwrap();
+        let mesh_id = scene.selected_node.unwrap();
+
+        // 1. New archives serialize canonical "Poly" and "PolyMesh".
+        let archive_bytes = encode_tessel_project(&scene).unwrap();
+        let mut zip = ZipArchive::new(Cursor::new(&archive_bytes)).unwrap();
+        let mut manifest_json = String::new();
+        zip.by_name("manifest.json")
+            .unwrap()
+            .read_to_string(&mut manifest_json)
+            .unwrap();
+        let manifest_val: serde_json::Value = serde_json::from_str(&manifest_json).unwrap();
+        assert_eq!(manifest_val["active_mode"], "Poly");
+
+        let mut scene_json = String::new();
+        zip.by_name("scene.json")
+            .unwrap()
+            .read_to_string(&mut scene_json)
+            .unwrap();
+        let mut scene_val: serde_json::Value = serde_json::from_str(&scene_json).unwrap();
+        assert_eq!(scene_val["active_mode"], "Poly");
+        assert_eq!(
+            scene_val["nodes"][mesh_id.0.to_string()]["kind"],
+            "PolyMesh"
+        );
+
+        // 2. Legacy archives containing "LowPoly" and "LowPolyMesh" deserialize cleanly.
+        let mut legacy_manifest = manifest_val.clone();
+        legacy_manifest["active_mode"] = serde_json::json!("LowPoly");
+        scene_val["active_mode"] = serde_json::json!("LowPoly");
+        scene_val["nodes"][mesh_id.0.to_string()]["kind"] = serde_json::json!("LowPolyMesh");
+
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .last_modified_time(DateTime::default());
+            writer.start_file("manifest.json", opts).unwrap();
+            writer
+                .write_all(&serde_json::to_vec(&legacy_manifest).unwrap())
+                .unwrap();
+            writer.start_file("scene.json", opts).unwrap();
+            writer
+                .write_all(&serde_json::to_vec(&scene_val).unwrap())
+                .unwrap();
+            writer.finish().unwrap();
+        }
+
+        let loaded = decode_tessel_project(&cursor.into_inner()).unwrap();
+        assert_eq!(loaded.active_mode, AppMode::Poly);
+        assert_eq!(loaded.nodes[&mesh_id].kind, tessel_core::NodeKind::PolyMesh);
+        assert!(loaded.lowpoly_meshes.contains_key(&mesh_id));
+    }
 }

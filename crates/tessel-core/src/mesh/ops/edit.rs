@@ -6,16 +6,16 @@ use crate::character::VertexSkinWeights;
 use crate::error::CoreError;
 use crate::palette::PaletteIndex;
 
-use super::super::lowpoly::{LowPolyMesh, MorphTarget};
 use super::super::nano::FaceId;
+use super::super::poly::{MorphTarget, PolyMesh};
 use super::super::texture;
 
 /// Translates all unique vertices belonging to `face_id` by `delta`.
 pub fn translate_face(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     face_id: FaceId,
     delta: Vec3,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if !delta.is_finite() {
         return Err(CoreError::OutOfBounds);
     }
@@ -76,10 +76,10 @@ impl ProportionalFalloff {
 /// `translate_face`, the caller picks individual corners, including vertices
 /// shared across faces, without touching their neighbours).
 pub fn move_mesh_vertices(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     vertex_ids: &[usize],
     delta: Vec3,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     let (next, _) = move_mesh_vertices_proportional(
         mesh,
         vertex_ids,
@@ -94,12 +94,12 @@ pub fn move_mesh_vertices(
 /// using `falloff_type` (`Smooth`/`Linear`/`Sharp`) proportional editing (`D1d`).
 /// Returns `(updated_mesh, affected_vertex_count)`.
 pub fn move_mesh_vertices_proportional(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     vertex_ids: &[usize],
     delta: Vec3,
     falloff_radius: Option<f32>,
     falloff_type: ProportionalFalloff,
-) -> Result<(LowPolyMesh, usize), CoreError> {
+) -> Result<(PolyMesh, usize), CoreError> {
     if !delta.is_finite() {
         return Err(CoreError::OutOfBounds);
     }
@@ -151,10 +151,10 @@ pub fn move_mesh_vertices_proportional(
 
 /// Sets one vertex to an absolute `position` (precise 1:1 placement).
 pub fn set_mesh_vertex(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     vertex_id: usize,
     position: Vec3,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if !position.is_finite() {
         return Err(CoreError::OutOfBounds);
     }
@@ -170,10 +170,10 @@ pub fn set_mesh_vertex(
 /// exactly one coordinate per face corner; values are clamped to `0..=1`).
 /// Export preserves them via `TEXCOORD_0`, overriding the auto box-atlas UV.
 pub fn set_face_uvs(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     face_id: FaceId,
     uvs: &[[f32; 2]],
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     let face = mesh.faces.get(face_id.0).ok_or(CoreError::OutOfBounds)?;
     if face.vertices.len() < 3 || uvs.len() != face.vertices.len() {
         return Err(CoreError::OutOfBounds);
@@ -198,13 +198,13 @@ pub fn set_face_uvs(
 /// keeping up to 4 normalized influences per vertex. Returns `Ok(None)` if no vertex falls
 /// within `radius`.
 pub fn paint_vertex_weights_brush(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     hit_point: Vec3,
     radius: f32,
     joint_index: u16,
     strength: f32,
     fallback_weights: Option<&dyn Fn(usize, Vec3) -> VertexSkinWeights>,
-) -> Result<Option<LowPolyMesh>, CoreError> {
+) -> Result<Option<PolyMesh>, CoreError> {
     if !hit_point.is_finite()
         || !radius.is_finite()
         || radius <= 0.0
@@ -288,11 +288,11 @@ pub fn paint_vertex_weights_brush(
 /// these over the auto solver. Survives index-stable edits; cleared by
 /// bevel/subdivide/decimate.
 pub fn set_vertex_weights(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     vertex_ids: &[usize],
     joints: [u16; 4],
     weights: [f32; 4],
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if vertex_ids.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
@@ -326,9 +326,9 @@ pub fn set_vertex_weights(
 /// Clears manual skin-weight overrides: all of them when `vertex_ids` is
 /// `None`, otherwise only the listed vertices.
 pub fn clear_vertex_weights(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     vertex_ids: Option<&[usize]>,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     let mut next = mesh.clone();
     match vertex_ids {
         None => next.skin_weights.clear(),
@@ -344,7 +344,7 @@ pub fn clear_vertex_weights(
     Ok(next)
 }
 
-/// High-level weight-paint utility operation for `LowPolyMesh` (`RV-04`).
+/// High-level weight-paint utility operation for `PolyMesh` (`RV-04`).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MeshWeightOp {
     /// Prunes tiny weights, caps influences to `max_influences` (1..=4), and renormalizes sums to 1.0.
@@ -390,9 +390,9 @@ fn pack_normalized_skin_weights(
 
 /// Normalizes all manual `skin_weights` on `mesh`, capping per-vertex influences to `max_influences` (`RV-04`).
 pub fn normalize_vertex_weights(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     max_influences: usize,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     let cap = max_influences.clamp(1, 4);
     let mut next = mesh.clone();
     let mut updated = BTreeMap::new();
@@ -414,11 +414,11 @@ pub fn normalize_vertex_weights(
 
 /// Smooths manual `skin_weights` across topological vertex adjacency (`RV-04`).
 pub fn smooth_vertex_weights(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     iterations: u32,
     factor: f32,
     max_influences: usize,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if !factor.is_finite() || factor <= 0.0 {
         return Err(CoreError::OutOfBounds);
     }
@@ -493,11 +493,11 @@ pub fn smooth_vertex_weights(
 /// Mirrors manual `skin_weights` across the local X=0 plane (`left_to_right`: `+X -> -X`, else `-X -> +X`),
 /// remapping Left/Right bone joint indices via [`crate::character::find_mirror_bone`] (`RV-04`).
 pub fn mirror_vertex_weights_x(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     rig: &crate::character::CharacterRig,
     left_to_right: bool,
     max_influences: usize,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if mesh.skin_weights.is_empty() || mesh.vertices.is_empty() {
         return Ok(mesh.clone());
     }
@@ -560,11 +560,11 @@ pub fn mirror_vertex_weights_x(
 /// base vertex positions at export. Survives index-stable edits; cleared by
 /// bevel/subdivide/decimate.
 pub fn add_morph_delta(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     name: &str,
     vertex_ids: &[usize],
     delta: Vec3,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if name.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
@@ -605,7 +605,7 @@ pub fn add_morph_delta(
 
 /// Clears morph targets: all of them when `name` is `None`, otherwise only
 /// the named target (missing names are a no-op success).
-pub fn clear_morphs(mesh: &LowPolyMesh, name: Option<&str>) -> Result<LowPolyMesh, CoreError> {
+pub fn clear_morphs(mesh: &PolyMesh, name: Option<&str>) -> Result<PolyMesh, CoreError> {
     let mut next = mesh.clone();
     match name {
         None => next.morphs.clear(),
@@ -616,9 +616,9 @@ pub fn clear_morphs(mesh: &LowPolyMesh, name: Option<&str>) -> Result<LowPolyMes
 
 /// Updates multiple vertex positions in one atomic operation.
 pub fn set_vertices_batch(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     updates: &[(usize, Vec3)],
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if updates.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
@@ -637,10 +637,10 @@ pub fn set_vertices_batch(
 
 /// Assigns `material` to one or more faces on `mesh`.
 pub fn set_face_materials(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     face_ids: &[FaceId],
     material: PaletteIndex,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if face_ids.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
@@ -659,11 +659,7 @@ pub fn set_face_materials(
 
 /// Mirrors `mesh` across `axis` (`0=X`, `1=Y`, `2=Z`), flipping mirrored face winding so normals
 /// remain outward. When `merge_original` is true, appends the mirrored copy to the original mesh.
-pub fn mirror_mesh(
-    mesh: &LowPolyMesh,
-    axis: u8,
-    merge_original: bool,
-) -> Result<LowPolyMesh, CoreError> {
+pub fn mirror_mesh(mesh: &PolyMesh, axis: u8, merge_original: bool) -> Result<PolyMesh, CoreError> {
     if axis > 2 || mesh.vertices.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
@@ -706,11 +702,11 @@ pub fn mirror_mesh(
 /// Linearly tapers perpendicular axes of `mesh` along `axis` (`0=X`, `1=Y`, `2=Z`)
 /// from `start_scale` (at min) to `end_scale` (at max).
 pub fn taper_mesh(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     axis: u8,
     start_scale: f32,
     end_scale: f32,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if axis > 2
         || mesh.vertices.is_empty()
         || !start_scale.is_finite()
@@ -740,11 +736,11 @@ pub fn taper_mesh(
 /// Smoothly bends `mesh` along `bend_axis` (`0=X`, `1=Y`, `2=Z`) curving toward `curve_axis`
 /// by total angle `angle_rad` around the mesh center.
 pub fn bend_mesh(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     bend_axis: u8,
     curve_axis: u8,
     angle_rad: f32,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if bend_axis > 2
         || curve_axis > 2
         || bend_axis == curve_axis
@@ -775,7 +771,7 @@ pub fn bend_mesh(
 }
 
 /// Shifts all vertices by `-origin_local` so the mesh's local origin moves to `origin_local`.
-pub fn set_mesh_origin(mesh: &LowPolyMesh, origin_local: Vec3) -> Result<LowPolyMesh, CoreError> {
+pub fn set_mesh_origin(mesh: &PolyMesh, origin_local: Vec3) -> Result<PolyMesh, CoreError> {
     if !origin_local.is_finite() {
         return Err(CoreError::OutOfBounds);
     }
@@ -787,10 +783,7 @@ pub fn set_mesh_origin(mesh: &LowPolyMesh, origin_local: Vec3) -> Result<LowPoly
 }
 
 /// Projects explicit per-corner UVs onto every face of `mesh` using `mode`.
-pub fn project_uvs(
-    mesh: &LowPolyMesh,
-    mode: texture::UvProjection,
-) -> Result<LowPolyMesh, CoreError> {
+pub fn project_uvs(mesh: &PolyMesh, mode: texture::UvProjection) -> Result<PolyMesh, CoreError> {
     use texture::{box_atlas_uv, UvProjection};
     if mesh.vertices.is_empty() || mesh.faces.is_empty() {
         return Err(CoreError::OutOfBounds);
@@ -861,9 +854,9 @@ pub fn project_uvs(
 /// Bakes a node's local `Transform` (`translation`, `rotation`, `scale`) directly into the mesh
 /// vertices so the node's transform can be reset to identity (standard "Apply Transform").
 pub fn apply_transform(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     transform: &crate::scene::Transform,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if !transform.translation.is_finite()
         || !transform.rotation.is_finite()
         || !transform.scale.is_finite()
@@ -910,10 +903,10 @@ pub struct MeshNormalizeReport {
     pub bounds_max: [f32; 3],
 }
 
-/// Normalizes an imported `LowPolyMesh` in-place (optional Z-up -> Y-up conversion, uniform
+/// Normalizes an imported `PolyMesh` in-place (optional Z-up -> Y-up conversion, uniform
 /// `target_height` scaling, and `center_pivot` grounding/centering) (`D3a`).
 pub fn normalize_imported_mesh(
-    mesh: &mut LowPolyMesh,
+    mesh: &mut PolyMesh,
     opts: &MeshImportNormalizeOptions,
 ) -> Result<MeshNormalizeReport, CoreError> {
     if let Some(h) = opts.target_height {

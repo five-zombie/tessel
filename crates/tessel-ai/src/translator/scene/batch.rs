@@ -557,7 +557,7 @@ pub(crate) fn collect_scoped_batch_warnings(
         if tessel_core::is_node_effectively_visible(scene, id)
             && matches!(
                 node.kind,
-                tessel_core::NodeKind::LowPolyMesh | tessel_core::NodeKind::VoxelVolume
+                tessel_core::NodeKind::PolyMesh | tessel_core::NodeKind::VoxelVolume
             )
             && visible_bounds.len() < MAX_ZFIGHT_NODES
         {
@@ -645,7 +645,7 @@ pub(super) fn collect_scene_batch_warnings(scene: &SceneState) -> Vec<Value> {
         if tessel_core::is_node_effectively_visible(scene, id)
             && matches!(
                 node.kind,
-                tessel_core::NodeKind::LowPolyMesh | tessel_core::NodeKind::VoxelVolume
+                tessel_core::NodeKind::PolyMesh | tessel_core::NodeKind::VoxelVolume
             )
             && visible_bounds.len() < MAX_ZFIGHT_NODES
         {

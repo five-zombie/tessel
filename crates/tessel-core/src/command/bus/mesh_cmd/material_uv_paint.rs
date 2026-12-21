@@ -5,7 +5,7 @@ use crate::command::bus::insert_validated_scene_node;
 use crate::command::bus::{Command, UndoDelta};
 use crate::error::CoreError;
 use crate::mesh::{
-    ops as mesh_ops, FaceId, LowPolyMesh, MeshMaterial, MeshPaintLayer, MeshTexture, PrimitiveKind,
+    ops as mesh_ops, FaceId, MeshMaterial, MeshPaintLayer, MeshTexture, PolyMesh, PrimitiveKind,
     UvProjection, DEFAULT_MESH_TEX_SIZE,
 };
 use crate::palette::{PaletteEntry, PaletteIndex, Rgba8};
@@ -116,7 +116,7 @@ pub(super) fn try_apply(
                 lightmap_intensity: material.lightmap_intensity.clamp(0.0, 4.0),
                 lightmap_hdr_range: material.lightmap_hdr_range.clamp(0.0, 64.0),
             };
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -145,7 +145,7 @@ pub(super) fn try_apply(
                 .and_then(|f| scene.palette.get(f.material))
                 .map(|e| e.color)
                 .unwrap_or(Rgba8::rgb(225, 226, 235));
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -194,7 +194,7 @@ pub(super) fn try_apply(
                 .and_then(|f| scene.palette.get(f.material))
                 .map(|e| e.color)
                 .unwrap_or(Rgba8::rgb(225, 226, 235));
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -256,7 +256,7 @@ pub(super) fn try_apply(
                 .and_then(|f| scene.palette.get(f.material))
                 .map(|e| e.color)
                 .unwrap_or(Rgba8::rgb(225, 226, 235));
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -299,7 +299,7 @@ pub(super) fn try_apply(
                 .and_then(|f| scene.palette.get(f.material))
                 .map(|e| e.color)
                 .unwrap_or(Rgba8::rgb(225, 226, 235));
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -357,7 +357,7 @@ pub(super) fn try_apply(
             }
         }
         Command::FillMeshTexture { node_id, color } => {
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -407,7 +407,7 @@ pub(super) fn try_apply(
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -450,7 +450,7 @@ pub(super) fn try_apply(
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -481,7 +481,7 @@ pub(super) fn try_apply(
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -517,7 +517,7 @@ pub(super) fn try_apply(
                 }
             }
             let previous = Arc::clone(mesh_arc);
-            let mesh = LowPolyMesh::cow_mut(mesh_arc);
+            let mesh = PolyMesh::cow_mut(mesh_arc);
             if *replace {
                 mesh.uv_seams.clear();
             }
@@ -553,7 +553,7 @@ pub(super) fn try_apply(
                 .get_mut(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
             let previous = Arc::clone(mesh_arc);
-            let mesh = LowPolyMesh::cow_mut(mesh_arc);
+            let mesh = PolyMesh::cow_mut(mesh_arc);
             let _ = crate::mesh::normalize_texel_density(
                 mesh,
                 *texture_size,
@@ -575,7 +575,7 @@ pub(super) fn try_apply(
             {
                 return Err(CoreError::OutOfBounds);
             }
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -601,7 +601,7 @@ pub(super) fn try_apply(
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -631,7 +631,7 @@ pub(super) fn try_apply(
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -658,7 +658,7 @@ pub(super) fn try_apply(
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -688,7 +688,7 @@ pub(super) fn try_apply(
                 .and_then(|f| palette_snapshot.get(f.material))
                 .map(|e| e.color)
                 .unwrap_or(Rgba8::rgb(225, 226, 235));
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -812,7 +812,7 @@ pub(super) fn try_apply(
             opacity,
             set_active,
         } => {
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -854,7 +854,7 @@ pub(super) fn try_apply(
             }
         }
         Command::DeleteMeshPaintLayer { node_id, layer_id } => {
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -885,7 +885,7 @@ pub(super) fn try_apply(
             }
         }
         Command::SetMeshVertexColors { node_id, updates } => {
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -914,7 +914,7 @@ pub(super) fn try_apply(
             }
         }
         Command::ClearMeshVertexColors { node_id } => {
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -927,7 +927,7 @@ pub(super) fn try_apply(
             }
         }
         Command::PaintMeshGradient { node_id, params } => {
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -945,7 +945,7 @@ pub(super) fn try_apply(
             normals,
             clear,
         } => {
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -969,7 +969,7 @@ pub(super) fn try_apply(
             }
         }
         Command::SetMeshCreaseEdges { node_id, edges } => {
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -995,7 +995,7 @@ pub(super) fn try_apply(
             if !clear_color && !clear_normal {
                 return Err(CoreError::OutOfBounds);
             }
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)

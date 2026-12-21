@@ -610,7 +610,7 @@ pub(super) fn draw_edit_mode_marquee_overlay(ui: &egui::Ui, rect: egui::Rect) {
 
 /// Computes a connected quad/boundary edge-loop passing through `seed` in both directions (`ARP3`, `au-033`).
 /// Stops cleanly at non-valence-4 interior poles or non-boundary junctions.
-pub fn compute_mesh_edge_loop(mesh: &tessel_core::LowPolyMesh, seed: EdgeId) -> Vec<EdgeId> {
+pub fn compute_mesh_edge_loop(mesh: &tessel_core::PolyMesh, seed: EdgeId) -> Vec<EdgeId> {
     let vlen = mesh.vertices.len();
     let seed = EdgeId::new(seed.0, seed.1);
     if seed.0 == seed.1 || seed.0 >= vlen || seed.1 >= vlen {
@@ -711,7 +711,7 @@ pub fn compute_mesh_edge_loop(mesh: &tessel_core::LowPolyMesh, seed: EdgeId) -> 
 }
 
 /// Computes a connected quad face-loop crossing `seed` and its opposite quad edges (`ARP3`, `au-033`).
-pub fn compute_mesh_face_loop(mesh: &tessel_core::LowPolyMesh, seed: EdgeId) -> Vec<FaceId> {
+pub fn compute_mesh_face_loop(mesh: &tessel_core::PolyMesh, seed: EdgeId) -> Vec<FaceId> {
     let vlen = mesh.vertices.len();
     let seed = EdgeId::new(seed.0, seed.1);
     if seed.0 == seed.1 || seed.0 >= vlen || seed.1 >= vlen {

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
-use super::lowpoly::{LowPolyMesh, MorphTarget};
+use super::poly::{MorphTarget, PolyMesh};
 
 /// Kinematic low-resolution 3D lattice proxy cage (Free-Form Deformation) for deterministic
 /// mesh deformation and baking without a runtime physics solver.
@@ -21,7 +21,7 @@ pub struct ProxyCage {
 
 impl ProxyCage {
     /// Constructs a rest-pose proxy cage enclosing `mesh` with optional world/local `padding`.
-    pub fn from_mesh_bounds(mesh: &LowPolyMesh, divisions: [usize; 3], padding: f32) -> Self {
+    pub fn from_mesh_bounds(mesh: &PolyMesh, divisions: [usize; 3], padding: f32) -> Self {
         let div = [
             divisions[0].clamp(2, 6),
             divisions[1].clamp(2, 6),
@@ -126,7 +126,7 @@ impl ProxyCage {
     }
 
     /// Deforms every vertex in `mesh`, optionally applying a deterministic kinematic `floor_y` clamp.
-    pub fn apply_to_mesh(&self, mesh: &LowPolyMesh, floor_y: Option<f32>) -> Vec<Vec3> {
+    pub fn apply_to_mesh(&self, mesh: &PolyMesh, floor_y: Option<f32>) -> Vec<Vec3> {
         mesh.vertices
             .iter()
             .map(|&v| {
@@ -144,7 +144,7 @@ impl ProxyCage {
     /// Bakes the proxy cage deformation into a named `MorphTarget` (with both position & normal deltas).
     pub fn bake_to_morph_target(
         &self,
-        mesh: &LowPolyMesh,
+        mesh: &PolyMesh,
         target_name: impl Into<String>,
         floor_y: Option<f32>,
     ) -> MorphTarget {

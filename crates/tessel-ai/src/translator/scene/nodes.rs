@@ -48,7 +48,7 @@ pub(super) fn execute(
             let mode = match normalized.as_str() {
                 "pixel" => AppMode::Pixel,
                 "voxel" => AppMode::Voxel,
-                "poly" | "lowpoly" => AppMode::LowPoly,
+                "poly" | "lowpoly" => AppMode::Poly,
                 "character" => AppMode::Character,
                 _ => {
                     return Err(AiError::InvalidArguments(format!(
@@ -627,7 +627,7 @@ pub(super) fn execute(
                 };
             if !scene.lowpoly_meshes.contains_key(&node_id) {
                 return Err(AiError::InvalidArguments(format!(
-                    "node {} is not a LowPolyMesh; scene_instance_node requires a LowPolyMesh node",
+                    "node {} is not a PolyMesh; scene_instance_node requires a PolyMesh node",
                     node_id.0
                 )));
             }

@@ -172,7 +172,7 @@ pub fn show_inspector(
                             ui.add_space(4.0);
                             ui.separator();
                             ui.add_space(4.0);
-                        } else if scene.active_mode == AppMode::LowPoly {
+                        } else if scene.active_mode == AppMode::Poly {
                             show_inspector_group(
                                 ui,
                                 "inspector_group_asset_poly_tier",
@@ -202,7 +202,7 @@ pub fn show_inspector(
                             ui.separator();
                             ui.add_space(4.0);
                         }
-                        if !is_studio_workspace && scene.active_mode == AppMode::LowPoly {
+                        if !is_studio_workspace && scene.active_mode == AppMode::Poly {
                             show_inspector_group(
                                 ui,
                                 "inspector_group_array_scatter",
@@ -330,7 +330,7 @@ pub fn show_inspector(
                                     );
                                 },
                             );
-                        } else if !is_studio_workspace && scene.active_mode == AppMode::LowPoly {
+                        } else if !is_studio_workspace && scene.active_mode == AppMode::Poly {
                             show_inspector_group(
                                 ui,
                                 "inspector_group_procedural_mesh",
@@ -388,7 +388,7 @@ pub fn show_inspector(
                             show_inspector_group(
                                 ui,
                                 "inspector_group_voxel_convert",
-                                "Convert to Low-Poly",
+                                "Convert to Poly",
                                 false,
                                 |ui| {
                                     show_voxel_convert_to_lowpoly_section(ui, scene, history);

@@ -77,7 +77,7 @@ pub fn parse_tool_modes(raw: &str) -> Result<Vec<ToolMode>, AiError> {
         }
         let parsed = ToolMode::parse_token(token).ok_or_else(|| {
             AiError::InvalidArguments(format!(
-                "unknown toolset mode '{token}'; valid modes: all, scene, pixel, voxel, lowpoly, character, camera, viewport, project"
+                "unknown toolset mode '{token}'; valid modes: all, scene, pixel, voxel, poly, character, camera, viewport, project"
             ))
         })?;
         for m in parsed {
@@ -88,7 +88,7 @@ pub fn parse_tool_modes(raw: &str) -> Result<Vec<ToolMode>, AiError> {
     }
     if out.is_empty() {
         return Err(AiError::InvalidArguments(
-            "at least one toolset mode must be specified (e.g. lowpoly,scene,camera)".into(),
+            "at least one toolset mode must be specified (e.g. poly,scene,camera)".into(),
         ));
     }
     Ok(out)
@@ -1198,7 +1198,7 @@ mod tests {
         )
         .expect("project_new");
         assert_eq!(new_res["ok"], json!(true));
-        assert_eq!(tmp_scene.active_mode, tessel_core::AppMode::LowPoly);
+        assert_eq!(tmp_scene.active_mode, tessel_core::AppMode::Poly);
         assert!(tmp_scene.nodes.is_empty());
         assert!(crate::direct::is_destructive_or_file_write_tool(
             "project_new"
@@ -1210,7 +1210,7 @@ mod tests {
             let cam = crate::headless::screenshot_camera(&json!({"distance": 2.5})).unwrap();
 
             // PBR HDR with Bloom + Glass + Fog produces a valid PNG.
-            scene.active_mode = tessel_core::AppMode::LowPoly;
+            scene.active_mode = tessel_core::AppMode::Poly;
             scene.shading_mode = tessel_core::ViewportShadingMode::Pbr;
             scene.post_process.bloom_enabled = true;
             scene.post_process.fog_enabled = true;

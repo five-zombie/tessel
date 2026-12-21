@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::character::{safe_decompose_trs, safe_quat_normalize};
 use crate::error::CoreError;
-use crate::mesh::lowpoly::LowPolyMesh;
+use crate::mesh::poly::PolyMesh;
 use crate::scene::Transform;
 
 /// Maximum copy count for linear and radial array operations (`D1b`).
@@ -205,11 +205,11 @@ pub fn compute_relative_instance_transforms(
     Ok(out)
 }
 
-/// Bakes `transforms` copies of `mesh` into a single unified `LowPolyMesh` in local space (`D1b`).
+/// Bakes `transforms` copies of `mesh` into a single unified `PolyMesh` in local space (`D1b`).
 pub fn bake_mesh_array_copies(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     transforms: &[Transform],
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if mesh.vertices.is_empty() || mesh.faces.is_empty() || transforms.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
@@ -266,20 +266,20 @@ pub fn bake_mesh_array_copies(
     Ok(out)
 }
 
-/// Bakes a linear array directly into a single `LowPolyMesh` (`D1b`).
+/// Bakes a linear array directly into a single `PolyMesh` (`D1b`).
 pub fn array_linear_mesh(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     params: &LinearArrayParams,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     let transforms = compute_linear_array_transforms(&Transform::default(), params)?;
     bake_mesh_array_copies(mesh, &transforms)
 }
 
-/// Bakes a radial/arc array directly into a single `LowPolyMesh` (`D1b`).
+/// Bakes a radial/arc array directly into a single `PolyMesh` (`D1b`).
 pub fn array_radial_mesh(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     params: &RadialArrayParams,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     let transforms = compute_radial_array_transforms(&Transform::default(), params)?;
     bake_mesh_array_copies(mesh, &transforms)
 }

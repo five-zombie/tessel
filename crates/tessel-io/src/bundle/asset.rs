@@ -58,10 +58,7 @@ fn infer_asset_type_file(
             .values()
             .any(|n| n.kind == NodeKind::VoxelVolume);
     let has_mesh = !scene.lowpoly_meshes.is_empty()
-        || scene
-            .nodes
-            .values()
-            .any(|n| n.kind == NodeKind::LowPolyMesh);
+        || scene.nodes.values().any(|n| n.kind == NodeKind::PolyMesh);
     let medium_count = usize::from(has_pixel) + usize::from(has_voxel) + usize::from(has_mesh);
     if medium_count > 1 {
         return Err(IoError::InvalidBundleLayout(
@@ -80,7 +77,7 @@ fn infer_asset_type_file(
     Ok(match scene.active_mode {
         AppMode::Pixel => GroupTypeFile::Pixel,
         AppMode::Voxel => GroupTypeFile::Voxel,
-        AppMode::LowPoly | AppMode::Character => GroupTypeFile::LowPoly,
+        AppMode::Poly | AppMode::Character => GroupTypeFile::LowPoly,
     })
 }
 

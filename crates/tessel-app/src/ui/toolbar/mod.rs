@@ -96,7 +96,7 @@ pub fn build_toolbar_primitive_mesh(
     scene: &SceneState,
     kind: tessel_core::PrimitiveKind,
     size: f32,
-) -> tessel_core::LowPolyMesh {
+) -> tessel_core::PolyMesh {
     let opts = get_primitive_toolbar_options(ctx);
     let tier = active_poly_tier(scene);
     let allows_smooth = !tier.is_poly() || tier.allows_dense_sculpt_or_smooth_subdivide();
@@ -277,7 +277,7 @@ pub fn show_toolbar(
                                 free_view,
                             );
                         }
-                        AppMode::LowPoly => {
+                        AppMode::Poly => {
                             poly::show_poly_toolbar(
                                 ui,
                                 scene,

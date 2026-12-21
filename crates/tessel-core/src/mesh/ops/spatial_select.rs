@@ -3,9 +3,9 @@ use std::collections::BTreeSet;
 use glam::Vec3;
 
 use crate::error::CoreError;
-use crate::mesh::lowpoly::LowPolyMesh;
 use crate::mesh::nano::FaceId;
 use crate::mesh::ops::compute_smooth_vertex_normals;
+use crate::mesh::poly::PolyMesh;
 
 /// Default cosine alignment threshold (`cos(45°) ≈ 0.7071`) for `normal_dir`/`facing` spatial filtering (`D1d`).
 pub const DEFAULT_SPATIAL_NORMAL_MIN_DOT: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -72,7 +72,7 @@ use super::topology::face_centroid_and_normal;
 
 /// Selects all `FaceId`s in `mesh` matching `filter` (`normal_dir`/`facing` and/or `y_range`) (`D1d`).
 pub fn select_faces_by_filter(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     filter: &MeshSpatialFilter,
 ) -> Result<Vec<FaceId>, CoreError> {
     filter.validate()?;
@@ -103,7 +103,7 @@ pub fn select_faces_by_filter(
 /// with `normal_dir` OR it belongs to an incident face whose face normal aligns with `normal_dir`
 /// (ensuring sharp-corner meshes such as cubes select all 4 top vertices for `facing: "+y"`).
 pub fn select_vertices_by_filter(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     filter: &MeshSpatialFilter,
 ) -> Result<Vec<usize>, CoreError> {
     filter.validate()?;

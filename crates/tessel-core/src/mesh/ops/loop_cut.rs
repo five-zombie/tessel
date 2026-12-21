@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::mesh::face::Face;
-use crate::mesh::lowpoly::LowPolyMesh;
 use crate::mesh::nano::FaceId;
+use crate::mesh::poly::PolyMesh;
 use crate::mesh::uv_seam::canonical_edge;
 
 /// Maximum parallel loop cuts per operation (`D1c`).
@@ -37,7 +37,7 @@ pub struct LoopCutParams {
 /// Summary returned by [`loop_cut_mesh`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoopCutResult {
-    pub mesh: LowPolyMesh,
+    pub mesh: PolyMesh,
     pub cut_edges: usize,
     pub split_faces: usize,
     pub added_vertices: usize,
@@ -91,7 +91,7 @@ struct EdgeRing {
     closed: bool,
 }
 
-fn build_edge_to_faces(mesh: &LowPolyMesh) -> BTreeMap<(usize, usize), Vec<usize>> {
+fn build_edge_to_faces(mesh: &PolyMesh) -> BTreeMap<(usize, usize), Vec<usize>> {
     let mut map: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
     for (fi, face) in mesh.faces.iter().enumerate() {
         let n = face.vertices.len();
@@ -112,7 +112,7 @@ fn build_edge_to_faces(mesh: &LowPolyMesh) -> BTreeMap<(usize, usize), Vec<usize
 }
 
 fn walk_quad_edge_ring(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     edge_faces: &BTreeMap<(usize, usize), Vec<usize>>,
     seed_u: usize,
     seed_v: usize,
@@ -185,7 +185,7 @@ fn walk_quad_edge_ring(
 }
 
 fn select_seed_edge_by_axis(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     edge_faces: &BTreeMap<(usize, usize), Vec<usize>>,
     axis: u8,
     position: Option<f32>,
@@ -278,10 +278,7 @@ fn select_seed_edge_by_axis(
 
 /// Inserts `params.cuts` parallel loop cuts across a quad edge ring on `mesh`, preserving outward
 /// winding, materials, and UVs while splitting adjacent boundary polygons cleanly to avoid T-junctions (`D1c`).
-pub fn loop_cut_mesh(
-    mesh: &LowPolyMesh,
-    params: &LoopCutParams,
-) -> Result<LoopCutResult, CoreError> {
+pub fn loop_cut_mesh(mesh: &PolyMesh, params: &LoopCutParams) -> Result<LoopCutResult, CoreError> {
     if !(1..=MAX_LOOP_CUTS).contains(&params.cuts)
         || !params.factor.is_finite()
         || !(0.05..=0.95).contains(&params.factor)

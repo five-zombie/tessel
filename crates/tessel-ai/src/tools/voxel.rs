@@ -100,7 +100,7 @@ pub(super) fn voxel_tools() -> Vec<Value> {
         }),
         json!({
             "name": "voxel_convert_to_lowpoly",
-            "description": "Convert a voxel volume into a Low-Poly/Mid-Poly mesh via blocky 'greedy' meshing (default) or organic smooth remeshing ('dual_contouring' Surface Nets or 'laplacian' manifold quad smoothing with optional volume-preserving Taubin smoothing) (Phase D2b).",
+            "description": "Convert a voxel volume into a Poly mesh (type_file: low-poly | low-mid-poly | mid-poly | mid-high-poly) via blocky 'greedy' meshing (default) or organic smooth remeshing ('dual_contouring' Surface Nets or 'laplacian' manifold quad smoothing with optional volume-preserving Taubin smoothing) (Phase D2b).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

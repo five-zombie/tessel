@@ -7,7 +7,7 @@ use crate::command::bus::insert_validated_scene_node;
 use crate::command::bus::{Command, UndoDelta};
 use crate::error::CoreError;
 use crate::mesh::{
-    ops as mesh_ops, FaceId, LowPolyMesh, MeshMaterial, MeshPaintLayer, MeshTexture, PrimitiveKind,
+    ops as mesh_ops, FaceId, MeshMaterial, MeshPaintLayer, MeshTexture, PolyMesh, PrimitiveKind,
     UvProjection, DEFAULT_MESH_TEX_SIZE,
 };
 use crate::palette::{PaletteEntry, PaletteIndex, Rgba8};
@@ -97,7 +97,7 @@ pub(super) fn try_apply(
                     if !mesh_arc.faces.iter().any(|f| f.material == *from) {
                         continue;
                     }
-                    let mesh = LowPolyMesh::cow_mut(mesh_arc);
+                    let mesh = PolyMesh::cow_mut(mesh_arc);
                     let mut touched = false;
                     for (fi, face) in mesh.faces.iter_mut().enumerate() {
                         if face.material == *from {

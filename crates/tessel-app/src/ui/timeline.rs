@@ -267,7 +267,7 @@ pub fn show_timeline_with_camera(
                 show_character_timeline(ctx, scene, history, live_camera);
             }
         }
-        AppMode::LowPoly => {
+        AppMode::Poly => {
             if scene.scene_animation.has_clips()
                 || scene
                     .character_rig
@@ -1251,7 +1251,7 @@ fn show_timeline_drawer(
                 let surface_nodes: Vec<(NodeId, String)> = scene
                     .nodes
                     .values()
-                    .filter(|n| matches!(n.kind, NodeKind::LowPolyMesh | NodeKind::VoxelVolume))
+                    .filter(|n| matches!(n.kind, NodeKind::PolyMesh | NodeKind::VoxelVolume))
                     .map(|n| (n.id, n.name.clone()))
                     .collect();
                 s5.floor_surface_node = s5
@@ -3509,7 +3509,7 @@ mod tests {
         assert!(!out_rig.shapes.is_empty());
 
         // DP2: LowPoly mode isolates Character Timeline even when rig has animations.
-        scene.active_mode = AppMode::LowPoly;
+        scene.active_mode = AppMode::Poly;
         let out_lowpoly = ctx.run(raw_input, |ctx| {
             show_timeline(ctx, &mut scene, &mut history);
         });
@@ -3746,7 +3746,7 @@ mod tests {
         let mut non_rig_scene = SceneState::new();
         let mut non_rig_hist = HistoryStack::new();
         non_rig_hist
-            .execute(&mut non_rig_scene, Command::SetMode(AppMode::LowPoly))
+            .execute(&mut non_rig_scene, Command::SetMode(AppMode::Poly))
             .unwrap();
         non_rig_hist
             .execute(
@@ -3871,7 +3871,7 @@ mod tests {
             tessel_core::SceneNode {
                 id: empty_mesh_id,
                 name: "EmptyMesh".into(),
-                kind: NodeKind::LowPolyMesh,
+                kind: NodeKind::PolyMesh,
                 visible: true,
                 parent: None,
                 transform: tessel_core::Transform::default(),
@@ -3879,7 +3879,7 @@ mod tests {
         );
         scene.lowpoly_meshes.insert(
             empty_mesh_id,
-            std::sync::Arc::new(tessel_core::LowPolyMesh::default()),
+            std::sync::Arc::new(tessel_core::PolyMesh::default()),
         );
         let s5 = TimelineS5State {
             floor_surface_node: Some(empty_mesh_id),
@@ -4057,7 +4057,7 @@ mod tests {
         let mut scene = SceneState::new();
         let mut history = HistoryStack::new();
         history
-            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .execute(&mut scene, Command::SetMode(AppMode::Poly))
             .unwrap();
         history
             .execute(

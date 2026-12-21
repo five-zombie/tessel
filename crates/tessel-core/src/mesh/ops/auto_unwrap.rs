@@ -4,7 +4,7 @@ use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::mesh::lowpoly::LowPolyMesh;
+use crate::mesh::poly::PolyMesh;
 use crate::mesh::polyguard::ABSOLUTE_POLYGUARD_MAX_TRIANGLES;
 use crate::mesh::texture::MAX_MESH_TEX_SIZE;
 use crate::mesh::uv_seam::canonical_edge;
@@ -183,7 +183,7 @@ impl UvTri {
 /// segmentation, LSCM conformal flattening (with foldover/self-overlap auto-splitting),
 /// minimum-area OBB orientation, optional texel-density equalization, and Skyline island packing (`D2c`).
 pub fn auto_unwrap_mesh(
-    mesh: &mut LowPolyMesh,
+    mesh: &mut PolyMesh,
     params: &AutoUnwrapParams,
 ) -> Result<AutoUnwrapReport, CoreError> {
     if !params.angle_limit_deg.is_finite()
@@ -291,7 +291,7 @@ pub fn auto_unwrap_mesh(
 /// Flattens all segmented UV charts deterministically, fanning out across islands via Rayon when
 /// the optional `parallel` feature is enabled and `tri_count > PARALLEL_LSCM_TRIANGLE_THRESHOLD` (`AR4.3`).
 fn flatten_charts_maybe_parallel(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     face_geoms: &[FaceGeom],
     raw_charts: &[Vec<usize>],
     tri_count: usize,
@@ -342,7 +342,7 @@ fn flatten_charts_maybe_parallel(
 
 /// Audits the current UV layout of `mesh` (UV island count, boundary seam count, `[0, 1]` coverage,
 /// max stretch, and exact overlapping UV triangle count) without mutating `mesh` (`D2c`).
-pub fn audit_mesh_uvs(mesh: &LowPolyMesh) -> AutoUnwrapReport {
+pub fn audit_mesh_uvs(mesh: &PolyMesh) -> AutoUnwrapReport {
     if mesh.faces.is_empty() {
         return AutoUnwrapReport {
             face_count: 0,
@@ -444,7 +444,7 @@ pub fn audit_mesh_uvs(mesh: &LowPolyMesh) -> AutoUnwrapReport {
     }
 }
 
-fn compute_face_geoms(mesh: &LowPolyMesh) -> Vec<FaceGeom> {
+fn compute_face_geoms(mesh: &PolyMesh) -> Vec<FaceGeom> {
     let mut out = Vec::with_capacity(mesh.faces.len());
     for face in &mesh.faces {
         let len = face.vertices.len();
@@ -508,7 +508,7 @@ fn compute_face_geoms(mesh: &LowPolyMesh) -> Vec<FaceGeom> {
 /// Segments mesh faces into open, cone-bounded charts separated by dihedral angles exceeding
 /// `params.angle_limit_deg`, non-manifold edges, and optional manual seams.
 fn segment_charts_by_angle(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     geoms: &[FaceGeom],
     params: &AutoUnwrapParams,
 ) -> Vec<Vec<usize>> {
@@ -633,7 +633,7 @@ fn chart_tangent_frame(geoms: &[FaceGeom], faces: &[usize]) -> (Vec3, Vec3, Vec3
     (t, b, n)
 }
 
-fn flatten_chart_planar(mesh: &LowPolyMesh, geoms: &[FaceGeom], faces: &[usize]) -> FlattenedChart {
+fn flatten_chart_planar(mesh: &PolyMesh, geoms: &[FaceGeom], faces: &[usize]) -> FlattenedChart {
     let (t, b, _) = chart_tangent_frame(geoms, faces);
     let mut face_uvs = Vec::with_capacity(faces.len());
     let mut area_3d = 0.0f32;
@@ -668,7 +668,7 @@ fn flatten_chart_planar(mesh: &LowPolyMesh, geoms: &[FaceGeom], faces: &[usize])
 /// Attempts LSCM (Least-Squares Conformal Maps) flattening of a curved chart using pinned
 /// farthest boundary vertices and a sparse Jacobi-Preconditioned Conjugate Gradient solver.
 fn try_flatten_chart_lscm(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     geoms: &[FaceGeom],
     faces: &[usize],
 ) -> Option<FlattenedChart> {
@@ -1060,7 +1060,7 @@ fn solve_spd_jacobi_pcg(
 
 /// Flattens `faces` into one or more guaranteed overlap-free, fold-free [`FlattenedChart`]s.
 fn flatten_chart_recursive(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     geoms: &[FaceGeom],
     faces: &[usize],
     conformal: bool,
@@ -1565,7 +1565,7 @@ fn pack_charts_skyline(charts: &mut [FlattenedChart], margin: f32) {
     }
 }
 
-fn collect_chart_seam_edges(mesh: &LowPolyMesh, face_to_chart: &[usize]) -> Vec<(usize, usize)> {
+fn collect_chart_seam_edges(mesh: &PolyMesh, face_to_chart: &[usize]) -> Vec<(usize, usize)> {
     let mut edge_charts: BTreeMap<(usize, usize), BTreeSet<usize>> = BTreeMap::new();
     for (fi, face) in mesh.faces.iter().enumerate() {
         let n = face.vertices.len();
@@ -1584,7 +1584,7 @@ fn collect_chart_seam_edges(mesh: &LowPolyMesh, face_to_chart: &[usize]) -> Vec<
         .collect()
 }
 
-fn audit_unwrapped_uvs(mesh: &LowPolyMesh, geoms: &[FaceGeom]) -> (f32, f32, usize) {
+fn audit_unwrapped_uvs(mesh: &PolyMesh, geoms: &[FaceGeom]) -> (f32, f32, usize) {
     let mut tris = Vec::with_capacity(mesh.faces.len() * 2);
     let mut total_uv_area = 0.0f32;
     let mut total_3d_area = 0.0f32;

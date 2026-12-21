@@ -19,8 +19,8 @@ fn quantize_outline_key(pos: [f32; 3]) -> Option<[i64; 3]> {
 
 pub(super) struct LowPolyVertexBuildParams<'a> {
     pub(super) tri: &'a tessel_core::TriangulatedMesh,
-    pub(super) active_mesh: &'a tessel_core::LowPolyMesh,
-    pub(super) base_mesh: &'a tessel_core::LowPolyMesh,
+    pub(super) active_mesh: &'a tessel_core::PolyMesh,
+    pub(super) base_mesh: &'a tessel_core::PolyMesh,
     pub(super) node_id: NodeId,
     pub(super) node_mat: &'a glam::Mat4,
     pub(super) normal_mat: &'a glam::Mat4,
@@ -109,8 +109,8 @@ pub(super) fn build_lowpoly_studio_vertices(
 
 pub(super) struct RestSkinBuildParams<'a> {
     pub(super) tri: &'a tessel_core::TriangulatedMesh,
-    pub(super) active_mesh: &'a tessel_core::LowPolyMesh,
-    pub(super) base_mesh: &'a tessel_core::LowPolyMesh,
+    pub(super) active_mesh: &'a tessel_core::PolyMesh,
+    pub(super) base_mesh: &'a tessel_core::PolyMesh,
     pub(super) node_id: NodeId,
     pub(super) rest_node_mat: &'a glam::Mat4,
     pub(super) skin_solver: Option<&'a tessel_core::AutoSkinSolver>,

@@ -574,7 +574,7 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                             .get(&n.id)
                             .map_or(0, |v| v.voxel_count()));
                     }
-                    tessel_core::NodeKind::LowPolyMesh => {
+                    tessel_core::NodeKind::PolyMesh => {
                         obj["triangles"] = json!(scene
                             .lowpoly_meshes
                             .get(&n.id)
@@ -617,7 +617,7 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                         .map_or(0, |v| v.voxel_count());
                     json!({ "voxels": count })
                 }
-                tessel_core::NodeKind::LowPolyMesh => {
+                tessel_core::NodeKind::PolyMesh => {
                     if let Some(m) = scene.lowpoly_meshes.get(&n.id) {
                         if opts.include_bounds {
                             let (bmin, bmax) = m.bounds();
@@ -685,7 +685,7 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
             let skinned = scene.character_rig.as_ref().and_then(|rig| {
                 matches!(
                     n.kind,
-                    tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::LowPolyMesh
+                    tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::PolyMesh
                 )
                 .then(|| rig.should_skin_node_with_kind(n.id, n.kind))
             });

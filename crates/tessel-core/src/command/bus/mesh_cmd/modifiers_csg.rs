@@ -5,7 +5,7 @@ use crate::command::bus::insert_validated_scene_node;
 use crate::command::bus::{Command, UndoDelta};
 use crate::error::CoreError;
 use crate::mesh::{
-    ops as mesh_ops, FaceId, LowPolyMesh, MeshMaterial, MeshPaintLayer, MeshTexture, PrimitiveKind,
+    ops as mesh_ops, FaceId, MeshMaterial, MeshPaintLayer, MeshTexture, PolyMesh, PrimitiveKind,
     UvProjection, DEFAULT_MESH_TEX_SIZE,
 };
 use crate::palette::{PaletteEntry, PaletteIndex, Rgba8};
@@ -28,7 +28,7 @@ pub(super) fn try_apply(
                 return Err(CoreError::OutOfBounds);
             }
             let previous = Arc::clone(mesh_arc);
-            let mesh_mut = LowPolyMesh::cow_mut(mesh_arc);
+            let mesh_mut = PolyMesh::cow_mut(mesh_arc);
             mesh_mut.modifiers.push(modifier.clone());
             mesh_mut.mark_dirty();
             UndoDelta::RestoreLowPolyMesh {
@@ -45,7 +45,7 @@ pub(super) fn try_apply(
                 return Err(CoreError::OutOfBounds);
             }
             let previous = Arc::clone(mesh_arc);
-            let mesh_mut = LowPolyMesh::cow_mut(mesh_arc);
+            let mesh_mut = PolyMesh::cow_mut(mesh_arc);
             mesh_mut.modifiers.remove(*index);
             mesh_mut.mark_dirty();
             UndoDelta::RestoreLowPolyMesh {
@@ -67,7 +67,7 @@ pub(super) fn try_apply(
                 return Err(CoreError::OutOfBounds);
             }
             if *from_index != *to_index {
-                let mesh_mut = LowPolyMesh::cow_mut(mesh_arc);
+                let mesh_mut = PolyMesh::cow_mut(mesh_arc);
                 let modifier = mesh_mut.modifiers.remove(*from_index);
                 mesh_mut.modifiers.insert(*to_index, modifier);
             }
@@ -184,7 +184,7 @@ pub(super) fn try_apply(
                 let (new_id, previous_selection) = insert_validated_scene_node(
                     scene,
                     name,
-                    NodeKind::LowPolyMesh,
+                    NodeKind::PolyMesh,
                     target_node.parent,
                     target_node.transform,
                 )?;
@@ -267,7 +267,7 @@ pub(super) fn try_apply(
                 let (new_id, previous_selection) = insert_validated_scene_node(
                     scene,
                     name,
-                    NodeKind::LowPolyMesh,
+                    NodeKind::PolyMesh,
                     target_node.parent,
                     target_node.transform,
                 )?;

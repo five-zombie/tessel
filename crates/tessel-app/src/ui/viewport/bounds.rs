@@ -52,7 +52,7 @@ pub(super) fn selected_node_geometry_bounds(
                     .character_rig
                     .as_ref()
                     .filter(|r| {
-                        r.should_skin_node_with_kind(node_id, tessel_core::NodeKind::LowPolyMesh)
+                        r.should_skin_node_with_kind(node_id, tessel_core::NodeKind::PolyMesh)
                     })
                     .and_then(|rig| {
                         let solver = tessel_core::AutoSkinSolver::from_rig(rig, 1.0)?;
@@ -251,7 +251,7 @@ pub fn scene_world_bounds(scene: &SceneState) -> Option<(glam::Vec3, glam::Vec3)
         }
         if matches!(
             node.kind,
-            tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::LowPolyMesh
+            tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::PolyMesh
         ) {
             if let Some((nmin, nmax)) = selected_node_geometry_bounds(scene, nid, 0) {
                 expand(nmin, nmax);

@@ -5,8 +5,8 @@ use glam::Vec3;
 use tessel_core::voxel::greedy_mesh_volume;
 use tessel_core::{
     decimate_mesh_for_lod, mesh_uvs_in_unit_square, pack_companion_atlas, pack_texture_atlas,
-    rebake_lod_tangent_normal_map, remap_mesh_uvs_to_atlas, AlphaMode, AtlasOptions, Face,
-    LowPolyMesh, NodeId, PaletteEntry, PaletteIndex, SceneState,
+    rebake_lod_tangent_normal_map, remap_mesh_uvs_to_atlas, AlphaMode, AtlasOptions, Face, NodeId,
+    PaletteEntry, PaletteIndex, PolyMesh, SceneState,
 };
 
 use crate::error::IoError;
@@ -53,8 +53,8 @@ fn is_node_visible_for_export(scene: &SceneState, node_id: NodeId) -> bool {
         && !has_hidden_group_ancestor(scene, node_id)
 }
 
-/// Identifies visible unskinned `LowPolyMesh` nodes that should be exported as dedicated
-/// local-space glTF meshes so shared `Arc<LowPolyMesh>` links and `SceneState::mesh_instances`
+/// Identifies visible unskinned `PolyMesh` nodes that should be exported as dedicated
+/// local-space glTF meshes so shared `Arc<PolyMesh>` links and `SceneState::mesh_instances`
 /// are preserved via glTF mesh-index instancing (`D3b`).
 pub(crate) fn collect_instanced_lowpoly_nodes(
     scene: &SceneState,
@@ -120,7 +120,7 @@ struct AtlasCompatKey {
 }
 
 impl AtlasCompatKey {
-    fn from_mesh(mesh: &LowPolyMesh) -> Self {
+    fn from_mesh(mesh: &PolyMesh) -> Self {
         let (alpha_mode_tag, alpha_cutoff_bits) = match mesh.material.alpha_mode {
             AlphaMode::Opaque => (0u8, 0u32),
             AlphaMode::Mask { cutoff } => (1u8, cutoff.to_bits()),
@@ -169,20 +169,20 @@ impl AtlasCompatKey {
     }
 }
 
-/// Merges compatible textured `LowPolyMesh` assets in `scene` into shared RGBA8 texture atlases
+/// Merges compatible textured `PolyMesh` assets in `scene` into shared RGBA8 texture atlases
 /// (albedo + aligned normal/AO/lightmap companion atlases) and remaps their UVs (`D3b`).
 ///
-/// Shared `Arc<LowPolyMesh>` pointers stay linked across nodes after atlas remapping.
+/// Shared `Arc<PolyMesh>` pointers stay linked across nodes after atlas remapping.
 pub(crate) fn apply_texture_atlas_merging(
     scene: &mut SceneState,
     opts: AtlasOptions,
 ) -> Result<AtlasMergeSummary, IoError> {
     let opts = opts.validated();
-    // Deduplicate unique Arc<LowPolyMesh> entries so instanced nodes share one atlas tile.
+    // Deduplicate unique Arc<PolyMesh> entries so instanced nodes share one atlas tile.
     // Keyed by (AtlasCompatKey, Arc ptr) in deterministic NodeId order.
     let mut ptr_to_nodes: BTreeMap<usize, Vec<NodeId>> = BTreeMap::new();
     let mut group_ptrs: BTreeMap<AtlasCompatKey, Vec<usize>> = BTreeMap::new();
-    let mut ptr_to_mesh: BTreeMap<usize, Arc<LowPolyMesh>> = BTreeMap::new();
+    let mut ptr_to_mesh: BTreeMap<usize, Arc<PolyMesh>> = BTreeMap::new();
 
     for (&nid, mesh) in &scene.lowpoly_meshes {
         if mesh.faces.is_empty() || !is_node_visible_for_export(scene, nid) {
@@ -210,7 +210,7 @@ pub(crate) fn apply_texture_atlas_merging(
         if ptrs.len() < 2 {
             continue;
         }
-        let meshes: Vec<&LowPolyMesh> = ptrs
+        let meshes: Vec<&PolyMesh> = ptrs
             .iter()
             .filter_map(|p| ptr_to_mesh.get(p).map(Arc::as_ref))
             .collect();
@@ -351,12 +351,12 @@ pub(crate) fn apply_texture_atlas_merging(
     Ok(summary)
 }
 
-/// Converts a `VoxelVolume` into a temporary triangulated `LowPolyMesh` so voxel assets can
+/// Converts a `VoxelVolume` into a temporary triangulated `PolyMesh` so voxel assets can
 /// participate cleanly in Auto-LOD decimation during `.glb` export (`D3b`).
 fn voxel_volume_to_temp_lowpoly(
     vol: &tessel_core::VoxelVolume,
     unit_scale: f32,
-) -> Option<LowPolyMesh> {
+) -> Option<PolyMesh> {
     let greedy = greedy_mesh_volume(vol, unit_scale);
     if greedy.vertices.is_empty() || greedy.indices.len() < 3 {
         return None;
@@ -401,7 +401,7 @@ fn voxel_volume_to_temp_lowpoly(
         return None;
     }
 
-    Some(LowPolyMesh::from_geometry(vertices, faces))
+    Some(PolyMesh::from_geometry(vertices, faces))
 }
 
 /// Builds a decimated clone of `scene` at triangle `ratio` (`0.05..=1.0`) with optional tangent-space
@@ -418,8 +418,8 @@ pub(crate) fn build_lod_scene_with_options(
     let mut lod = scene.clone();
     let norm_res = normal_resolution.clamp(32, 1024);
 
-    // Decimate each unique visible Arc<LowPolyMesh> once so shared instances remain linked.
-    let mut decimated_cache: BTreeMap<usize, Arc<LowPolyMesh>> = BTreeMap::new();
+    // Decimate each unique visible Arc<PolyMesh> once so shared instances remain linked.
+    let mut decimated_cache: BTreeMap<usize, Arc<PolyMesh>> = BTreeMap::new();
     let mesh_ids: Vec<NodeId> = lod.lowpoly_meshes.keys().copied().collect();
     for nid in mesh_ids {
         let Some(orig_arc) = lod.lowpoly_meshes.get(&nid).cloned() else {
@@ -447,7 +447,7 @@ pub(crate) fn build_lod_scene_with_options(
         lod.lowpoly_meshes.insert(nid, dec_arc);
     }
 
-    // Convert visible VoxelVolumes to decimated LowPolyMesh so voxel scenes also get LODs.
+    // Convert visible VoxelVolumes to decimated PolyMesh so voxel scenes also get LODs.
     let vox_ids: Vec<NodeId> = lod.voxel_volumes.keys().copied().collect();
     for nid in vox_ids {
         let Some(vol) = lod.voxel_volumes.get(&nid) else {

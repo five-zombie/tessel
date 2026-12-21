@@ -134,7 +134,7 @@ impl GroupTypeFile {
             Self::LowPoly | Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly => matches!(
                 kind,
                 NodeKind::Group
-                    | NodeKind::LowPolyMesh
+                    | NodeKind::PolyMesh
                     | NodeKind::RigRoot
                     | NodeKind::Light
                     | NodeKind::Decal
@@ -838,7 +838,7 @@ pub const fn default_type_file_for_mode(mode: AppMode) -> GroupTypeFile {
     match mode {
         AppMode::Pixel => GroupTypeFile::Pixel,
         AppMode::Voxel => GroupTypeFile::Voxel,
-        AppMode::LowPoly | AppMode::Character => GroupTypeFile::LowPoly,
+        AppMode::Poly | AppMode::Character => GroupTypeFile::LowPoly,
     }
 }
 
@@ -846,7 +846,7 @@ pub const fn default_type_file_for_mode(mode: AppMode) -> GroupTypeFile {
 ///
 /// - `AppMode::Pixel` requires [`GroupTypeFile::Pixel`].
 /// - `AppMode::Voxel` requires [`GroupTypeFile::Voxel`].
-/// - `AppMode::LowPoly` and `AppMode::Character` require any polygonal tier (`GroupTypeFile::is_poly`).
+/// - `AppMode::Poly` and `AppMode::Character` require any polygonal tier (`GroupTypeFile::is_poly`).
 pub fn validate_type_file_for_mode(
     mode: AppMode,
     type_file: GroupTypeFile,
@@ -854,7 +854,7 @@ pub fn validate_type_file_for_mode(
     let valid = match mode {
         AppMode::Pixel => type_file == GroupTypeFile::Pixel,
         AppMode::Voxel => type_file == GroupTypeFile::Voxel,
-        AppMode::LowPoly | AppMode::Character => type_file.is_poly(),
+        AppMode::Poly | AppMode::Character => type_file.is_poly(),
     };
     if valid {
         Ok(())
@@ -871,7 +871,7 @@ pub fn validate_type_file_for_mode(
 ///
 /// Scans all `scene.nodes` when `entry.group_path.is_single_asset_root()`, otherwise checks
 /// `entry.root_node_id` and `entry.member_node_ids`. Enforces both `target.allows_node_kind`
-/// and `target.max_triangles_per_mesh()` on `LowPolyMesh` members.
+/// and `target.max_triangles_per_mesh()` on `PolyMesh` members.
 pub(crate) fn validate_render_ref_members_for_type_file(
     scene: &SceneState,
     entry: &RenderRefEntry,
@@ -900,7 +900,7 @@ pub(crate) fn validate_render_ref_members_for_type_file(
                 kind: node.kind,
             });
         }
-        if node.kind == NodeKind::LowPolyMesh {
+        if node.kind == NodeKind::PolyMesh {
             if let Some(mesh) = scene.lowpoly_meshes.get(&nid) {
                 let tri_count = mesh.triangle_count();
                 if tri_count > max_tris {
@@ -930,7 +930,7 @@ pub(crate) fn validate_render_ref_members_for_type_file(
 /// Ensures:
 /// 1. `group_path` exists in `scene.render_refs`.
 /// 2. Every member node in the group is permitted by `target.allows_node_kind(node.kind)`.
-/// 3. No `LowPolyMesh` member exceeds `target.max_triangles_per_mesh()`.
+/// 3. No `PolyMesh` member exceeds `target.max_triangles_per_mesh()`.
 pub fn validate_group_type_file_transition(
     scene: &SceneState,
     group_path: &GroupPath,
@@ -987,14 +987,14 @@ mod tests {
         assert_eq!(GroupTypeFile::Voxel.upgrade_target(), None);
 
         assert!(GroupTypeFile::Pixel.allows_node_kind(NodeKind::PixelCanvas));
-        assert!(!GroupTypeFile::Pixel.allows_node_kind(NodeKind::LowPolyMesh));
+        assert!(!GroupTypeFile::Pixel.allows_node_kind(NodeKind::PolyMesh));
         assert!(!GroupTypeFile::Pixel.allows_node_kind(NodeKind::VoxelVolume));
 
         assert!(GroupTypeFile::Voxel.allows_node_kind(NodeKind::VoxelVolume));
         assert!(GroupTypeFile::Voxel.allows_node_kind(NodeKind::RigRoot));
-        assert!(!GroupTypeFile::Voxel.allows_node_kind(NodeKind::LowPolyMesh));
+        assert!(!GroupTypeFile::Voxel.allows_node_kind(NodeKind::PolyMesh));
 
-        assert!(GroupTypeFile::MidPoly.allows_node_kind(NodeKind::LowPolyMesh));
+        assert!(GroupTypeFile::MidPoly.allows_node_kind(NodeKind::PolyMesh));
         assert!(GroupTypeFile::MidPoly.allows_node_kind(NodeKind::Light));
         assert!(!GroupTypeFile::MidPoly.allows_node_kind(NodeKind::PixelCanvas));
         assert!(!GroupTypeFile::MidPoly.allows_node_kind(NodeKind::VoxelVolume));
@@ -1159,7 +1159,7 @@ mod tests {
             GroupTypeFile::Voxel
         );
         assert_eq!(
-            default_type_file_for_mode(AppMode::LowPoly),
+            default_type_file_for_mode(AppMode::Poly),
             GroupTypeFile::LowPoly
         );
         assert_eq!(
@@ -1178,10 +1178,10 @@ mod tests {
             GroupTypeFile::MidPoly,
             GroupTypeFile::MidHighPoly,
         ] {
-            assert!(validate_type_file_for_mode(AppMode::LowPoly, tier).is_ok());
+            assert!(validate_type_file_for_mode(AppMode::Poly, tier).is_ok());
             assert!(validate_type_file_for_mode(AppMode::Character, tier).is_ok());
         }
-        assert!(validate_type_file_for_mode(AppMode::LowPoly, GroupTypeFile::Pixel).is_err());
+        assert!(validate_type_file_for_mode(AppMode::Poly, GroupTypeFile::Pixel).is_err());
         assert!(validate_type_file_for_mode(AppMode::Character, GroupTypeFile::Voxel).is_err());
     }
 
@@ -1189,7 +1189,7 @@ mod tests {
     fn pt1_validate_group_type_file_transition_checks_kind_and_polycount() {
         use std::sync::Arc;
 
-        use crate::mesh::{Face, LowPolyMesh};
+        use crate::mesh::{Face, PolyMesh};
         use crate::palette::PaletteIndex;
         use crate::scene::{SceneNode, Transform};
 
@@ -1206,7 +1206,7 @@ mod tests {
         );
 
         // Build a mesh with 10,001 triangles (exceeds LowPoly 10k, fits LowMidPoly 30k).
-        let mut mesh = LowPolyMesh::new();
+        let mut mesh = PolyMesh::new();
         mesh.vertices = vec![
             Vec3::new(0.0, 0.0, 0.0),
             Vec3::new(1.0, 0.0, 0.0),
@@ -1220,7 +1220,7 @@ mod tests {
             SceneNode {
                 id: mesh_id,
                 name: "CarBody".into(),
-                kind: NodeKind::LowPolyMesh,
+                kind: NodeKind::PolyMesh,
                 visible: true,
                 parent: None,
                 transform: Transform::default(),
@@ -1236,7 +1236,7 @@ mod tests {
         assert!(matches!(
             validate_group_type_file_transition(&scene, &child_gp, GroupTypeFile::Pixel),
             Err(CoreError::GroupTypeMismatch {
-                kind: NodeKind::LowPolyMesh,
+                kind: NodeKind::PolyMesh,
                 ..
             })
         ));
@@ -1321,9 +1321,9 @@ mod tests {
             assert_eq!(profile.default_radial_segments, radial_segs);
             assert_eq!(profile.default_smooth_shading, smooth);
             assert_eq!(tier.preflight_default_max_triangles(), cap);
-            assert_eq!(AppMode::LowPoly.label_for_tier(Some(tier)), mode_label);
+            assert_eq!(AppMode::Poly.label_for_tier(Some(tier)), mode_label);
             assert_eq!(
-                NodeKind::LowPolyMesh.entity_label_for_tier(Some(tier)),
+                NodeKind::PolyMesh.entity_label_for_tier(Some(tier)),
                 entity_kind
             );
         }
@@ -1336,7 +1336,7 @@ mod tests {
 
         // Studio scene without `group-scene` must NOT downgrade MidHighPoly to LowPoly.
         let mut studio_scene = SceneState::new();
-        studio_scene.active_mode = AppMode::LowPoly;
+        studio_scene.active_mode = AppMode::Poly;
         let gp = GroupPath::new("group-scenes/hero/body").unwrap();
         studio_scene.render_refs.insert(
             gp.clone(),

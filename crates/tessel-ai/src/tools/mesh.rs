@@ -30,7 +30,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_create_terrain",
-            "description": "Generate a faceted (or smooth) low-poly terrain / diorama mesh centered on X/Z from either an explicit 'heights' grid ((subdiv_x+1)*(subdiv_z+1)) or deterministic seeded 2D fBm noise, with planar UVs, optional 'island_falloff', and elevation-banded 'palette_bands'.",
+            "description": "Generate a faceted (or smooth) Poly terrain / diorama mesh centered on X/Z from either an explicit 'heights' grid ((subdiv_x+1)*(subdiv_z+1)) or deterministic seeded 2D fBm noise, with planar UVs, optional 'island_falloff', and elevation-banded 'palette_bands'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -54,7 +54,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_create_lathe",
-            "description": "Create a surface-of-revolution (lathe) Low-Poly mesh by revolving a 2D profile [[radius, y], ...] (bottom-to-top) around the +Y axis with automatic outward CCW winding and pole collapse. Use angle_deg=360 for domes/helmets/boots/props or partial arcs (e.g. 160-180) for curved visors and shields.",
+            "description": "Create a surface-of-revolution (lathe) Poly mesh by revolving a 2D profile [[radius, y], ...] (bottom-to-top) around the +Y axis with automatic outward CCW winding and pole collapse. Use angle_deg=360 for domes/helmets/boots/props or partial arcs (e.g. 160-180) for curved visors and shields.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -78,7 +78,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_create_extruded_polygon",
-            "description": "Create a 3D Low-Poly mesh by extruding a 2D XY polygon [[x, y], ...] (3..=64 points) by 'depth' along Z (centered on [-depth/2, +depth/2]). Automatically normalizes CW/CCW winding so front/back caps and side walls always face outward. Ideal for neckties, armor plates, buckles, weapon silhouettes, blades, and emblems.",
+            "description": "Create a 3D Poly mesh by extruding a 2D XY polygon [[x, y], ...] (3..=64 points) by 'depth' along Z (centered on [-depth/2, +depth/2]). Automatically normalizes CW/CCW winding so front/back caps and side walls always face outward. Ideal for neckties, armor plates, buckles, weapon silhouettes, blades, and emblems.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -100,7 +100,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_create_loft",
-            "description": "Create a lofted Low-Poly mesh by connecting 2..=32 closed 3D cross-section rings of equal vertex count (3..=64) with automatic outward CCW winding and optional end caps. Ideal for tapered torsos, limbs, boots, backpacks, capes, and rifle stocks.",
+            "description": "Create a lofted Poly mesh by connecting 2..=32 closed 3D cross-section rings of equal vertex count (3..=64) with automatic outward CCW winding and optional end caps. Ideal for tapered torsos, limbs, boots, backpacks, capes, and rifle stocks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -128,7 +128,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_create_raw",
-            "description": "Create a custom Low-Poly mesh directly from explicit 3D vertices [[x,y,z], ...] and faces (triangles/quads/n-gons with optional per-face palette_index and per-corner uvs). Ideal for bespoke 1:1 character anatomy, helmets, clothing, and organic silhouettes.",
+            "description": "Create a custom Poly mesh directly from explicit 3D vertices [[x,y,z], ...] and faces (triangles/quads/n-gons with optional per-face palette_index and per-corner uvs). Ideal for bespoke 1:1 character anatomy, helmets, clothing, and organic silhouettes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -214,7 +214,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_import",
-            "description": "Import a .obj or .glb 3D mesh from the allowed workspace/export directory into Low-Poly mode, with optional height/pivot/up-axis normalization.",
+            "description": "Import a .obj or .glb 3D mesh from the allowed workspace/export directory into Poly mode (type_file: low-poly | low-mid-poly | mid-poly | mid-high-poly), with optional height/pivot/up-axis normalization.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -230,7 +230,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_fill_texture",
-            "description": "Fill the entire auto-UV RGBA texture of a Low-Poly mesh with a solid palette color.",
+            "description": "Fill the entire auto-UV RGBA texture of a Poly mesh with a solid palette color.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -242,7 +242,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_fill_smart_material",
-            "description": "Generate and apply a procedural Smart Material RGBA texture (base color + curvature-driven convex edge wear + AO/concavity cavity dirt + optional procedural noise 'stone_grain'/'plaster'/'wood'/'organic_muscle', auto-normal/bump map, 3D triplanar projection, and built-in PBR preset) onto a Low-Poly mesh in one atomic undoable command.",
+            "description": "Generate and apply a procedural Smart Material RGBA texture (base color + curvature-driven convex edge wear + AO/concavity cavity dirt + optional procedural noise 'stone_grain'/'plaster'/'wood'/'organic_muscle', auto-normal/bump map, 3D triplanar projection, and built-in PBR preset) onto a Poly mesh in one atomic undoable command.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -277,7 +277,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_fill_pattern",
-            "description": "Generate and apply a procedural tiled pattern texture ('brick', 'shingles', 'cobblestone', or 'stripes') with auto-generated tangent-space normal/bump map and optional 3D triplanar bake or GPU world-space triplanar mapping onto a Low-Poly mesh in one atomic undoable command.",
+            "description": "Generate and apply a procedural tiled pattern texture ('brick', 'shingles', 'cobblestone', or 'stripes') with auto-generated tangent-space normal/bump map and optional 3D triplanar bake or GPU world-space triplanar mapping onto a Poly mesh in one atomic undoable command.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -311,7 +311,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_load_texture",
-            "description": "Load a custom .png, .jpg/.jpeg, .tga, .tif/.tiff, or .exr image texture (e.g. from TextureCraft/Blender/Poly Haven) from the allowed export/workspace directory onto a Low-Poly mesh.",
+            "description": "Load a custom .png, .jpg/.jpeg, .tga, .tif/.tiff, or .exr image texture (e.g. from TextureCraft/Blender/Poly Haven) from the allowed export/workspace directory onto a Poly mesh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -323,7 +323,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_load_normal_map",
-            "description": "Load a tangent-space Normal Map (.png, .jpg, .tga, .tif/.tiff, or .exr) from the allowed export/workspace directory onto a Low-Poly mesh for micro surface detail (skin pores, fabric weave, metal scratches).",
+            "description": "Load a tangent-space Normal Map (.png, .jpg, .tga, .tif/.tiff, or .exr) from the allowed export/workspace directory onto a Poly mesh for micro surface detail (skin pores, fabric weave, metal scratches).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -335,7 +335,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_bake_maps",
-            "description": "Deterministically bake CPU surface maps (Ambient Occlusion, Curvature, Thickness, tangent-space Normal, and Phase D2d Single-Bounce GI 'lightmap' texture or per-vertex 'vertex_gi' COLOR_0) up to 4096px in UV space for a Low-Poly mesh. Optionally saves PNGs to the export directory and attaches baked AO/Normal/Lightmap/VertexGI to the mesh.",
+            "description": "Deterministically bake CPU surface maps (Ambient Occlusion, Curvature, Thickness, tangent-space Normal, and Phase D2d Single-Bounce GI 'lightmap' texture or per-vertex 'vertex_gi' COLOR_0) up to 4096px in UV space for a Poly mesh. Optionally saves PNGs to the export directory and attaches baked AO/Normal/Lightmap/VertexGI to the mesh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -365,7 +365,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_layer_add",
-            "description": "Add a non-destructive RGBA paint layer to a Low-Poly mesh and make it active (promotes any existing mesh texture to a 'Base' layer automatically).",
+            "description": "Add a non-destructive RGBA paint layer to a Poly mesh and make it active (promotes any existing mesh texture to a 'Base' layer automatically).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -394,7 +394,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_layer_delete",
-            "description": "Delete a non-destructive paint layer from a Low-Poly mesh and recomposite the remaining layers.",
+            "description": "Delete a non-destructive paint layer from a Poly mesh and recomposite the remaining layers.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -406,7 +406,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_layer_list",
-            "description": "List all non-destructive paint layers on a Low-Poly mesh with their id, name, visibility, opacity, and active state.",
+            "description": "List all non-destructive paint layers on a Poly mesh with their id, name, visibility, opacity, and active state.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -416,7 +416,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_paint_spot",
-            "description": "Paint a circular spot onto a Low-Poly mesh's RGBA texture at a 3D surface point+normal (or direct UV), with optional soft radial falloff ('falloff', 'hardness', 'opacity'), X mirror symmetry, seam-crossing 3D brush ('across_seams'/'radius_world'), and camera-ray visibility culling ('camera_pos') so strokes never bleed onto back-facing or occluded geometry (Phase D2b).",
+            "description": "Paint a circular spot onto a Poly mesh's RGBA texture at a 3D surface point+normal (or direct UV), with optional soft radial falloff ('falloff', 'hardness', 'opacity'), X mirror symmetry, seam-crossing 3D brush ('across_seams'/'radius_world'), and camera-ray visibility culling ('camera_pos') so strokes never bleed onto back-facing or occluded geometry (Phase D2b).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -439,7 +439,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_paint_line",
-            "description": "Paint a crisp line segment (seams, stitching, eyebrows, stripes) onto a Low-Poly mesh's RGBA texture between uv_start and uv_end.",
+            "description": "Paint a crisp line segment (seams, stitching, eyebrows, stripes) onto a Poly mesh's RGBA texture between uv_start and uv_end.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -454,7 +454,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_paint_rect",
-            "description": "Paint a solid axis-aligned UV rectangle (pockets, panels, camo blocks, visor frames) onto a Low-Poly mesh's RGBA texture.",
+            "description": "Paint a solid axis-aligned UV rectangle (pockets, panels, camo blocks, visor frames) onto a Poly mesh's RGBA texture.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -468,7 +468,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_project_uvs",
-            "description": "Automatically project per-corner UVs onto every face of a Low-Poly mesh using 'box', 'planar_x', 'planar_y', 'planar_z', 'cylindrical', or 'spherical' projection.",
+            "description": "Automatically project per-corner UVs onto every face of a Poly mesh using 'box', 'planar_x', 'planar_y', 'planar_z', 'cylindrical', or 'spherical' projection.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -480,7 +480,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_subdivide_face",
-            "description": "Locally subdivide one or more Low-Poly faces into N quads around centroid and edge midpoints. Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
+            "description": "Locally subdivide one or more Poly faces into N quads around centroid and edge midpoints. Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -494,7 +494,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_inspect",
-            "description": "Inspect a Low-Poly mesh's bounding box, shading/auto-smooth state, modifier count, and faces (optionally filtered by normal_dir, facing, or y_range).",
+            "description": "Inspect a Poly mesh's bounding box, shading/auto-smooth state, modifier count, and faces (optionally filtered by normal_dir, facing, or y_range).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -507,7 +507,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_extrude_face",
-            "description": "Extrude one or more Low-Poly faces outward (distance > 0) or inward (distance < 0) along face normal, with optional live X-symmetry ('mirror_x': true). Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
+            "description": "Extrude one or more Poly faces outward (distance > 0) or inward (distance < 0) along face normal, with optional live X-symmetry ('mirror_x': true). Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -524,7 +524,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_inset_face",
-            "description": "Inset one or more Low-Poly faces toward centroid by factor (0.05..0.9), with optional live X-symmetry ('mirror_x': true). Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
+            "description": "Inset one or more Poly faces toward centroid by factor (0.05..0.9), with optional live X-symmetry ('mirror_x': true). Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -541,7 +541,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_list_vertices",
-            "description": "List Low-Poly vertex indices and positions (paginated; optionally filtered by normal_dir, facing, or y_range).",
+            "description": "List Poly vertex indices and positions (paginated; optionally filtered by normal_dir, facing, or y_range).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -557,7 +557,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_translate_face",
-            "description": "Translate all unique vertices of one or more Low-Poly faces by a 3D delta [dx, dy, dz]. Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
+            "description": "Translate all unique vertices of one or more Poly faces by a 3D delta [dx, dy, dz]. Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -573,7 +573,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_move_vertices",
-            "description": "Move Low-Poly vertices by a 3D delta [dx, dy, dz] with optional live X-symmetry ('mirror_x': true), spatial filter ('normal_dir', 'facing', 'y_range'), and proportional editing ('falloff_radius', 'falloff_type': smooth/linear/sharp) (Phase D1d/D2a).",
+            "description": "Move Poly vertices by a 3D delta [dx, dy, dz] with optional live X-symmetry ('mirror_x': true), spatial filter ('normal_dir', 'facing', 'y_range'), and proportional editing ('falloff_radius', 'falloff_type': smooth/linear/sharp) (Phase D1d/D2a).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -592,7 +592,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_vertex",
-            "description": "Set one Low-Poly vertex to an absolute 3D position [x, y, z] (precise 1:1 corner placement).",
+            "description": "Set one Poly vertex to an absolute 3D position [x, y, z] (precise 1:1 corner placement).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -605,7 +605,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_vertices",
-            "description": "Batch-update multiple Low-Poly vertex positions in a single atomic undoable command.",
+            "description": "Batch-update multiple Poly vertex positions in a single atomic undoable command.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -628,7 +628,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_face_material",
-            "description": "Assign a palette_index color to faces on a Low-Poly mesh via explicit 'face_ids' OR spatial filter ('normal_dir', 'facing', 'y_range').",
+            "description": "Assign a palette_index color to faces on a Poly mesh via explicit 'face_ids' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -644,20 +644,20 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_join",
-            "description": "Merge source Low-Poly meshes into target, baking world transforms into target local space, preserving per-face materials/UVs, and deleting source nodes. Provide 'target_node_id' or 'target_node_name', and 'source_node_ids' or 'source_node_name'.",
+            "description": "Merge source Poly meshes into target, baking world transforms into target local space, preserving per-face materials/UVs, and deleting source nodes. Provide 'target_node_id' or 'target_node_name', and 'source_node_ids' or 'source_node_name'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_node_id": { "type": "integer", "minimum": 1 },
                     "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target mesh node" },
                     "source_node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1 },
-                    "source_node_name": { "type": "string", "description": "Exact name or glob pattern (e.g. 'Wall_*') of source Low-Poly mesh nodes to merge into target" }
+                    "source_node_name": { "type": "string", "description": "Exact name or glob pattern (e.g. 'Wall_*') of source Poly mesh nodes to merge into target" }
                 }
             }
         }),
         json!({
             "name": "mesh_mirror",
-            "description": "Mirror a Low-Poly mesh across axis ('x', 'y', or 'z'), preserving outward normals. Set merge_original=true (default) for symmetrical modeling.",
+            "description": "Mirror a Poly mesh across axis ('x', 'y', or 'z'), preserving outward normals. Set merge_original=true (default) for symmetrical modeling.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -669,7 +669,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_taper",
-            "description": "Linearly taper a Low-Poly mesh along axis ('x', 'y', or 'z') from start_scale (min) to end_scale (max) — ideal for forearms, calves, thighs, and V-tapered torsos.",
+            "description": "Linearly taper a Poly mesh along axis ('x', 'y', or 'z') from start_scale (min) to end_scale (max) — ideal for forearms, calves, thighs, and V-tapered torsos.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -683,7 +683,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_bend",
-            "description": "Smoothly bend a Low-Poly mesh along bend_axis ('x'|'y'|'z') curving toward curve_axis ('x'|'y'|'z') by angle_deg — ideal for curved helmet visors, collars, and armor plates.",
+            "description": "Smoothly bend a Poly mesh along bend_axis ('x'|'y'|'z') curving toward curve_axis ('x'|'y'|'z') by angle_deg — ideal for curved helmet visors, collars, and armor plates.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -697,7 +697,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_origin",
-            "description": "Move a Low-Poly mesh's local pivot/origin to 'center', 'bottom', or an explicit local point [x,y,z] while keeping its world position unchanged.",
+            "description": "Move a Poly mesh's local pivot/origin to 'center', 'bottom', or an explicit local point [x,y,z] while keeping its world position unchanged.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -709,7 +709,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_apply_transform",
-            "description": "Bake a Low-Poly node's position, rotation, and scale directly into its mesh vertices and reset the node transform to identity (use before mesh_mirror or mesh_bend for exact 1:1 world-space symmetry).",
+            "description": "Bake a Poly node's position, rotation, and scale directly into its mesh vertices and reset the node transform to identity (use before mesh_mirror or mesh_bend for exact 1:1 world-space symmetry).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -744,7 +744,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_face_uvs",
-            "description": "Set manual per-corner UVs on a Low-Poly face (manual UV unwrap; one [u, v] pair per face corner, values clamped to 0..1, overrides auto box-atlas UV on export).",
+            "description": "Set manual per-corner UVs on a Poly face (manual UV unwrap; one [u, v] pair per face corner, values clamped to 0..1, overrides auto box-atlas UV on export).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -757,7 +757,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_vertex_weights",
-            "description": "Paint manual skin weights onto Low-Poly vertices (weight paint for smooth skinning). joints is 4 bone indices, weights is 4 influences (normalized to sum 1, negatives rejected). Export prefers these over auto weights; bevel/subdivide/decimate clear them.",
+            "description": "Paint manual skin weights onto Poly vertices (weight paint for smooth skinning). joints is 4 bone indices, weights is 4 influences (normalized to sum 1, negatives rejected). Export prefers these over auto weights; bevel/subdivide/decimate clear them.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -787,7 +787,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_morph_clear",
-            "description": "Clear morph targets on a Low-Poly mesh (all when name is omitted, otherwise only the named target).",
+            "description": "Clear morph targets on a Poly mesh (all when name is omitted, otherwise only the named target).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -799,7 +799,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_clear_vertex_weights",
-            "description": "Clear manual skin-weight overrides on a Low-Poly mesh (all when vertex_ids is omitted, otherwise only the listed vertices; falls back to auto weights).",
+            "description": "Clear manual skin-weight overrides on a Poly mesh (all when vertex_ids is omitted, otherwise only the listed vertices; falls back to auto weights).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -811,7 +811,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_bevel",
-            "description": "Chamfer/bevel all shared edges and corners of a Low-Poly mesh by amount (0.05..0.45, default 0.18) while keeping main surfaces flat (ideal for backpacks, pouches, weapons, hard-surface props).",
+            "description": "Chamfer/bevel all shared edges and corners of a Poly mesh by amount (0.05..0.45, default 0.18) while keeping main surfaces flat (ideal for backpacks, pouches, weapons, hard-surface props).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -822,7 +822,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_smooth_subdivide",
-            "description": "Apply Catmull-Clark smooth subdivision to round sharp edges on a Low-Poly mesh (1-3 iterations), protected by the Polycount Guard (structured warnings and safe triangle cap).",
+            "description": "Apply Catmull-Clark smooth subdivision to round sharp edges on a Poly mesh (1-3 iterations; requires type_file low-mid-poly | mid-poly | mid-high-poly), protected by the Polycount Guard (structured warnings and safe triangle cap).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -834,7 +834,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_decimate",
-            "description": "Simplify/decimate a Low-Poly mesh for LOD reduction by target vertex ratio (0.1..0.9, default 0.5).",
+            "description": "Simplify/decimate a Poly mesh for LOD reduction by target vertex ratio (0.1..0.9, default 0.5).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -845,7 +845,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_shading",
-            "description": "Configure smooth/flat shading and optional angle-based Auto-Smooth normal splitting ('auto_smooth_angle_deg', e.g. 35..45 degrees) on a Low-Poly mesh (Phase D1c).",
+            "description": "Configure smooth/flat shading and optional angle-based Auto-Smooth normal splitting ('auto_smooth_angle_deg', e.g. 35..45 degrees) on a Poly mesh (Phase D1c).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -857,7 +857,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_material",
-            "description": "Set PBR & optical material properties (optional built-in preset, metallic 0..1, roughness 0.05..1, emissive [r,g,b] 0..1, emissive_intensity 0..20, transmission 0..1, ior 1..2.5, double_sided, cast_shadow, receive_shadow, wrap/SSS, Fresnel/dissolve, and world-space triplanar mapping) on a Low-Poly mesh.",
+            "description": "Set PBR & optical material properties (optional built-in preset, metallic 0..1, roughness 0.05..1, emissive [r,g,b] 0..1, emissive_intensity 0..20, transmission 0..1, ior 1..2.5, double_sided, cast_shadow, receive_shadow, wrap/SSS, Fresnel/dissolve, and world-space triplanar mapping) on a Poly mesh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -891,7 +891,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_vertex_colors",
-            "description": "Set or clear per-vertex RGBA attributes (glTF COLOR_0: R=outline weight, G=shadow bias, B=ink density, A=cavity) on a Low-Poly mesh.",
+            "description": "Set or clear per-vertex RGBA attributes (glTF COLOR_0: R=outline weight, G=shadow bias, B=ink density, A=cavity) on a Poly mesh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -914,7 +914,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_paint_gradient",
-            "description": "Paint a directional or vertical vertex-color (COLOR_0) gradient across a Low-Poly mesh with Replace, Multiply, or Mix blending (undoable).",
+            "description": "Paint a directional or vertical vertex-color (COLOR_0) gradient across a Poly mesh with Replace, Multiply, or Mix blending (undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -934,7 +934,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_crease_edges",
-            "description": "Tag explicit interior ink-crease edges [[v0, v1], ...] on a Low-Poly mesh for NPR / stylized line-art authoring.",
+            "description": "Tag explicit interior ink-crease edges [[v0, v1], ...] on a Poly mesh for NPR / stylized line-art authoring.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -949,7 +949,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_proxy_normals",
-            "description": "Set or clear per-vertex transferred/proxy normals on a low-poly mesh (for clean NPR/anime face shading and smooth outline normals).",
+            "description": "Set or clear per-vertex transferred/proxy normals on a Poly mesh (for clean NPR/anime face shading and smooth outline normals).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -971,7 +971,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_validate_topology",
-            "description": "Validate Low-Poly mesh silhouette hygiene (sliver triangles, degenerate normals, non-manifold edges) and UV texel-density uniformity.",
+            "description": "Validate Poly mesh silhouette hygiene (sliver triangles, degenerate normals, non-manifold edges) and UV texel-density uniformity.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -981,7 +981,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_clear_texture",
-            "description": "Clear a low-poly mesh's color texture, normal map, ao map, both (color+normal), or all (color+normal+ao) (undoable).",
+            "description": "Clear a Poly mesh's color texture, normal map, ao map, both (color+normal), or all (color+normal+ao) (undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1040,7 +1040,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_proxy_cage_deform",
-            "description": "Apply deterministic kinematic 3D FFD Proxy Cage deformation to a low-poly mesh with optional floor_y clamp; optionally bake as a MorphTarget instead of mutating rest vertices.",
+            "description": "Apply deterministic kinematic 3D FFD Proxy Cage deformation to a Poly mesh with optional floor_y clamp; optionally bake as a MorphTarget instead of mutating rest vertices.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1065,7 +1065,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_bake_vat",
-            "description": "Bake deterministic per-frame Vertex Animation Texture (position + normal RGBA8 PNGs and JSON metadata) for a low-poly mesh across an animation clip into exports/.",
+            "description": "Bake deterministic per-frame Vertex Animation Texture (position + normal RGBA8 PNGs and JSON metadata) for a Poly mesh across an animation clip into exports/.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1115,7 +1115,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_add_modifier",
-            "description": "Append a non-destructive modifier (mirror, bevel, solidify, decimate) to a LowPolyMesh modifier stack (v5.9).",
+            "description": "Append a non-destructive modifier (mirror, bevel, solidify, decimate) to a PolyMesh modifier stack (v5.9).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1142,7 +1142,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_npr_slot",
-            "description": "Attach or clear an NPR texture slot (matcap, face_sdf, hatching_ramp) on a LowPolyMesh and optionally tune matcap_strength, hatching_scale, or face_sdf_light_override (Phase L2).",
+            "description": "Attach or clear an NPR texture slot (matcap, face_sdf, hatching_ramp) on a PolyMesh and optionally tune matcap_strength, hatching_scale, or face_sdf_light_override (Phase L2).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1164,7 +1164,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_uv_seams",
-            "description": "Mark or replace manual UV seam edges ([v0, v1]) on a LowPolyMesh and optionally unwrap UV islands along those seams (Phase M1).",
+            "description": "Mark or replace manual UV seam edges ([v0, v1]) on a PolyMesh and optionally unwrap UV islands along those seams (Phase M1).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1186,7 +1186,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_normalize_texel_density",
-            "description": "Equalize UV island scales across a LowPolyMesh for uniform texel density and repack cleanly into [0, 1] (Phase M1).",
+            "description": "Equalize UV island scales across a PolyMesh for uniform texel density and repack cleanly into [0, 1] (Phase M1).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1218,7 +1218,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_array_linear",
-            "description": "Repeat a Low-Poly mesh along a linear step (count, offset, optional rotation_step_deg and scale_step) using GPU 'instances' (default), separate shared-mesh 'nodes', or 'merge' baked geometry (Phase D1b).",
+            "description": "Repeat a Poly mesh along a linear step (count, offset, optional rotation_step_deg and scale_step) using GPU 'instances' (default), separate shared-mesh 'nodes', or 'merge' baked geometry (Phase D1b).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1234,7 +1234,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_array_radial",
-            "description": "Repeat a Low-Poly mesh around a circle or arc (count, radius, center, start_angle_deg, angle_deg, axis, align_to_arc) using GPU 'instances' (default), separate 'nodes', or 'merge' baked geometry (Phase D1b).",
+            "description": "Repeat a Poly mesh around a circle or arc (count, radius, center, start_angle_deg, angle_deg, axis, align_to_arc) using GPU 'instances' (default), separate 'nodes', or 'merge' baked geometry (Phase D1b).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1254,7 +1254,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_loop_cut",
-            "description": "Insert one or more parallel loop cuts across a quad edge ring on a Low-Poly mesh, preserving outward winding, materials, and UVs. Select the ring by 'edge' [v0, v1], 'face_id' + 'edge_index', or 'axis' ('x'|'y'|'z') with optional 'position' (Phase D1c).",
+            "description": "Insert one or more parallel loop cuts across a quad edge ring on a Poly mesh, preserving outward winding, materials, and UVs. Select the ring by 'edge' [v0, v1], 'face_id' + 'edge_index', or 'axis' ('x'|'y'|'z') with optional 'position' (Phase D1c).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1271,7 +1271,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_displace_noise",
-            "description": "Displace Low-Poly mesh vertices using deterministic 3D Perlin or Simplex fBm noise for rocks, steam/clouds, and organic contours, with optional vertex/spatial filtering (Phase D1c).",
+            "description": "Displace Poly mesh vertices using deterministic 3D Perlin or Simplex fBm noise for rocks, steam/clouds, and organic contours, with optional vertex/spatial filtering (Phase D1c).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1293,7 +1293,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_list_modifiers",
-            "description": "List all non-destructive modifiers currently attached to a Low-Poly mesh's modifier stack with indices and parameters (Phase D1d).",
+            "description": "List all non-destructive modifiers currently attached to a Poly mesh's modifier stack with indices and parameters (Phase D1d).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1303,7 +1303,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_remove_modifier",
-            "description": "Remove one modifier at zero-based 'index' from a Low-Poly mesh's non-destructive modifier stack (Phase D1d).",
+            "description": "Remove one modifier at zero-based 'index' from a Poly mesh's non-destructive modifier stack (Phase D1d).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1315,7 +1315,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_apply_modifiers",
-            "description": "Evaluate and permanently bake all enabled modifiers in a Low-Poly mesh's stack into its base geometry, clearing the stack (undoable) (Phase D1d).",
+            "description": "Evaluate and permanently bake all enabled modifiers in a Poly mesh's stack into its base geometry, clearing the stack (undoable) (Phase D1d).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1325,7 +1325,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_boolean",
-            "description": "Perform a manifold-safe CSG Boolean ('union', 'difference', or 'intersection') between target and operand Low-Poly meshes in target local space, preserving per-face materials (undoable). Ideal for arched gates, doorway cutouts, and sculpted eye/mouth sockets (Phase D2a).",
+            "description": "Perform a manifold-safe CSG Boolean ('union', 'difference', or 'intersection') between target and operand Poly meshes in target local space, preserving per-face materials (undoable). Ideal for arched gates, doorway cutouts, and sculpted eye/mouth sockets (Phase D2a).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1347,9 +1347,9 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "mode": { "type": "string", "enum": ["edge_loop", "voxel_remesh"], "description": "Stitching strategy: 'edge_loop' (default) or 'voxel_remesh' (organic smooth-min SDF Surface Nets union)" },
-                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Primary Low-Poly mesh node ID" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Primary Poly mesh node ID" },
                     "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of primary mesh" },
-                    "other_node_id": { "type": "integer", "minimum": 1, "description": "Second Low-Poly mesh node ID (required for 'voxel_remesh'; optional for single-mesh 'edge_loop')" },
+                    "other_node_id": { "type": "integer", "minimum": 1, "description": "Second Poly mesh node ID (required for 'voxel_remesh'; optional for single-mesh 'edge_loop')" },
                     "other_node_name": { "type": "string", "description": "Exact name or unique glob pattern of second mesh" },
                     "loop_a": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 3, "description": "Optional ordered vertex indices for edge loop A on target mesh ('edge_loop' mode)" },
                     "loop_b": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 3, "description": "Optional ordered vertex indices for edge loop B on other mesh or target mesh ('edge_loop' mode)" },
@@ -1393,7 +1393,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_unwrap_auto",
-            "description": "Automatically unwrap a Low-Poly/organic mesh into non-overlapping UV islands using angle-based chart segmentation, LSCM conformal flattening (with foldover/self-overlap auto-splitting), optional uniform texel-density scaling, and Skyline island packing into [0, 1] for overlap-free Smart Material baking and 3D painting (undoable) (Phase D2c).",
+            "description": "Automatically unwrap a Poly/organic mesh into non-overlapping UV islands using angle-based chart segmentation, LSCM conformal flattening (with foldover/self-overlap auto-splitting), optional uniform texel-density scaling, and Skyline island packing into [0, 1] for overlap-free Smart Material baking and 3D painting (undoable) (Phase D2c).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1441,7 +1441,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Name for newly created mesh (ignored when node_id is provided)" },
-                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional existing Low-Poly mesh node ID to replace in place" },
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional existing Poly mesh node ID to replace in place" },
                     "cutout_kind": { "type": "string", "enum": ["box", "cylinder_fraction", "sphere_fraction", "organic", "thin_slit"], "description": "Parameterized SDF cutout condition" },
                     "host_center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "host_half_extents": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -1479,7 +1479,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Name for newly created engraved mesh" },
-                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional existing Low-Poly mesh node ID to replace in place" },
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional existing Poly mesh node ID to replace in place" },
                     "host_center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "host_half_extents": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "face_axis": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z"], "description": "Host face axis to engrave (default '+z')" },
@@ -1508,7 +1508,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                 "properties": {
                     "name": { "type": "string", "description": "Node name" },
                     "kind": { "type": "string", "enum": ["creeping_roots", "veins", "weld_seam", "emboss"], "description": "Raised relief generator mode (default 'creeping_roots')" },
-                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Optional host Low-Poly mesh ID for surface-crawling projection or emboss" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Optional host Poly mesh ID for surface-crawling projection or emboss" },
                     "target_node_name": { "type": "string", "description": "Exact name or unique glob of host mesh" },
                     "start_point": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -1574,7 +1574,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_deform_nonlinear",
-            "description": "Apply a non-linear math deformer ('bend' R=L/theta, 'twist', 'taper', or 'ffd_lattice' 3D Bernstein polynomial lattice) in-place to a Low-Poly mesh with full Undo/Redo (Phase M4).",
+            "description": "Apply a non-linear math deformer ('bend' R=L/theta, 'twist', 'taper', or 'ffd_lattice' 3D Bernstein polynomial lattice) in-place to a Poly mesh with full Undo/Redo (Phase M4).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1605,7 +1605,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_solidify_shell",
-            "description": "Solidify a Low-Poly mesh into a uniform-wall-thickness shell using angle-weighted miter-clamped normals and optional boundary rim bridging (Phase M4).",
+            "description": "Solidify a Poly mesh into a uniform-wall-thickness shell using angle-weighted miter-clamped normals and optional boundary rim bridging (Phase M4).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1728,7 +1728,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_fracture_voronoi",
-            "description": "Shatter a Low-Poly mesh volume via 3D Voronoi half-space bisector partitioning with optional impact-point seed clustering, spawning closed watertight shard nodes atomically with full Undo/Redo (Phase M6).",
+            "description": "Shatter a Poly mesh volume via 3D Voronoi half-space bisector partitioning with optional impact-point seed clustering, spawning closed watertight shard nodes atomically with full Undo/Redo (Phase M6).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -9,7 +9,7 @@ use crate::character::{
 };
 use crate::error::CoreError;
 use crate::mesh::{
-    ops as mesh_ops, FaceId, LowPolyMesh, MeshMaterial, MeshPaintLayer, MeshTexture, PrimitiveKind,
+    ops as mesh_ops, FaceId, MeshMaterial, MeshPaintLayer, MeshTexture, PolyMesh, PrimitiveKind,
     UvProjection, DEFAULT_MESH_TEX_SIZE,
 };
 use crate::palette::{PaletteEntry, PaletteIndex, Rgba8};
@@ -77,7 +77,7 @@ impl UndoDelta {
         match self {
             Self::RestoreMode(mode) => {
                 scene.active_mode = *mode;
-                if *mode != AppMode::LowPoly {
+                if *mode != AppMode::Poly {
                     scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
                 }
             }
@@ -392,7 +392,7 @@ impl UndoDelta {
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                let mesh = LowPolyMesh::cow_mut(mesh_arc);
+                let mesh = PolyMesh::cow_mut(mesh_arc);
                 if *was_none {
                     mesh.texture = None;
                 } else if let Some(tex) = &mut mesh.texture {
@@ -404,35 +404,35 @@ impl UndoDelta {
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                LowPolyMesh::cow_mut(mesh_arc).texture = previous.as_deref().cloned();
+                PolyMesh::cow_mut(mesh_arc).texture = previous.as_deref().cloned();
             }
             Self::RestoreMeshNormalMap { node_id, previous } => {
                 let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                LowPolyMesh::cow_mut(mesh_arc).normal_map = previous.as_deref().cloned();
+                PolyMesh::cow_mut(mesh_arc).normal_map = previous.as_deref().cloned();
             }
             Self::RestoreMeshAoMap { node_id, previous } => {
                 let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                LowPolyMesh::cow_mut(mesh_arc).ao_map = previous.as_deref().cloned();
+                PolyMesh::cow_mut(mesh_arc).ao_map = previous.as_deref().cloned();
             }
             Self::RestoreMeshRoughnessMap { node_id, previous } => {
                 let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                LowPolyMesh::cow_mut(mesh_arc).roughness_map = previous.as_deref().cloned();
+                PolyMesh::cow_mut(mesh_arc).roughness_map = previous.as_deref().cloned();
             }
             Self::RestoreMeshLightmap { node_id, previous } => {
                 let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                LowPolyMesh::cow_mut(mesh_arc).lightmap = previous.as_deref().cloned();
+                PolyMesh::cow_mut(mesh_arc).lightmap = previous.as_deref().cloned();
             }
             Self::RestoreMeshNprSlot {
                 node_id,
@@ -443,7 +443,7 @@ impl UndoDelta {
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                let mesh = LowPolyMesh::cow_mut(mesh_arc);
+                let mesh = PolyMesh::cow_mut(mesh_arc);
                 match slot {
                     crate::mesh::NprTextureSlot::MatCap => {
                         mesh.matcap_map = previous.as_deref().cloned()
@@ -461,7 +461,7 @@ impl UndoDelta {
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                let mesh = LowPolyMesh::cow_mut(mesh_arc);
+                let mesh = PolyMesh::cow_mut(mesh_arc);
                 for &(vi, pos) in previous {
                     if let Some(v) = mesh.vertices.get_mut(vi) {
                         *v = pos;
@@ -478,7 +478,7 @@ impl UndoDelta {
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                let mesh = LowPolyMesh::cow_mut(mesh_arc);
+                let mesh = PolyMesh::cow_mut(mesh_arc);
                 mesh.paint_layers = previous_layers.clone();
                 mesh.active_paint_layer = *previous_active;
                 mesh.texture = previous_texture.as_deref().cloned();
@@ -492,7 +492,7 @@ impl UndoDelta {
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                let mesh = LowPolyMesh::cow_mut(mesh_arc);
+                let mesh = PolyMesh::cow_mut(mesh_arc);
                 if let Some(layer) = mesh.paint_layers.iter_mut().find(|l| l.id == *layer_id) {
                     layer.texture.restore_pixels(previous_pixels);
                 }
@@ -503,14 +503,14 @@ impl UndoDelta {
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                LowPolyMesh::cow_mut(mesh_arc).vertex_colors = previous.clone();
+                PolyMesh::cow_mut(mesh_arc).vertex_colors = previous.clone();
             }
             Self::RestoreMeshCreaseEdges { node_id, previous } => {
                 let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                LowPolyMesh::cow_mut(mesh_arc).crease_edges = previous.clone();
+                PolyMesh::cow_mut(mesh_arc).crease_edges = previous.clone();
             }
             Self::RestoreMeshSmoothShading {
                 node_id,
@@ -521,7 +521,7 @@ impl UndoDelta {
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                let mesh = LowPolyMesh::cow_mut(mesh_arc);
+                let mesh = PolyMesh::cow_mut(mesh_arc);
                 mesh.smooth_shading = *previous;
                 mesh.auto_smooth_angle_deg = *previous_auto_smooth_angle_deg;
             }
@@ -530,7 +530,7 @@ impl UndoDelta {
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                LowPolyMesh::cow_mut(mesh_arc).material = *previous;
+                PolyMesh::cow_mut(mesh_arc).material = *previous;
             }
             Self::RestoreCharacterRig(prev) => {
                 scene.character_rig = prev.clone();
@@ -784,7 +784,7 @@ impl UndoDelta {
             }
             Self::RestoreMeshProxyNormals { node_id, previous } => {
                 if let Some(mesh_arc) = scene.lowpoly_meshes.get_mut(node_id) {
-                    LowPolyMesh::cow_mut(mesh_arc).proxy_normals = previous.clone();
+                    PolyMesh::cow_mut(mesh_arc).proxy_normals = previous.clone();
                 }
             }
             Self::MoveMeshModifier {
@@ -801,7 +801,7 @@ impl UndoDelta {
                     return Err(CoreError::OutOfBounds);
                 }
                 if *from_index != *to_index {
-                    let mesh_mut = LowPolyMesh::cow_mut(mesh_arc);
+                    let mesh_mut = PolyMesh::cow_mut(mesh_arc);
                     let modifier = mesh_mut.modifiers.remove(*from_index);
                     mesh_mut.modifiers.insert(*to_index, modifier);
                 }
@@ -998,7 +998,7 @@ impl UndoDelta {
                 let mut touched_meshes = std::collections::BTreeSet::new();
                 for &(nid, fi) in mesh_faces {
                     if let Some(mesh_arc) = scene.lowpoly_meshes.get_mut(&nid) {
-                        let mesh = LowPolyMesh::cow_mut(mesh_arc);
+                        let mesh = PolyMesh::cow_mut(mesh_arc);
                         if let Some(face) = mesh.faces.get_mut(fi) {
                             face.material = *from;
                             touched_meshes.insert(nid);
@@ -1007,7 +1007,7 @@ impl UndoDelta {
                 }
                 for nid in touched_meshes {
                     if let Some(mesh_arc) = scene.lowpoly_meshes.get_mut(&nid) {
-                        LowPolyMesh::cow_mut(mesh_arc).mark_dirty();
+                        PolyMesh::cow_mut(mesh_arc).mark_dirty();
                     }
                 }
                 let mut touched_canvases = std::collections::BTreeSet::new();

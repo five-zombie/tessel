@@ -5,7 +5,7 @@ use crate::command::bus::insert_validated_scene_node;
 use crate::command::bus::{Command, UndoDelta};
 use crate::error::CoreError;
 use crate::mesh::{
-    ops as mesh_ops, FaceId, LowPolyMesh, MeshMaterial, MeshPaintLayer, MeshTexture, PrimitiveKind,
+    ops as mesh_ops, FaceId, MeshMaterial, MeshPaintLayer, MeshTexture, PolyMesh, PrimitiveKind,
     UvProjection, DEFAULT_MESH_TEX_SIZE,
 };
 use crate::palette::{PaletteEntry, PaletteIndex, Rgba8};
@@ -337,7 +337,7 @@ pub(super) fn try_apply(
                 return Err(CoreError::OutOfBounds);
             }
             let target_inv = target_world.inverse();
-            let mut owned_sources: Vec<(NodeId, Arc<LowPolyMesh>, glam::Mat4)> =
+            let mut owned_sources: Vec<(NodeId, Arc<PolyMesh>, glam::Mat4)> =
                 Vec::with_capacity(source_node_ids.len());
             for &src_id in source_node_ids {
                 if src_id == *target_node_id {
@@ -354,7 +354,7 @@ pub(super) fn try_apply(
             if owned_sources.is_empty() {
                 return Err(CoreError::OutOfBounds);
             }
-            let mut parts: Vec<(&LowPolyMesh, glam::Mat4)> =
+            let mut parts: Vec<(&PolyMesh, glam::Mat4)> =
                 Vec::with_capacity(1 + owned_sources.len());
             parts.push((&target_mesh, target_world));
             for (_, m, w) in &owned_sources {
@@ -447,7 +447,7 @@ pub(super) fn try_apply(
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            let mesh = LowPolyMesh::cow_mut(
+            let mesh = PolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
                     .get_mut(node_id)
@@ -476,7 +476,7 @@ pub(super) fn try_apply(
                 .get_mut(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
             let previous = Arc::clone(mesh_arc);
-            crate::mesh::cleanup_mesh(LowPolyMesh::cow_mut(mesh_arc), *weld_epsilon);
+            crate::mesh::cleanup_mesh(PolyMesh::cow_mut(mesh_arc), *weld_epsilon);
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: previous,

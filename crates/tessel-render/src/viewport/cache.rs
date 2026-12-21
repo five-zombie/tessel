@@ -246,7 +246,7 @@ pub(super) fn hash_node_skin_binding(
 pub(super) fn hash_morph_weights(
     scene: &SceneState,
     node_id: NodeId,
-    mesh: &tessel_core::LowPolyMesh,
+    mesh: &tessel_core::PolyMesh,
 ) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let has_live = scene.has_live_morph_weights();
@@ -696,7 +696,7 @@ pub(super) fn hash_render_settings(scene: &SceneState) -> u64 {
     hash_studio_refs_lights_decals(h, scene)
 }
 
-pub(super) fn has_active_modifiers(mesh: &tessel_core::LowPolyMesh) -> bool {
+pub(super) fn has_active_modifiers(mesh: &tessel_core::PolyMesh) -> bool {
     mesh.modifiers.iter().any(|m| match *m {
         tessel_core::MeshModifier::Mirror { enabled, .. }
         | tessel_core::MeshModifier::Bevel { enabled, .. }

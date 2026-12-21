@@ -6,7 +6,7 @@ use crate::character::{
 use crate::command::bus::PropertyPatch;
 use crate::command::bus::{Command, UndoDelta};
 use crate::error::CoreError;
-use crate::mesh::LowPolyMesh;
+use crate::mesh::PolyMesh;
 use crate::scene::NodeKind;
 use crate::scene::SceneState;
 use crate::scene::{NodeId, Transform};

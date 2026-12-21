@@ -292,9 +292,9 @@ impl CollectedMesh {
             .collect()
     }
 
-    /// Builds a local-space `CollectedMesh` from a single untextured `LowPolyMesh` scaled by
+    /// Builds a local-space `CollectedMesh` from a single untextured `PolyMesh` scaled by
     /// `scale` so instanced or grouped palette meshes can split cleanly by palette slot (`D3b`).
-    pub fn from_lowpoly_local(mesh: &tessel_core::LowPolyMesh, scale: f32) -> Self {
+    pub fn from_lowpoly_local(mesh: &tessel_core::PolyMesh, scale: f32) -> Self {
         let tri = mesh.to_triangulated_flat();
         let mut positions = Vec::with_capacity(tri.vertices.len());
         let mut normals = Vec::with_capacity(tri.vertices.len());

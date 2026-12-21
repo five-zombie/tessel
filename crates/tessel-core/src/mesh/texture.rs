@@ -44,7 +44,7 @@ fn consume_mesh_tex_budget(bytes: usize) -> Result<(), &'static str> {
     })
 }
 
-/// Sub-Unit: Per-mesh 2D RGBA texture used for freeform 3D texture painting on `LowPolyMesh`.
+/// Sub-Unit: Per-mesh 2D RGBA texture used for freeform 3D texture painting on `PolyMesh`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MeshTexture {
     pub width: u32,
@@ -630,7 +630,7 @@ impl MeshTexture {
     }
 }
 
-/// Automatic UV projection mode for `LowPolyMesh`.
+/// Automatic UV projection mode for `PolyMesh`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UvProjection {
     Box,

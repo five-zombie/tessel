@@ -6,7 +6,7 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 use tessel_core::scene::{validate_node_name, MAX_NODE_NAME_LEN};
 use tessel_core::{
     AlphaMode, AnimationClip, Bone, BoneChannel, BoneId, CharacterRig, Face, Keyframe,
-    KeyframeInterpolation, LowPolyMesh, MeshMaterial, MeshTexture, MorphTarget, PaletteIndex,
+    KeyframeInterpolation, MeshMaterial, MeshTexture, MorphTarget, PaletteIndex, PolyMesh,
     SceneState, Transform, VertexSkinWeights,
 };
 
@@ -103,8 +103,8 @@ const MAX_IMPORT_RIG_BONES: usize = tessel_core::MAX_RIG_BONES;
 const MAX_IMPORT_RIG_CLIPS: usize = tessel_core::MAX_RIG_CLIPS;
 const MAX_IMPORT_KEYFRAMES_PER_CHANNEL: usize = tessel_core::MAX_KEYFRAMES_PER_CHANNEL;
 
-/// Imports a Wavefront `.obj` text document into a `LowPolyMesh`, preserving `vt` UVs when present.
-pub fn import_obj_str(obj_text: &str, material: PaletteIndex) -> Result<LowPolyMesh, IoError> {
+/// Imports a Wavefront `.obj` text document into a `PolyMesh`, preserving `vt` UVs when present.
+pub fn import_obj_str(obj_text: &str, material: PaletteIndex) -> Result<PolyMesh, IoError> {
     if obj_text.len() > MAX_IMPORT_BYTES {
         return Err(IoError::PayloadTooLarge(
             "OBJ text exceeds 64 MiB safety limit".into(),
@@ -233,15 +233,15 @@ pub fn import_obj_str(obj_text: &str, material: PaletteIndex) -> Result<LowPolyM
             "OBJ file contains no valid mesh faces".into(),
         ));
     }
-    Ok(LowPolyMesh::from_geometry(vertices, faces))
+    Ok(PolyMesh::from_geometry(vertices, faces))
 }
 
-/// Imports a Wavefront `.obj` text document into one or more named `(part_name, LowPolyMesh)` parts
+/// Imports a Wavefront `.obj` text document into one or more named `(part_name, PolyMesh)` parts
 /// based on `o` / `g` directives so multi-part `.obj` files stay organized inside a single group (`MF3`).
 pub fn import_obj_parts_str(
     obj_text: &str,
     material: PaletteIndex,
-) -> Result<Vec<(String, LowPolyMesh)>, IoError> {
+) -> Result<Vec<(String, PolyMesh)>, IoError> {
     if obj_text.len() > MAX_IMPORT_BYTES {
         return Err(IoError::PayloadTooLarge(
             "OBJ text exceeds 64 MiB safety limit".into(),
@@ -420,7 +420,7 @@ pub fn import_obj_parts_str(
         }
         out.push((
             part_name,
-            LowPolyMesh::from_geometry(local_verts, remapped_faces),
+            PolyMesh::from_geometry(local_verts, remapped_faces),
         ));
     }
     Ok(out)
@@ -881,7 +881,7 @@ fn extract_glb_mesh_material(
 pub struct ImportedGlbPart {
     pub name: String,
     pub transform: Transform,
-    pub mesh: LowPolyMesh,
+    pub mesh: PolyMesh,
 }
 
 /// Complete multi-part `.glb` module extracted into a single group container (`MF3`, §6.2),
@@ -1257,7 +1257,7 @@ pub fn import_glb_module_bytes(
                 continue;
             }
 
-            let mut lp = LowPolyMesh::from_geometry(vertices, faces);
+            let mut lp = PolyMesh::from_geometry(vertices, faces);
             lp.skin_weights = skin_weights;
             lp.vertex_colors = vertex_colors;
             lp.morphs = morphs;
@@ -1341,8 +1341,8 @@ pub fn import_glb_module_bytes(
     })
 }
 
-/// Imports a binary glTF 2.0 (`.glb`) buffer into a `LowPolyMesh`, preserving `TEXCOORD_0` UVs.
-pub fn import_glb_bytes(bytes: &[u8], material: PaletteIndex) -> Result<LowPolyMesh, IoError> {
+/// Imports a binary glTF 2.0 (`.glb`) buffer into a `PolyMesh`, preserving `TEXCOORD_0` UVs.
+pub fn import_glb_bytes(bytes: &[u8], material: PaletteIndex) -> Result<PolyMesh, IoError> {
     if bytes.len() > MAX_IMPORT_BYTES {
         return Err(IoError::PayloadTooLarge(
             "GLB buffer exceeds 64 MiB safety limit".into(),
@@ -1538,7 +1538,7 @@ pub fn import_glb_bytes(bytes: &[u8], material: PaletteIndex) -> Result<LowPolyM
             "GLB file contains no triangle geometry".into(),
         ));
     }
-    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    let mut mesh = PolyMesh::from_geometry(vertices, faces);
     mesh.skin_weights = skin_weights;
     mesh.morphs = morphs;
     Ok(mesh)
@@ -2045,7 +2045,7 @@ pub fn import_glb_rig_bytes(bytes: &[u8]) -> Result<CharacterRig, IoError> {
 pub fn import_mesh_from_path(
     path: &Path,
     material: PaletteIndex,
-) -> Result<(String, LowPolyMesh), IoError> {
+) -> Result<(String, PolyMesh), IoError> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())

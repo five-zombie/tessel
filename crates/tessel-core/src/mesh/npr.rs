@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-use super::lowpoly::LowPolyMesh;
+use super::poly::PolyMesh;
 use super::texture::MeshTexture;
 
 /// Alpha blending / cutout mode mapping 1:1 to glTF 2.0 `material.alphaMode`.
@@ -36,7 +36,7 @@ pub struct TopologyReport {
 /// Computes averaged smooth outline normals per source vertex by merging face normals across
 /// spatially coincident vertices (ignoring UV/hard-edge splits) so inverted-hull outlines never
 /// crack at sharp corners.
-pub fn compute_smooth_outline_normals(mesh: &LowPolyMesh) -> Vec<Vec3> {
+pub fn compute_smooth_outline_normals(mesh: &PolyMesh) -> Vec<Vec3> {
     let quantize = |p: Vec3| -> (i64, i64, i64) {
         (
             (p.x * 10_000.0).round() as i64,
@@ -99,7 +99,7 @@ pub fn compute_smooth_outline_normals(mesh: &LowPolyMesh) -> Vec<Vec3> {
 
 /// Validates mesh silhouette topology (sliver triangles, degenerate normals, non-manifold edges)
 /// and measures UV texel-density uniformity.
-pub fn validate_mesh_topology(mesh: &LowPolyMesh) -> TopologyReport {
+pub fn validate_mesh_topology(mesh: &PolyMesh) -> TopologyReport {
     let mut edge_counts: BTreeMap<(usize, usize), u32> = BTreeMap::new();
     let mut sliver_triangles = 0usize;
     let mut degenerate_normals = 0usize;

@@ -5214,16 +5214,15 @@ fn b1_mesh_fill_smart_material_subdivided_sculpted_and_error_includes_node_id() 
         tessel_core::SceneNode {
             id: empty_id,
             name: "EmptyMesh".into(),
-            kind: tessel_core::NodeKind::LowPolyMesh,
+            kind: tessel_core::NodeKind::PolyMesh,
             visible: true,
             parent: None,
             transform: tessel_core::Transform::default(),
         },
     );
-    scene.lowpoly_meshes.insert(
-        empty_id,
-        std::sync::Arc::new(tessel_core::LowPolyMesh::new()),
-    );
+    scene
+        .lowpoly_meshes
+        .insert(empty_id, std::sync::Arc::new(tessel_core::PolyMesh::new()));
     let err = execute_tool_call(
         "mesh_fill_smart_material",
         &json!({ "node_id": empty_id.0, "resolution": 32, "samples": 8 }),
@@ -8126,7 +8125,7 @@ fn d2b_sculpt_brushes_soft_paint_organic_voxel_remesh_and_billboard_roundtrip() 
     let _ = std::fs::create_dir_all(&dir);
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
-    scene.active_mode = tessel_core::AppMode::LowPoly;
+    scene.active_mode = tessel_core::AppMode::Poly;
 
     // 1. New sculpt brushes: flatten, pinch, draw_sharp (+ undo)
     let sph = execute_tool_call(
@@ -8926,7 +8925,7 @@ fn phase_d3b_instancing_palette_names_lods_atlas_and_budget_preflight_roundtrip(
     execute_tool_call("history_redo", &json!({}), &mut scene, &mut history, &dir).unwrap();
     assert_eq!(scene.mesh_instances[&NodeId(pillar_id)].len(), 2);
 
-    // Linked node mode shares Arc<LowPolyMesh>.
+    // Linked node mode shares Arc<PolyMesh>.
     let linked = execute_tool_call(
         "scene_instance_node",
         &json!({
@@ -10837,7 +10836,7 @@ fn d20_guards_enforce_morph_cloth_bone_grid_and_weight_paint_tiers() {
         .execute(
             &mut scene,
             tessel_core::build_standalone_project_init_command(
-                tessel_core::AppMode::LowPoly,
+                tessel_core::AppMode::Poly,
                 Some(tessel_core::GroupTypeFile::LowPoly),
             )
             .unwrap(),

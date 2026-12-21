@@ -19,13 +19,13 @@ pub mod bvh;
 pub mod cage;
 mod face;
 pub mod layer;
-mod lowpoly;
 mod nano;
 pub mod npr;
 pub mod ops;
 pub mod paint;
 pub mod pattern;
 pub mod pipeline;
+mod poly;
 pub mod polyguard;
 pub mod preset;
 pub mod ribbon;
@@ -45,9 +45,6 @@ pub use bvh::{MeshBvh, MeshBvhTriangle};
 pub use cage::ProxyCage;
 pub use face::Face;
 pub use layer::{composite_paint_layers, MeshPaintLayer};
-pub use lowpoly::{
-    LowPolyMesh, MeshMaterial, MorphTarget, NprTextureSlot, TriVertex, TriangulatedMesh,
-};
 pub use nano::{
     EdgeId, FaceId, MeshEditMode, PrimitiveAnchor, PrimitiveKind, SubElementMode, VertexId,
 };
@@ -100,6 +97,7 @@ pub use pipeline::{
     CollisionHull, ImageSilhouettePalette, MeshModifier, PreflightHeavyNode, PreflightIssue,
     PreflightReport, PreflightSeverity, PreflightVramPreset, SceneBudgetReport,
 };
+pub use poly::{MeshMaterial, MorphTarget, NprTextureSlot, PolyMesh, TriVertex, TriangulatedMesh};
 pub use polyguard::{
     check_generated_triangle_limit, estimate_smooth_subdivide_counts, estimate_voxel_remesh_counts,
     evaluate_bridge_remesh_guard, evaluate_smooth_subdivide_guard, evaluate_texture_bake_guard,

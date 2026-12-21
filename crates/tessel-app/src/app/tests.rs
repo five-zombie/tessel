@@ -377,7 +377,7 @@ fn create_project_scene_initializes_requested_mode() {
     assert!(voxel_scene.active_voxel_node().is_some());
 
     let (lowpoly_scene, _) = create_project_scene(NewProjectKind::LowPoly).unwrap();
-    assert_eq!(lowpoly_scene.active_mode, tessel_core::AppMode::LowPoly);
+    assert_eq!(lowpoly_scene.active_mode, tessel_core::AppMode::Poly);
 }
 
 #[test]
@@ -415,7 +415,7 @@ fn mode_switch_between_canvas_modes_starts_new_project_and_prompts_when_dirty() 
             has_unsaved_changes: false,
             has_saved_file: true,
         },
-        tessel_core::AppMode::LowPoly,
+        tessel_core::AppMode::Poly,
     )
     .unwrap();
     assert_eq!(
@@ -459,10 +459,10 @@ fn mode_switch_between_canvas_modes_starts_new_project_and_prompts_when_dirty() 
             has_unsaved_changes: false,
             has_saved_file: false,
         },
-        tessel_core::AppMode::LowPoly,
+        tessel_core::AppMode::Poly,
     )
     .unwrap();
-    assert_eq!(lp_scene.active_mode, tessel_core::AppMode::LowPoly);
+    assert_eq!(lp_scene.active_mode, tessel_core::AppMode::Poly);
     assert!(pending.is_none());
     assert!(pending_new_project.is_none());
 
@@ -524,7 +524,7 @@ fn mode_switch_between_canvas_modes_starts_new_project_and_prompts_when_dirty() 
             has_unsaved_changes: true,
             has_saved_file: false,
         },
-        tessel_core::AppMode::LowPoly,
+        tessel_core::AppMode::Poly,
     )
     .unwrap();
     assert_eq!(

@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::mesh::face::Face;
-use crate::mesh::lowpoly::{LowPolyMesh, MeshMaterial};
 use crate::mesh::nano::PrimitiveAnchor;
 use crate::mesh::npr::AlphaMode;
+use crate::mesh::poly::{MeshMaterial, PolyMesh};
 use crate::mesh::texture::MeshTexture;
 use crate::palette::{PaletteIndex, Rgba8};
 
@@ -207,11 +207,11 @@ impl Default for BillboardParams {
     }
 }
 
-/// Creates a crossed-plane or camera-facing alpha-textured billboard `LowPolyMesh` (`D2b`).
+/// Creates a crossed-plane or camera-facing alpha-textured billboard `PolyMesh` (`D2b`).
 pub fn create_billboard_mesh(
     params: &BillboardParams,
     base_color: Rgba8,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if !params.width.is_finite()
         || !params.height.is_finite()
         || !params.opacity.is_finite()
@@ -258,7 +258,7 @@ pub fn create_billboard_mesh(
         faces.push(face);
     }
 
-    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    let mut mesh = PolyMesh::from_geometry(vertices, faces);
 
     let default_alpha_mode = match params.preset {
         BillboardTexturePreset::SoftPuff

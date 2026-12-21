@@ -4,8 +4,8 @@ use glam::{Quat, Vec3};
 
 use crate::error::CoreError;
 use crate::mesh::face::Face;
-use crate::mesh::lowpoly::LowPolyMesh;
 use crate::mesh::nano::FaceId;
+use crate::mesh::poly::PolyMesh;
 
 use super::edit::ProportionalFalloff;
 
@@ -76,7 +76,7 @@ pub fn find_mirror_x_vertex_in_slice(
 }
 
 /// Adaptive symmetry matching tolerance derived from mesh bounding-box diagonal.
-pub fn symmetry_tolerance(mesh: &LowPolyMesh) -> f32 {
+pub fn symmetry_tolerance(mesh: &PolyMesh) -> f32 {
     let (mn, mx) = mesh.bounds();
     let diag = (mx - mn).length();
     if diag.is_finite() && diag > 1e-6 {
@@ -88,7 +88,7 @@ pub fn symmetry_tolerance(mesh: &LowPolyMesh) -> f32 {
 
 /// Finds the X-mirrored counterpart vertex of `vertex_id` in `mesh` (returns `Some(vertex_id)`
 /// when the vertex lies on the `x = 0` symmetry plane within tolerance).
-pub fn find_mirror_x_vertex(mesh: &LowPolyMesh, vertex_id: usize) -> Option<usize> {
+pub fn find_mirror_x_vertex(mesh: &PolyMesh, vertex_id: usize) -> Option<usize> {
     find_mirror_x_vertex_in_slice(&mesh.vertices, vertex_id, symmetry_tolerance(mesh))
 }
 
@@ -96,7 +96,7 @@ use super::topology::face_centroid_and_normal;
 
 /// Finds the X-mirrored counterpart face of `face_id` in `mesh` (returns `Some(face_id)` when
 /// the face straddles the `x = 0` symmetry plane).
-pub fn find_mirror_x_face(mesh: &LowPolyMesh, face_id: FaceId) -> Option<FaceId> {
+pub fn find_mirror_x_face(mesh: &PolyMesh, face_id: FaceId) -> Option<FaceId> {
     let face = mesh.faces.get(face_id.0)?;
     let (c, nrm) = face_centroid_and_normal(mesh, face_id.0)?;
     let tol = symmetry_tolerance(mesh);
@@ -130,7 +130,7 @@ pub fn find_mirror_x_face(mesh: &LowPolyMesh, face_id: FaceId) -> Option<FaceId>
 /// Deduplicates `face_ids` and, when `mirror_x` is `true`, appends each face's X-mirrored
 /// counterpart (without duplicating faces already in the set or straddling `x = 0`).
 pub fn expand_faces_mirror_x(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     face_ids: &[FaceId],
     mirror_x: bool,
 ) -> Result<Vec<FaceId>, CoreError> {
@@ -167,11 +167,11 @@ pub fn expand_faces_mirror_x(
 /// Adjacent extruded faces (for example left & right mirrored faces meeting along `x = 0`) share
 /// extruded seam vertices and suppress duplicate internal walls, preserving manifold topology.
 pub fn extrude_faces_with_mirror_x(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     face_ids: &[FaceId],
     distance: f32,
     mirror_x: bool,
-) -> Result<(LowPolyMesh, Vec<FaceId>), CoreError> {
+) -> Result<(PolyMesh, Vec<FaceId>), CoreError> {
     if !distance.is_finite() {
         return Err(CoreError::OutOfBounds);
     }
@@ -246,11 +246,11 @@ pub fn extrude_faces_with_mirror_x(
 
 /// Insets one or more faces toward their centroids with optional live X-symmetry (`mirror_x: true`) (`D2a`).
 pub fn inset_faces_with_mirror_x(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     face_ids: &[FaceId],
     factor: f32,
     mirror_x: bool,
-) -> Result<(LowPolyMesh, Vec<FaceId>), CoreError> {
+) -> Result<(PolyMesh, Vec<FaceId>), CoreError> {
     if !factor.is_finite() {
         return Err(CoreError::OutOfBounds);
     }
@@ -448,13 +448,13 @@ pub fn compute_moved_vertices_symmetric(
 ///
 /// Returns `(updated_mesh, affected_vertex_count, effective_handle_vertex_ids)`.
 pub fn move_mesh_vertices_symmetric(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     vertex_ids: &[usize],
     delta: Vec3,
     falloff_radius: Option<f32>,
     falloff_type: ProportionalFalloff,
     mirror_x: bool,
-) -> Result<(LowPolyMesh, usize, Vec<usize>), CoreError> {
+) -> Result<(PolyMesh, usize, Vec<usize>), CoreError> {
     let (next_verts, affected, handles) = compute_moved_vertices_symmetric(
         &mesh.vertices,
         vertex_ids,
@@ -663,7 +663,7 @@ pub fn compute_transformed_vertices_symmetric(
 /// and live X-symmetry (`UX3`).
 #[allow(clippy::too_many_arguments)]
 pub fn transform_mesh_vertices_symmetric(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     vertex_ids: &[usize],
     pivot: Vec3,
     rotation: Quat,
@@ -671,7 +671,7 @@ pub fn transform_mesh_vertices_symmetric(
     falloff_radius: Option<f32>,
     falloff_type: ProportionalFalloff,
     mirror_x: bool,
-) -> Result<(LowPolyMesh, usize, Vec<usize>), CoreError> {
+) -> Result<(PolyMesh, usize, Vec<usize>), CoreError> {
     let (next_verts, affected, handles) = compute_transformed_vertices_symmetric(
         &mesh.vertices,
         vertex_ids,

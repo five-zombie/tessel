@@ -7,8 +7,8 @@ use crate::palette::PaletteIndex;
 use crate::scene::{NodeId, SceneState};
 
 use super::face::Face;
-use super::lowpoly::LowPolyMesh;
 use super::npr::AlphaMode;
+use super::poly::PolyMesh;
 
 /// Parameters for generating a deterministic procedural ribbon / trail mesh
 /// following either a skeletal bone or a scene node trajectory across an animation clip.
@@ -120,7 +120,7 @@ pub fn generate_ribbon_mesh(
     width_start: f32,
     width_end: f32,
     material: PaletteIndex,
-) -> Result<LowPolyMesh, CoreError> {
+) -> Result<PolyMesh, CoreError> {
     if points.len() < 2
         || !width_start.is_finite()
         || !width_end.is_finite()
@@ -130,7 +130,7 @@ pub fn generate_ribbon_mesh(
         return Err(CoreError::OutOfBounds);
     }
 
-    let mut mesh = LowPolyMesh::new();
+    let mut mesh = PolyMesh::new();
     mesh.smooth_shading = true;
     mesh.material.double_sided = true;
     mesh.material.alpha_mode = AlphaMode::Blend;

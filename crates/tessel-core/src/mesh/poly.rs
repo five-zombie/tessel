@@ -83,7 +83,7 @@ pub struct TriVertex {
 pub struct TriangulatedMesh {
     pub vertices: Vec<TriVertex>,
     pub indices: Vec<u32>,
-    /// Source `LowPolyMesh::vertices` index per output vertex (for manual
+    /// Source `PolyMesh::vertices` index per output vertex (for manual
     /// skin-weight / morph lookups that triangulation otherwise erases).
     pub source_indices: Vec<usize>,
 }
@@ -94,7 +94,7 @@ fn default_ior() -> f32 {
     1.5
 }
 
-/// Identifies an optional NPR / Sumi-e texture slot on a `LowPolyMesh` (`L2`).
+/// Identifies an optional NPR / Sumi-e texture slot on a `PolyMesh` (`L2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NprTextureSlot {
@@ -103,7 +103,7 @@ pub enum NprTextureSlot {
     HatchingRamp,
 }
 
-/// Sub-Unit: PBR & NPR surface material properties for a `LowPolyMesh` (rendered live & exported to `.glb`).
+/// Sub-Unit: PBR & NPR surface material properties for a `PolyMesh` (rendered live & exported to `.glb`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MeshMaterial {
     pub metallic: f32,
@@ -180,7 +180,7 @@ pub struct MeshMaterial {
     /// Intensity multiplier for baked single-bounce GI lightmap preview (`0.0..=4.0`, default `1.0`, `D2d`).
     #[serde(default = "default_one")]
     pub lightmap_intensity: f32,
-    /// When `> 0.0`, `LowPolyMesh::lightmap` stores RGBM-encoded linear HDR irradiance with max range
+    /// When `> 0.0`, `PolyMesh::lightmap` stores RGBM-encoded linear HDR irradiance with max range
     /// `lightmap_hdr_range` (`1.0..=64.0`) and uploads to GPU as `Rgba16Float` without `[0..1]` clamping (`AR3.3`).
     #[serde(default)]
     pub lightmap_hdr_range: f32,
@@ -271,7 +271,7 @@ pub struct MorphTarget {
 /// Unit Anchor: Editable indexed low-poly mesh supporting triangles & quads with flat/smooth shading,
 /// PBR material properties, and optional auto-UV RGBA texture painting.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct LowPolyMesh {
+pub struct PolyMesh {
     pub vertices: Vec<Vec3>,
     pub faces: Vec<Face>,
     #[serde(default)]
@@ -346,7 +346,7 @@ pub struct LowPolyMesh {
     pub(crate) cached_bvh: CachedMeshBvh,
 }
 
-impl LowPolyMesh {
+impl PolyMesh {
     pub fn new() -> Self {
         Self::default()
     }
@@ -356,12 +356,12 @@ impl LowPolyMesh {
         Arc::new(self.clone())
     }
 
-    /// Returns a mutable reference to the inner `LowPolyMesh`, cloning only when shared (`A1`).
+    /// Returns a mutable reference to the inner `PolyMesh`, cloning only when shared (`A1`).
     pub fn cow_mut(shared: &mut Arc<Self>) -> &mut Self {
         Arc::make_mut(shared)
     }
 
-    /// Constructs a `LowPolyMesh` from vertices and faces with default material/metadata and a fresh version.
+    /// Constructs a `PolyMesh` from vertices and faces with default material/metadata and a fresh version.
     pub fn from_geometry(vertices: Vec<Vec3>, faces: Vec<Face>) -> Self {
         Self {
             vertices,

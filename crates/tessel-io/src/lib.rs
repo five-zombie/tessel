@@ -407,7 +407,7 @@ pub(crate) fn prepare_scene_for_export<'a>(
                     cloned
                         .lowpoly_meshes
                         .keys()
-                        .map(|&id| (id, tessel_core::NodeKind::LowPolyMesh)),
+                        .map(|&id| (id, tessel_core::NodeKind::PolyMesh)),
                 )
                 .any(|(id, kind)| rig.should_skin_node_with_kind(id, kind));
             let any_bone_parent_switch = rig
@@ -1260,7 +1260,7 @@ mod tests {
         let hero_id = scene.selected_node.unwrap();
         let mut morph_deltas = std::collections::BTreeMap::new();
         morph_deltas.insert(0usize, Vec3::new(0.0, 1.0, 0.0));
-        tessel_core::LowPolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&hero_id).unwrap())
+        tessel_core::PolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&hero_id).unwrap())
             .morphs
             .push(tessel_core::MorphTarget {
                 name: "LiftY".into(),

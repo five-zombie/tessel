@@ -2155,7 +2155,7 @@ fn ar2_converter_mixed_scene_topological_flattening_and_world_transform_preserva
         make_node(
             poly_a_id,
             "PolyA",
-            NodeKind::LowPolyMesh,
+            NodeKind::PolyMesh,
             None,
             Vec3::new(10.0, 0.0, 0.0),
         ),
@@ -2167,7 +2167,7 @@ fn ar2_converter_mixed_scene_topological_flattening_and_world_transform_preserva
         make_node(
             poly_b_id,
             "PolyB",
-            NodeKind::LowPolyMesh,
+            NodeKind::PolyMesh,
             Some(poly_a_id),
             Vec3::new(0.0, 5.0, 0.0),
         ),
@@ -2196,7 +2196,7 @@ fn ar2_converter_mixed_scene_topological_flattening_and_world_transform_preserva
             make_node(
                 mid,
                 &format!("BatchPoly_{i}"),
-                NodeKind::LowPolyMesh,
+                NodeKind::PolyMesh,
                 None,
                 Vec3::ZERO,
             ),
@@ -2316,6 +2316,95 @@ fn f4_save_and_load_studio_bundle_reject_flat_2_level_groups() {
 
     let load_err = load_studio_bundle(&tampered_dir).unwrap_err();
     assert!(matches!(load_err, IoError::InvalidBundleLayout(_)));
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn pn2_bundle_canonical_poly_write_and_legacy_msgpack_alias_roundtrip() {
+    let work_dir = unique_test_dir("pn2_bundle_poly_compat");
+    let bundle_dir = work_dir.join("poly_crate.tessel");
+
+    let mut scene = SceneState::new();
+    Command::SetMode(tessel_core::AppMode::Poly)
+        .apply(&mut scene)
+        .unwrap();
+    Command::CreatePrimitiveMesh {
+        name: "Crate".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::new(2).unwrap(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let mesh_id = scene.selected_node.unwrap();
+
+    save_asset_bundle(&bundle_dir, &scene, &SaveBundleOptions::default()).unwrap();
+
+    fn replace_subslice(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Option<Vec<u8>> {
+        let pos = haystack.windows(needle.len()).position(|w| w == needle)?;
+        let mut out = Vec::with_capacity(haystack.len() - needle.len() + replacement.len());
+        out.extend_from_slice(&haystack[..pos]);
+        out.extend_from_slice(replacement);
+        out.extend_from_slice(&haystack[pos + needle.len()..]);
+        Some(out)
+    }
+
+    // 1. New MessagePack bundle writes canonical fixstr "Poly" (0xa4) and "PolyMesh" (0xa8).
+    let meta_bytes = fs::read(bundle_dir.join("meta")).unwrap();
+    let meta_raw = decompress_zstd_bounded(&meta_bytes, 1024 * 1024).unwrap();
+    let canonical_poly = b"\xa4Poly";
+    let legacy_poly = b"\xa7LowPoly";
+    assert!(
+        meta_raw
+            .windows(canonical_poly.len())
+            .any(|w| w == canonical_poly),
+        "new bundle meta must serialize canonical AppMode::Poly"
+    );
+    assert!(
+        !meta_raw
+            .windows(legacy_poly.len())
+            .any(|w| w == legacy_poly),
+        "new bundle meta must not serialize legacy AppMode::LowPoly"
+    );
+
+    let meta: crate::bundle::schema::AssetMetaFile =
+        crate::bundle::codec::decode_msgpack_zstd(&meta_bytes, 1024 * 1024).unwrap();
+    let item_file = &meta.items[&mesh_id].file_name;
+    let item_path = bundle_dir.join("group-scene").join(item_file);
+    let item_bytes = fs::read(&item_path).unwrap();
+    let item_raw = decompress_zstd_bounded(&item_bytes, 1024 * 1024).unwrap();
+    let canonical_poly_mesh = b"\xa8PolyMesh";
+    let legacy_poly_mesh = b"\xabLowPolyMesh";
+    assert!(
+        item_raw
+            .windows(canonical_poly_mesh.len())
+            .any(|w| w == canonical_poly_mesh),
+        "new bundle item must serialize canonical NodeKind::PolyMesh"
+    );
+    assert!(
+        !item_raw
+            .windows(legacy_poly_mesh.len())
+            .any(|w| w == legacy_poly_mesh),
+        "new bundle item must not serialize legacy NodeKind::LowPolyMesh"
+    );
+
+    // 2. Rewrite meta & item MessagePack payloads with legacy "LowPoly" / "LowPolyMesh" variants.
+    let legacy_meta_raw = replace_subslice(&meta_raw, canonical_poly, legacy_poly).unwrap();
+    fs::write(
+        bundle_dir.join("meta"),
+        compress_zstd(&legacy_meta_raw, 3).unwrap(),
+    )
+    .unwrap();
+
+    let legacy_item_raw =
+        replace_subslice(&item_raw, canonical_poly_mesh, legacy_poly_mesh).unwrap();
+    fs::write(&item_path, compress_zstd(&legacy_item_raw, 3).unwrap()).unwrap();
+
+    let loaded = load_asset_bundle(&bundle_dir).unwrap();
+    assert_eq!(loaded.scene.active_mode, tessel_core::AppMode::Poly);
+    assert_eq!(loaded.scene.nodes[&mesh_id].kind, NodeKind::PolyMesh);
+    assert!(loaded.scene.lowpoly_meshes.contains_key(&mesh_id));
 
     let _ = fs::remove_dir_all(&work_dir);
 }

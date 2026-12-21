@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::palette::Rgba8;
 
-use super::lowpoly::LowPolyMesh;
+use super::poly::PolyMesh;
 use super::smart_material::{
     dilate_f32_field, dilate_rgb_f32_field, fbm_2d, float_to_u8, hash_u32_to_unit,
     heightfield_to_normal_map, lerp_rgb, rasterize_mesh_pos_normal, to_rgb_f32, triplanar_weights,
@@ -127,7 +127,7 @@ pub struct PatternFillOutput {
 /// Deterministically generates a procedural pattern albedo texture (`brick`, `shingles`,
 /// `cobblestone`, or `stripes`) and optional auto-generated tangent-space normal/bump map (`C3a`).
 pub fn generate_pattern_texture(
-    mesh: Option<&LowPolyMesh>,
+    mesh: Option<&PolyMesh>,
     params: &PatternFillParams,
 ) -> Result<PatternFillOutput, CoreError> {
     if !params.repeat_x.is_finite()

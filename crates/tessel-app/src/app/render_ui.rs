@@ -994,10 +994,10 @@ fn handle_mode_and_confirmation_modals(
             && tab.scene.active_mode == tessel_core::AppMode::Character
             && tab.character_origin.matches_poly_entry_tier(target_tier);
         let already_active = !tab.is_studio_workspace()
-            && tab.scene.active_mode == tessel_core::AppMode::LowPoly
+            && tab.scene.active_mode == tessel_core::AppMode::Poly
             && tab.scene.single_asset_type_file() == target_tier;
         if returning_from_character {
-            requested_mode = Some(tessel_core::AppMode::LowPoly);
+            requested_mode = Some(tessel_core::AppMode::Poly);
         } else if !already_active {
             let has_unsaved = tab.is_dirty();
             let has_saved_file = tab.project_files.current_path.is_some();

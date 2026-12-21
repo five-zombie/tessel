@@ -33,7 +33,7 @@ use crate::character::{
 };
 use crate::error::CoreError;
 use crate::mesh::{
-    FaceId, LowPolyMesh, MeshMaterial, MeshPaintLayer, MeshTexture, PrimitiveKind, UvProjection,
+    FaceId, MeshMaterial, MeshPaintLayer, MeshTexture, PolyMesh, PrimitiveKind, UvProjection,
 };
 use crate::palette::{PaletteEntry, PaletteIndex, Rgba8};
 use crate::pixel::{
@@ -227,12 +227,12 @@ pub enum Command {
     },
     ImportLowPolyMesh {
         name: String,
-        mesh: Box<LowPolyMesh>,
+        mesh: Box<PolyMesh>,
     },
-    /// Replaces an existing `LowPolyMesh` payload atomically with full undo support (`M2`).
+    /// Replaces an existing `PolyMesh` payload atomically with full undo support (`M2`).
     ReplaceLowPolyMesh {
         node_id: NodeId,
-        mesh: Box<LowPolyMesh>,
+        mesh: Box<PolyMesh>,
     },
     /// Creates a crossed-plane or camera-facing alpha billboard card (`D2b`).
     CreateBillboardMesh {
@@ -361,7 +361,7 @@ pub enum Command {
         node_id: NodeId,
         vertex_ids: Option<Vec<usize>>,
     },
-    /// Runs a weight-paint utility (`Normalize`, `Smooth`, `MirrorX`) on a `LowPolyMesh` (`RV-04`).
+    /// Runs a weight-paint utility (`Normalize`, `Smooth`, `MirrorX`) on a `PolyMesh` (`RV-04`).
     ProcessMeshSkinWeights {
         node_id: NodeId,
         op: crate::mesh::MeshWeightOp,
@@ -1003,7 +1003,7 @@ pub enum Command {
         texture: Option<crate::mesh::MeshTexture>,
         normal_map: Option<crate::mesh::MeshTexture>,
     },
-    /// Paints a directional/vertical vertex-color gradient across a `LowPolyMesh` (`C3b`).
+    /// Paints a directional/vertical vertex-color gradient across a `PolyMesh` (`C3b`).
     PaintMeshGradient {
         node_id: NodeId,
         params: crate::mesh::PaintGradientParams,
@@ -1205,7 +1205,7 @@ pub enum UndoDelta {
         pixel_canvas: Option<Box<PixelCanvas>>,
         voxel_volume: Option<Arc<VoxelVolume>>,
         voxel_flipbook: Option<Box<crate::voxel::VoxelFlipbook>>,
-        lowpoly_mesh: Option<Arc<LowPolyMesh>>,
+        lowpoly_mesh: Option<Arc<PolyMesh>>,
         previous_selection: Option<NodeId>,
         previous_selected_face: Option<FaceId>,
         orphaned_children: Vec<NodeId>,
@@ -1291,7 +1291,7 @@ pub enum UndoDelta {
     },
     RestoreLowPolyMesh {
         node_id: NodeId,
-        previous_mesh: Arc<LowPolyMesh>,
+        previous_mesh: Arc<PolyMesh>,
     },
     RestoreMeshTexturePixels {
         node_id: NodeId,
@@ -1379,7 +1379,7 @@ pub enum UndoDelta {
     RestoreMorphDefaultWeight {
         node_id: NodeId,
         name: String,
-        previous_mesh: Arc<LowPolyMesh>,
+        previous_mesh: Arc<PolyMesh>,
         previous_rig_weight: Option<Option<f32>>,
     },
     RestoreBoneTranslation {
@@ -1673,7 +1673,7 @@ pub(super) fn insert_validated_scene_node(
     scene.selected_node = Some(id);
     scene.selected_face = None;
     scene.mesh_selection.clear();
-    if kind != NodeKind::LowPolyMesh {
+    if kind != NodeKind::PolyMesh {
         scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
     }
     Ok((id, previous_selection))
@@ -1947,7 +1947,7 @@ impl Command {
     }
 }
 
-/// Bumps `LowPolyMesh::version()` for every mesh touched by `delta` so per-node GPU caches
+/// Bumps `PolyMesh::version()` for every mesh touched by `delta` so per-node GPU caches
 /// rebuild only the modified node (`A3`).
 pub(super) fn bump_mesh_versions_for_delta(delta: &UndoDelta, scene: &mut SceneState) {
     match delta {
@@ -1969,7 +1969,7 @@ pub(super) fn bump_mesh_versions_for_delta(delta: &UndoDelta, scene: &mut SceneS
         | UndoDelta::RestoreMeshProxyNormals { node_id, .. }
         | UndoDelta::RestoreMorphDefaultWeight { node_id, .. } => {
             if let Some(mesh) = scene.lowpoly_meshes.get_mut(node_id) {
-                LowPolyMesh::cow_mut(mesh).mark_dirty();
+                PolyMesh::cow_mut(mesh).mark_dirty();
             }
             if scene.selected_node == Some(*node_id) {
                 scene.prune_mesh_selection();
@@ -1981,12 +1981,12 @@ pub(super) fn bump_mesh_versions_for_delta(delta: &UndoDelta, scene: &mut SceneS
             to_index,
         } if from_index != to_index => {
             if let Some(mesh) = scene.lowpoly_meshes.get_mut(node_id) {
-                LowPolyMesh::cow_mut(mesh).mark_dirty();
+                PolyMesh::cow_mut(mesh).mark_dirty();
             }
         }
         UndoDelta::RemoveNode { id, .. } => {
             if let Some(mesh) = scene.lowpoly_meshes.get_mut(id) {
-                LowPolyMesh::cow_mut(mesh).mark_dirty();
+                PolyMesh::cow_mut(mesh).mark_dirty();
             }
         }
         UndoDelta::Transaction(deltas) => {

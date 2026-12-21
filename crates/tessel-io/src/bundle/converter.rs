@@ -270,10 +270,7 @@ fn detect_scene_mediums(scene: &SceneState) -> (bool, bool, bool) {
             .values()
             .any(|n| n.kind == NodeKind::VoxelVolume);
     let has_mesh = !scene.lowpoly_meshes.is_empty()
-        || scene
-            .nodes
-            .values()
-            .any(|n| n.kind == NodeKind::LowPolyMesh);
+        || scene.nodes.values().any(|n| n.kind == NodeKind::PolyMesh);
     (has_pixel, has_voxel, has_mesh)
 }
 
@@ -299,7 +296,7 @@ fn resolve_single_asset_type(
     match scene.active_mode {
         AppMode::Pixel => GroupTypeFile::Pixel,
         AppMode::Voxel => GroupTypeFile::Voxel,
-        AppMode::LowPoly | AppMode::Character => GroupTypeFile::LowPoly,
+        AppMode::Poly | AppMode::Character => GroupTypeFile::LowPoly,
     }
 }
 
@@ -358,7 +355,7 @@ fn partition_mixed_scene_into_studio_groups(
         let bucket = match node.kind {
             NodeKind::PixelCanvas => Some(MediumBucket::Pixel),
             NodeKind::VoxelVolume => Some(MediumBucket::Voxel),
-            NodeKind::LowPolyMesh => Some(MediumBucket::Poly),
+            NodeKind::PolyMesh => Some(MediumBucket::Poly),
             NodeKind::RigRoot | NodeKind::Light | NodeKind::Decal => Some(rig_or_light_bucket),
             NodeKind::Group => None,
         };

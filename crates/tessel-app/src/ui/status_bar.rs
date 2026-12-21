@@ -41,7 +41,7 @@ pub fn status_bar_hints(
                 "LMB: Pick Bone/Gizmo  |  RMB: Orbit  |  W/E/R: Transform  |  Space: Play/Pause  |  ?: Shortcuts"
             }
         }
-        AppMode::Voxel | AppMode::LowPoly => {
+        AppMode::Voxel | AppMode::Poly => {
             if walk_view {
                 "WASD / Arrows: Walk  |  Shift: Sprint  |  Drag: Look  |  Esc: Exit"
             } else if free_view && pan_view {
@@ -308,9 +308,9 @@ mod tests {
         assert!(
             status_bar_hints(AppMode::Character, true, false, false).contains("Space: Play/Pause")
         );
-        assert!(status_bar_hints(AppMode::LowPoly, false, false, false).contains("Select/Gizmo"));
-        assert!(status_bar_hints(AppMode::LowPoly, true, true, false).contains("LMB: Pan"));
-        assert!(status_bar_hints(AppMode::LowPoly, true, false, true).contains("WASD / Arrows"));
+        assert!(status_bar_hints(AppMode::Poly, false, false, false).contains("Select/Gizmo"));
+        assert!(status_bar_hints(AppMode::Poly, true, true, false).contains("LMB: Pan"));
+        assert!(status_bar_hints(AppMode::Poly, true, false, true).contains("WASD / Arrows"));
 
         let ctx = egui::Context::default();
         let raw_input = egui::RawInput {

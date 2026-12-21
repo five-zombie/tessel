@@ -5,7 +5,7 @@ use super::texture::MeshTexture;
 /// Hard cap on non-destructive paint layers per mesh to prevent unbounded memory/undo growth.
 pub const MAX_PAINT_LAYERS: usize = 32;
 
-/// Sub-Unit: Single non-destructive RGBA paint layer on a `LowPolyMesh`.
+/// Sub-Unit: Single non-destructive RGBA paint layer on a `PolyMesh`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeshPaintLayer {
     pub id: u32,

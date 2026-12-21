@@ -7,7 +7,7 @@ use crate::command::bus::insert_validated_scene_node;
 use crate::command::bus::{Command, UndoDelta};
 use crate::error::CoreError;
 use crate::mesh::{
-    ops as mesh_ops, FaceId, LowPolyMesh, MeshMaterial, MeshPaintLayer, MeshTexture, PrimitiveKind,
+    ops as mesh_ops, FaceId, MeshMaterial, MeshPaintLayer, MeshTexture, PolyMesh, PrimitiveKind,
     UvProjection, DEFAULT_MESH_TEX_SIZE,
 };
 use crate::palette::{PaletteEntry, PaletteIndex, Rgba8};
@@ -25,7 +25,7 @@ pub(super) fn try_apply(
         Command::SetMode(mode) => {
             let prev = scene.active_mode;
             scene.active_mode = *mode;
-            if *mode != AppMode::LowPoly {
+            if *mode != AppMode::Poly {
                 scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
             }
             UndoDelta::RestoreMode(prev)
@@ -459,7 +459,7 @@ pub(super) fn try_apply(
             scene.selected_node = Some(id);
             scene.selected_face = None;
             scene.mesh_selection.clear();
-            if source.kind != NodeKind::LowPolyMesh {
+            if source.kind != NodeKind::PolyMesh {
                 scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
             }
             UndoDelta::RemoveNode {

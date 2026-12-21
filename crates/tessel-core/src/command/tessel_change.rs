@@ -1702,7 +1702,7 @@ mod tests {
                 ..Default::default()
             },
         ));
-        journal.record_delta(UndoDelta::RestoreMode(crate::scene::AppMode::LowPoly));
+        journal.record_delta(UndoDelta::RestoreMode(crate::scene::AppMode::Poly));
         j_scene.view_renderer.active = true;
         let rb_err = journal.rollback(&mut j_scene);
         assert_eq!(rb_err, Err(CoreError::ViewRendererReadOnly));

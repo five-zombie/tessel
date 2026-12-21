@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::character::{BoneId, CharacterRig};
 use crate::error::CoreError;
 use crate::mesh::{
-    EdgeId, FaceId, LowPolyMesh, MeshEditMode, MeshSelection, ProportionalFalloff, SubElementMode,
+    EdgeId, FaceId, MeshEditMode, MeshSelection, PolyMesh, ProportionalFalloff, SubElementMode,
     VertexId,
 };
 use crate::palette::{Palette, PaletteIndex};
@@ -1132,7 +1132,7 @@ pub struct PrefabSubtreeNode {
     #[serde(default)]
     pub transform: Transform,
     #[serde(default)]
-    pub lowpoly_mesh: Option<LowPolyMesh>,
+    pub lowpoly_mesh: Option<PolyMesh>,
     #[serde(default)]
     pub voxel_volume: Option<VoxelVolume>,
     #[serde(default)]
@@ -1354,7 +1354,7 @@ pub struct SceneState {
     /// Optional multi-frame Voxel Flipbook / Frame-Swap animations keyed by `VoxelVolume` `NodeId` (`RV-02`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub voxel_flipbooks: BTreeMap<NodeId, crate::voxel::VoxelFlipbook>,
-    pub lowpoly_meshes: BTreeMap<NodeId, Arc<LowPolyMesh>>,
+    pub lowpoly_meshes: BTreeMap<NodeId, Arc<PolyMesh>>,
     #[serde(default)]
     pub scene_lights: BTreeMap<NodeId, super::light::SceneLight>,
     #[serde(default)]
@@ -1772,7 +1772,7 @@ impl SceneState {
         }
         if !self.render_refs.is_empty() {
             match self.active_mode {
-                AppMode::LowPoly | AppMode::Character => {
+                AppMode::Poly | AppMode::Character => {
                     if let Some(highest_poly) = self
                         .render_refs
                         .values()
@@ -2015,7 +2015,7 @@ impl SceneState {
 
     /// Returns the active edited [`NodeId`] when Low-Poly Edit Mode is active on a valid mesh node (`UX3`).
     pub fn edit_mode_mesh_node(&self) -> Option<NodeId> {
-        if self.active_mode != AppMode::LowPoly
+        if self.active_mode != AppMode::Poly
             || self.mesh_edit_mode != MeshEditMode::Edit
             || self.is_view_renderer_locked()
         {
@@ -2031,7 +2031,7 @@ impl SceneState {
     }
 
     /// Switches Low-Poly between [`MeshEditMode::Object`] and [`MeshEditMode::Edit`] (`UX3`).
-    /// Entering Edit Mode requires a selected `LowPolyMesh` node (returns `false` if unavailable).
+    /// Entering Edit Mode requires a selected `PolyMesh` node (returns `false` if unavailable).
     pub fn set_mesh_edit_mode(&mut self, mode: MeshEditMode) -> bool {
         match mode {
             MeshEditMode::Object => {
@@ -2040,7 +2040,7 @@ impl SceneState {
                 false
             }
             MeshEditMode::Edit => {
-                if self.active_mode != AppMode::LowPoly || self.is_view_renderer_locked() {
+                if self.active_mode != AppMode::Poly || self.is_view_renderer_locked() {
                     self.mesh_edit_mode = MeshEditMode::Object;
                     return false;
                 }
@@ -2201,7 +2201,7 @@ impl SceneState {
         world_origin.is_finite().then_some(world_origin)
     }
 
-    /// Ephemeral sub-element gizmo drag preview: updates `LowPolyMesh::vertices` in place without
+    /// Ephemeral sub-element gizmo drag preview: updates `PolyMesh::vertices` in place without
     /// bumping `revision` so the caller can restore and commit a single atomic `Command` on release (`UX3`).
     /// Strictly blocked while `View Renderer` read-only mode is active.
     pub fn preview_mesh_vertices(&mut self, id: NodeId, vertices: &[glam::Vec3]) {
@@ -2214,7 +2214,7 @@ impl SceneState {
         if mesh_arc.vertices.len() != vertices.len() || !vertices.iter().all(|v| v.is_finite()) {
             return;
         }
-        let mesh = LowPolyMesh::cow_mut(mesh_arc);
+        let mesh = PolyMesh::cow_mut(mesh_arc);
         mesh.vertices.copy_from_slice(vertices);
         mesh.mark_dirty();
         self.bump_geometry_gen();
@@ -2539,7 +2539,7 @@ impl SceneState {
             None => self.node_world_matrix(id),
         };
         match node.kind {
-            NodeKind::LowPolyMesh => {
+            NodeKind::PolyMesh => {
                 let mesh = self.lowpoly_meshes.get(&id)?;
                 if mesh.vertices.is_empty() {
                     return None;
@@ -2696,7 +2696,7 @@ mod tests {
         assert!(!state.has_authored_content());
 
         let mesh_id = state.allocate_node_id();
-        let mut mesh = LowPolyMesh::new();
+        let mut mesh = PolyMesh::new();
         state.lowpoly_meshes.insert(mesh_id, Arc::new(mesh.clone()));
         assert!(!state.has_authored_content());
         mesh.vertices.push(glam::Vec3::ZERO);
@@ -2742,7 +2742,7 @@ mod tests {
             SceneNode {
                 id: grand_id,
                 name: "Box".into(),
-                kind: NodeKind::LowPolyMesh,
+                kind: NodeKind::PolyMesh,
                 visible: true,
                 parent: Some(child_id),
                 transform: Transform {
@@ -2945,7 +2945,7 @@ mod tests {
         let mut scene = SceneState::new();
         let mut history = crate::HistoryStack::new();
         history
-            .execute(&mut scene, crate::Command::SetMode(AppMode::LowPoly))
+            .execute(&mut scene, crate::Command::SetMode(AppMode::Poly))
             .unwrap();
         history
             .execute(
@@ -3059,7 +3059,7 @@ mod tests {
         scene.active_mode = AppMode::Pixel;
         assert_eq!(scene.active_type_file(), GroupTypeFile::Pixel);
 
-        scene.active_mode = AppMode::LowPoly;
+        scene.active_mode = AppMode::Poly;
         assert_eq!(scene.active_type_file(), GroupTypeFile::MidPoly);
     }
 }

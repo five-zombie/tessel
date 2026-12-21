@@ -1,7 +1,7 @@
 use std::mem::size_of;
 
 use crate::character::{AnimationClip, CharacterRig};
-use crate::mesh::{LowPolyMesh, MeshPaintLayer, MeshTexture};
+use crate::mesh::{MeshPaintLayer, MeshTexture, PolyMesh};
 use crate::pixel::{PixelCanvas, PixelTileSnapshot};
 use crate::scene::SceneState;
 use crate::voxel::{VoxelVolume, CHUNK_SIZE};
@@ -18,9 +18,9 @@ pub fn estimate_texture_bytes(tex: &MeshTexture) -> usize {
     size_of::<MeshTexture>().saturating_add(tex.rgba.len())
 }
 
-/// Estimates heap memory retained by a [`LowPolyMesh`] in bytes.
-pub fn estimate_mesh_bytes(mesh: &LowPolyMesh) -> usize {
-    let mut bytes = size_of::<LowPolyMesh>()
+/// Estimates heap memory retained by a [`PolyMesh`] in bytes.
+pub fn estimate_mesh_bytes(mesh: &PolyMesh) -> usize {
+    let mut bytes = size_of::<PolyMesh>()
         .saturating_add(mesh.vertices.len().saturating_mul(size_of::<glam::Vec3>()))
         .saturating_add(mesh.faces.len().saturating_mul(64))
         .saturating_add(mesh.skin_weights.len().saturating_mul(48))

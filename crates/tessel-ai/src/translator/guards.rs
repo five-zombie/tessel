@@ -132,9 +132,7 @@ fn classify_tool_type_requirement(name: &str, has_target_node: bool) -> ToolType
             ToolTypeRequirement::CreateKind(NodeKind::VoxelVolume)
         }
         "pixel_convert_to_voxel" => ToolTypeRequirement::CrossMediumConvert(NodeKind::VoxelVolume),
-        "voxel_convert_to_lowpoly" => {
-            ToolTypeRequirement::CrossMediumConvert(NodeKind::LowPolyMesh)
-        }
+        "voxel_convert_to_lowpoly" => ToolTypeRequirement::CrossMediumConvert(NodeKind::PolyMesh),
         "scene_create_group" => ToolTypeRequirement::CreateKind(NodeKind::Group),
         "scene_add_light" | "scene_apply_three_point_lighting" => {
             ToolTypeRequirement::CreateKind(NodeKind::Light)
@@ -146,16 +144,16 @@ fn classify_tool_type_requirement(name: &str, has_target_node: bool) -> ToolType
         }
         "mesh_sdf_cutout" | "mesh_engrave_knife_cut" => {
             if has_target_node {
-                ToolTypeRequirement::MutateKind(NodeKind::LowPolyMesh)
+                ToolTypeRequirement::MutateKind(NodeKind::PolyMesh)
             } else {
-                ToolTypeRequirement::CreateKind(NodeKind::LowPolyMesh)
+                ToolTypeRequirement::CreateKind(NodeKind::PolyMesh)
             }
         }
         n if n.starts_with("mesh_create_")
             || n == "mesh_import"
             || n == "mesh_simulate_rope_whip" =>
         {
-            ToolTypeRequirement::CreateKind(NodeKind::LowPolyMesh)
+            ToolTypeRequirement::CreateKind(NodeKind::PolyMesh)
         }
         n if n.starts_with("pixel_")
             && !matches!(n, "pixel_inspect" | "pixel_export_sprite_sheet") =>
@@ -182,7 +180,7 @@ fn classify_tool_type_requirement(name: &str, has_target_node: bool) -> ToolType
                     | "mesh_analyze_curvature_uv"
             ) =>
         {
-            ToolTypeRequirement::MutateKind(NodeKind::LowPolyMesh)
+            ToolTypeRequirement::MutateKind(NodeKind::PolyMesh)
         }
         _ => ToolTypeRequirement::None,
     }
@@ -229,7 +227,7 @@ fn validate_poly_tier_tool_limits(
         AiError::Core(CoreError::GroupTypeMismatch {
             group_path: entry.group_path.to_string(),
             expected: entry.type_file.to_string(),
-            kind: NodeKind::LowPolyMesh,
+            kind: NodeKind::PolyMesh,
         })
     };
     let resolve_mesh = |nid_opt: Option<NodeId>| {
@@ -724,7 +722,7 @@ pub(super) fn enforce_type_file_guard(
                         return Err(AiError::Core(CoreError::GroupTypeMismatch {
                             group_path: entry.group_path.to_string(),
                             expected: entry.type_file.to_string(),
-                            kind: NodeKind::LowPolyMesh,
+                            kind: NodeKind::PolyMesh,
                         }));
                     }
                 }
@@ -820,7 +818,7 @@ pub(super) fn enforce_type_file_guard(
             let fallback_node = target_node.or_else(|| match kind {
                 NodeKind::PixelCanvas => scene.active_pixel_node(),
                 NodeKind::VoxelVolume => scene.active_voxel_node(),
-                NodeKind::LowPolyMesh => scene.active_lowpoly_node(),
+                NodeKind::PolyMesh => scene.active_lowpoly_node(),
                 _ => scene.selected_node,
             });
             let owning_group = explicit_group_path.cloned().or_else(|| {

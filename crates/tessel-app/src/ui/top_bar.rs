@@ -153,7 +153,7 @@ pub fn show_top_bar(
                         actions.request_mode_switch = Some(AppMode::Voxel);
                     }
 
-                    let poly_selected = scene.active_mode == AppMode::LowPoly;
+                    let poly_selected = scene.active_mode == AppMode::Poly;
                     let active_tier = scene.single_asset_type_file();
                     let poly_tooltip = if poly_selected {
                         format!(
@@ -209,7 +209,7 @@ pub fn show_top_bar(
                                         .clicked()
                                     {
                                         if returning_from_character {
-                                            actions.request_mode_switch = Some(AppMode::LowPoly);
+                                            actions.request_mode_switch = Some(AppMode::Poly);
                                         } else {
                                             actions.request_poly_entry = Some(tier);
                                         }

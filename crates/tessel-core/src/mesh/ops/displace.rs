@@ -4,8 +4,8 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::mesh::lowpoly::LowPolyMesh;
 use crate::mesh::ops::compute_smooth_vertex_normals;
+use crate::mesh::poly::PolyMesh;
 
 /// 3D procedural noise algorithm for vertex displacement (`D1c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -223,9 +223,9 @@ fn eval_fbm_3d(
 /// Displaces vertices of `mesh` using deterministic 3D Perlin or Simplex fBm noise (`D1c`).
 /// Returns `(displaced_mesh, affected_vertex_count)`.
 pub fn displace_mesh_noise(
-    mesh: &LowPolyMesh,
+    mesh: &PolyMesh,
     params: &DisplaceNoiseParams,
-) -> Result<(LowPolyMesh, usize), CoreError> {
+) -> Result<(PolyMesh, usize), CoreError> {
     if mesh.vertices.is_empty()
         || !params.strength.is_finite()
         || !(-10.0..=10.0).contains(&params.strength)
