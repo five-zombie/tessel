@@ -245,8 +245,8 @@ pub(super) fn execute(
                 parse_opt_bool_strict("enable_gpu_triplanar")?.unwrap_or(false);
             let gpu_triplanar_scale =
                 parse_opt_f32_clamped("triplanar_scale", 0.05, 64.0)?.unwrap_or(1.0);
-            let explicit_max = crate::translator::mesh_d2::parse_opt_max_triangles(args)?;
-            let max_triangles = crate::translator::mesh_d2::effective_node_max_triangles(
+            let explicit_max = crate::translator::mesh_csg_uv::parse_opt_max_triangles(args)?;
+            let max_triangles = crate::translator::mesh_csg_uv::effective_node_max_triangles(
                 scene,
                 node_id,
                 explicit_max,
@@ -345,7 +345,7 @@ pub(super) fn execute(
                 "gpu_triplanar": enable_gpu_triplanar,
                 "suggested_roughness_offset": out.suggested_roughness_offset,
                 "preset": preset.map(tessel_core::PbrMaterialPreset::as_str),
-                "polyguard": crate::translator::mesh_d2::polyguard_summary_json(&guard_report)
+                "polyguard": crate::translator::mesh_csg_uv::polyguard_summary_json(&guard_report)
             });
             if !guard_report.warnings.is_empty() {
                 resp["warnings"] = json!(guard_report.warnings);
@@ -548,8 +548,8 @@ pub(super) fn execute(
             let triplanar_scale =
                 parse_opt_f32_bounded("triplanar_scale", 0.05, 64.0)?.unwrap_or(1.0);
             let attach_normal = parse_opt_bool_strict("attach_normal")?.unwrap_or(true);
-            let explicit_max = crate::translator::mesh_d2::parse_opt_max_triangles(args)?;
-            let max_triangles = crate::translator::mesh_d2::effective_node_max_triangles(
+            let explicit_max = crate::translator::mesh_csg_uv::parse_opt_max_triangles(args)?;
+            let max_triangles = crate::translator::mesh_csg_uv::effective_node_max_triangles(
                 scene,
                 node_id,
                 explicit_max,
@@ -607,7 +607,7 @@ pub(super) fn execute(
                 "normal_attached": normal_attached,
                 "triplanar": params.triplanar,
                 "gpu_triplanar": gpu_triplanar,
-                "polyguard": crate::translator::mesh_d2::polyguard_summary_json(&guard_report)
+                "polyguard": crate::translator::mesh_csg_uv::polyguard_summary_json(&guard_report)
             });
             if !guard_report.warnings.is_empty() {
                 resp["warnings"] = json!(guard_report.warnings);

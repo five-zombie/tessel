@@ -27,8 +27,8 @@ use super::helpers::{
     parse_opt_bool_default, parse_opt_f32_finite, parse_opt_str, parse_opt_u32, parse_opt_usize,
     parse_opt_vec3, parse_palette_index, resolve_optional_single_node_id,
 };
-use super::mesh_d2::{effective_node_max_triangles, parse_opt_max_triangles};
-use super::mesh_m4::effective_creation_max_triangles;
+use super::mesh_csg_uv::{effective_node_max_triangles, parse_opt_max_triangles};
+use super::mesh_deform_curve::effective_creation_max_triangles;
 use crate::error::AiError;
 
 fn wrap_creation_for_studio(

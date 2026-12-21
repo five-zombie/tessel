@@ -242,8 +242,8 @@ pub(super) fn execute(
                 }
             };
 
-            let explicit_max = crate::translator::mesh_d2::parse_opt_max_triangles(args)?;
-            let max_triangles = crate::translator::mesh_d2::effective_node_max_triangles(
+            let explicit_max = crate::translator::mesh_csg_uv::parse_opt_max_triangles(args)?;
+            let max_triangles = crate::translator::mesh_csg_uv::effective_node_max_triangles(
                 scene,
                 node_id,
                 explicit_max,
@@ -405,7 +405,7 @@ pub(super) fn execute(
                 "gi_scene_triangles": baked.gi_scene_triangles,
                 "gi_scene_lights": baked.gi_scene_lights,
                 "files": files,
-                "polyguard": crate::translator::mesh_d2::polyguard_summary_json(&guard_report)
+                "polyguard": crate::translator::mesh_csg_uv::polyguard_summary_json(&guard_report)
             });
             if !guard_report.warnings.is_empty() {
                 resp["warnings"] = json!(guard_report.warnings);

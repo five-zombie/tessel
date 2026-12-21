@@ -402,15 +402,16 @@ fn validate_poly_tier_tool_limits(
         "mesh_subdivide_face" => {
             if let Some((nid, mesh)) = resolve_mesh(target_node) {
                 let cur_tris = mesh.triangle_count();
-                let added_tris: usize =
-                    match super::mesh_d1::resolve_single_or_filtered_faces(args, scene, nid) {
-                        Ok(face_ids) => face_ids
-                            .iter()
-                            .filter_map(|fid| mesh.faces.get(fid.0))
-                            .map(|f| f.vertices.len().saturating_add(2))
-                            .sum(),
-                        Err(_) => 6,
-                    };
+                let added_tris: usize = match super::mesh_topology::resolve_single_or_filtered_faces(
+                    args, scene, nid,
+                ) {
+                    Ok(face_ids) => face_ids
+                        .iter()
+                        .filter_map(|fid| mesh.faces.get(fid.0))
+                        .map(|f| f.vertices.len().saturating_add(2))
+                        .sum(),
+                    Err(_) => 6,
+                };
                 if cur_tris.saturating_add(added_tris) > max_tris {
                     return Err(tier_err());
                 }
@@ -423,15 +424,16 @@ fn validate_poly_tier_tool_limits(
                     .get("mirror_x")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let base_added: usize =
-                    match super::mesh_d1::resolve_single_or_filtered_faces(args, scene, nid) {
-                        Ok(face_ids) => face_ids
-                            .iter()
-                            .filter_map(|fid| mesh.faces.get(fid.0))
-                            .map(|f| f.vertices.len().saturating_mul(2))
-                            .sum(),
-                        Err(_) => 8,
-                    };
+                let base_added: usize = match super::mesh_topology::resolve_single_or_filtered_faces(
+                    args, scene, nid,
+                ) {
+                    Ok(face_ids) => face_ids
+                        .iter()
+                        .filter_map(|fid| mesh.faces.get(fid.0))
+                        .map(|f| f.vertices.len().saturating_mul(2))
+                        .sum(),
+                    Err(_) => 8,
+                };
                 let added_tris = if mirror_x {
                     base_added.saturating_mul(2)
                 } else {
@@ -570,15 +572,16 @@ fn validate_poly_tier_tool_limits(
                     .get("mirror_x")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let base_added: usize =
-                    match super::mesh_d1::resolve_single_or_filtered_faces(args, scene, nid) {
-                        Ok(face_ids) => face_ids
-                            .iter()
-                            .filter_map(|fid| mesh.faces.get(fid.0))
-                            .map(|f| f.vertices.len().saturating_mul(2))
-                            .sum(),
-                        Err(_) => 8,
-                    };
+                let base_added: usize = match super::mesh_topology::resolve_single_or_filtered_faces(
+                    args, scene, nid,
+                ) {
+                    Ok(face_ids) => face_ids
+                        .iter()
+                        .filter_map(|fid| mesh.faces.get(fid.0))
+                        .map(|f| f.vertices.len().saturating_mul(2))
+                        .sum(),
+                    Err(_) => 8,
+                };
                 let added_tris = if mirror_x {
                     base_added.saturating_mul(2)
                 } else {

@@ -123,49 +123,67 @@ fn execute_delegated(
         ..
     } = ctx;
     match name {
-        "mesh_array_linear" => super::mesh_d1::execute_array_linear(args, scene, history),
-        "mesh_array_radial" => super::mesh_d1::execute_array_radial(args, scene, history),
-        "mesh_loop_cut" => super::mesh_d1::execute_loop_cut(args, scene, history),
-        "mesh_displace_noise" => super::mesh_d1::execute_displace_noise(args, scene, history),
-        "mesh_list_modifiers" => super::mesh_d1::execute_list_modifiers(args, scene),
-        "mesh_remove_modifier" => super::mesh_d1::execute_remove_modifier(args, scene, history),
-        "mesh_apply_modifiers" => super::mesh_d1::execute_apply_modifiers(args, scene, history),
-        "mesh_boolean" => super::mesh_d2::execute_boolean(args, scene, history),
-        "mesh_bridge" => super::mesh_d2::execute_bridge(args, scene, history),
+        "mesh_array_linear" => super::mesh_topology::execute_array_linear(args, scene, history),
+        "mesh_array_radial" => super::mesh_topology::execute_array_radial(args, scene, history),
+        "mesh_loop_cut" => super::mesh_topology::execute_loop_cut(args, scene, history),
+        "mesh_displace_noise" => super::mesh_topology::execute_displace_noise(args, scene, history),
+        "mesh_list_modifiers" => super::mesh_topology::execute_list_modifiers(args, scene),
+        "mesh_remove_modifier" => {
+            super::mesh_topology::execute_remove_modifier(args, scene, history)
+        }
+        "mesh_apply_modifiers" => {
+            super::mesh_topology::execute_apply_modifiers(args, scene, history)
+        }
+        "mesh_boolean" => super::mesh_csg_uv::execute_boolean(args, scene, history),
+        "mesh_bridge" => super::mesh_csg_uv::execute_bridge(args, scene, history),
         "mesh_create_billboard" => {
-            super::mesh_d2::execute_create_billboard(args, scene, history, target_group)
+            super::mesh_csg_uv::execute_create_billboard(args, scene, history, target_group)
         }
-        "mesh_unwrap_auto" => super::mesh_d2::execute_unwrap_auto(args, scene, history),
-        "mesh_create_surface_deform" => {
-            super::mesh_m2::execute_create_surface_deform(args, scene, history, target_group)
+        "mesh_unwrap_auto" => super::mesh_csg_uv::execute_unwrap_auto(args, scene, history),
+        "mesh_create_surface_deform" => super::mesh_sculpt_sdf::execute_create_surface_deform(
+            args,
+            scene,
+            history,
+            target_group,
+        ),
+        "mesh_sdf_cutout" => {
+            super::mesh_sculpt_sdf::execute_sdf_cutout(args, scene, history, target_group)
         }
-        "mesh_sdf_cutout" => super::mesh_m2::execute_sdf_cutout(args, scene, history, target_group),
         "mesh_engrave_knife_cut" => {
-            super::mesh_m2::execute_engrave_knife_cut(args, scene, history, target_group)
+            super::mesh_sculpt_sdf::execute_engrave_knife_cut(args, scene, history, target_group)
         }
-        "mesh_create_surface_relief" => {
-            super::mesh_m2::execute_create_surface_relief(args, scene, history, target_group)
-        }
+        "mesh_create_surface_relief" => super::mesh_sculpt_sdf::execute_create_surface_relief(
+            args,
+            scene,
+            history,
+            target_group,
+        ),
         "mesh_create_blade" => {
-            super::mesh_m2::execute_create_blade(args, scene, history, target_group)
+            super::mesh_sculpt_sdf::execute_create_blade(args, scene, history, target_group)
         }
-        "mesh_deform_nonlinear" => super::mesh_m4::execute_deform_nonlinear(args, scene, history),
-        "mesh_solidify_shell" => super::mesh_m4::execute_solidify_shell(args, scene, history),
+        "mesh_deform_nonlinear" => {
+            super::mesh_deform_curve::execute_deform_nonlinear(args, scene, history)
+        }
+        "mesh_solidify_shell" => {
+            super::mesh_deform_curve::execute_solidify_shell(args, scene, history)
+        }
         "mesh_create_math_curve" => {
-            super::mesh_m4::execute_create_math_curve(args, scene, history, target_group)
+            super::mesh_deform_curve::execute_create_math_curve(args, scene, history, target_group)
         }
-        "mesh_analyze_curvature_uv" => super::mesh_m4::execute_analyze_curvature_uv(args, scene),
+        "mesh_analyze_curvature_uv" => {
+            super::mesh_deform_curve::execute_analyze_curvature_uv(args, scene)
+        }
         "mesh_simulate_rope_whip" => {
-            super::dynamics_m6::execute_simulate_rope_whip(args, scene, history, target_group)
+            super::dynamics::execute_simulate_rope_whip(args, scene, history, target_group)
         }
         "mesh_apply_foliage_sway" => {
-            super::dynamics_m6::execute_apply_foliage_sway(args, scene, history)
+            super::dynamics::execute_apply_foliage_sway(args, scene, history)
         }
         "mesh_fracture_voronoi" => {
-            super::dynamics_m6::execute_fracture_voronoi(args, scene, history, target_group)
+            super::dynamics::execute_fracture_voronoi(args, scene, history, target_group)
         }
         "mesh_create_blondel_stairs" => {
-            super::dynamics_m6::execute_create_blondel_stairs(args, scene, history, target_group)
+            super::dynamics::execute_create_blondel_stairs(args, scene, history, target_group)
         }
         other => Err(AiError::UnknownTool(other.to_string())),
     }

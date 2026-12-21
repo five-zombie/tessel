@@ -1,15 +1,15 @@
 mod causal;
 mod character;
-mod character_m5;
+mod character_gait;
 pub mod dispatch;
-mod dynamics_m6;
+mod dynamics;
 mod guards;
 mod helpers;
 mod mesh;
-mod mesh_d1;
-mod mesh_d2;
-mod mesh_m2;
-mod mesh_m4;
+mod mesh_csg_uv;
+mod mesh_deform_curve;
+mod mesh_sculpt_sdf;
+mod mesh_topology;
 mod pixel;
 mod project;
 mod scene;
@@ -311,11 +311,16 @@ pub(crate) fn execute_tool_call_with_runtime(
     } else if name == "scene_causal_impact" {
         causal::execute_causal_impact(args, scene, history)
     } else if name == "scene_apply_three_point_lighting" {
-        mesh_m4::execute_apply_three_point_lighting(args, scene, history, target_group.as_ref())
+        mesh_deform_curve::execute_apply_three_point_lighting(
+            args,
+            scene,
+            history,
+            target_group.as_ref(),
+        )
     } else if name == "scene_snap_modular_socket" {
-        dynamics_m6::execute_snap_modular_socket(args, scene, history)
+        dynamics::execute_snap_modular_socket(args, scene, history)
     } else if name == "scene_evaluate_environment_dynamics" {
-        dynamics_m6::execute_evaluate_environment_dynamics(args)
+        dynamics::execute_evaluate_environment_dynamics(args)
     } else if name.starts_with("scene_")
         || name.starts_with("palette_")
         || name.starts_with("history_")

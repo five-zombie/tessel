@@ -10595,7 +10595,7 @@ fn d21_d22_strict_enum_retarget_keyframe_cap_and_side_hop_direction() {
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
 
-    // D21-02: Strict Level-1 enum normalizer rejects newline/NBSP in mesh_m2 `kind`.
+    // D21-02: Strict Level-1 enum normalizer rejects newline/NBSP in mesh_sculpt_sdf `kind`.
     assert!(execute_tool_call(
         "mesh_create",
         &json!({ "action": "surface_deform", "kind": "quad_sphere\n" }),

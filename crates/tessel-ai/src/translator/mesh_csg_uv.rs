@@ -386,7 +386,7 @@ pub(super) fn execute_extrude_face(
         .map(NodeId)
         .or_else(|| scene.active_lowpoly_node())
         .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-    let face_ids = super::mesh_d1::resolve_single_or_filtered_faces(args, scene, node_id)?;
+    let face_ids = super::mesh_topology::resolve_single_or_filtered_faces(args, scene, node_id)?;
     let distance =
         args.get("distance")
             .and_then(Value::as_f64)
@@ -452,7 +452,7 @@ pub(super) fn execute_inset_face(
         .map(NodeId)
         .or_else(|| scene.active_lowpoly_node())
         .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-    let face_ids = super::mesh_d1::resolve_single_or_filtered_faces(args, scene, node_id)?;
+    let face_ids = super::mesh_topology::resolve_single_or_filtered_faces(args, scene, node_id)?;
     let factor =
         args.get("factor")
             .and_then(Value::as_f64)

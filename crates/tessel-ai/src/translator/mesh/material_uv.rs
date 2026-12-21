@@ -260,7 +260,7 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_ids = crate::translator::mesh_d1::resolve_multi_or_filtered_faces(
+            let face_ids = crate::translator::mesh_topology::resolve_multi_or_filtered_faces(
                 args, scene, node_id, false,
             )?
             .unwrap_or_default();
@@ -283,7 +283,9 @@ pub(super) fn execute(
                 "palette_index": material.get()
             }))
         }
-        "mesh_set_shading" => crate::translator::mesh_d1::execute_set_shading(args, scene, history),
+        "mesh_set_shading" => {
+            crate::translator::mesh_topology::execute_set_shading(args, scene, history)
+        }
         "mesh_set_material" => {
             let node_id = args
                 .get("node_id")

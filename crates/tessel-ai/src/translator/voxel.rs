@@ -789,7 +789,7 @@ pub(super) fn execute(
                     Some(deg)
                 }
             };
-            let max_triangles = super::mesh_d2::parse_opt_max_triangles(args)?;
+            let max_triangles = super::mesh_csg_uv::parse_opt_max_triangles(args)?;
             let sharp_features =
                 super::helpers::parse_opt_bool_default(args, "sharp_features", false)?;
             let qef_threshold =
@@ -850,7 +850,7 @@ pub(super) fn execute(
                 "vertices": vertices,
                 "faces": faces,
                 "triangles": triangles,
-                "polyguard": super::mesh_d2::polyguard_summary_json(&guard_report)
+                "polyguard": super::mesh_csg_uv::polyguard_summary_json(&guard_report)
             });
             if !guard_report.warnings.is_empty() {
                 resp["warnings"] = json!(guard_report.warnings);

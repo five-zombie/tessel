@@ -180,8 +180,9 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let mut face_ids =
-                crate::translator::mesh_d1::resolve_single_or_filtered_faces(args, scene, node_id)?;
+            let mut face_ids = crate::translator::mesh_topology::resolve_single_or_filtered_faces(
+                args, scene, node_id,
+            )?;
             // Sort descending so splicing faces never invalidates earlier indices.
             face_ids.sort_by_key(|a| std::cmp::Reverse(a.0));
             face_ids.dedup();
@@ -221,7 +222,7 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let filter = crate::translator::mesh_d1::parse_mesh_spatial_filter(args)?;
+            let filter = crate::translator::mesh_topology::parse_mesh_spatial_filter(args)?;
             let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
                 AiError::InvalidArguments(format!(
                     "low-poly mesh not found for node_id {}",
@@ -312,7 +313,7 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let filter = crate::translator::mesh_d1::parse_mesh_spatial_filter(args)?;
+            let filter = crate::translator::mesh_topology::parse_mesh_spatial_filter(args)?;
             let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
                 AiError::InvalidArguments(format!(
                     "low-poly mesh not found for node_id {}",
@@ -352,9 +353,11 @@ pub(super) fn execute(
             Ok(out)
         }
         "mesh_extrude_face" => {
-            crate::translator::mesh_d2::execute_extrude_face(args, scene, history)
+            crate::translator::mesh_csg_uv::execute_extrude_face(args, scene, history)
         }
-        "mesh_inset_face" => crate::translator::mesh_d2::execute_inset_face(args, scene, history),
+        "mesh_inset_face" => {
+            crate::translator::mesh_csg_uv::execute_inset_face(args, scene, history)
+        }
         "mesh_translate_face" => {
             let node_id = args
                 .get("node_id")
@@ -362,8 +365,9 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_ids =
-                crate::translator::mesh_d1::resolve_single_or_filtered_faces(args, scene, node_id)?;
+            let face_ids = crate::translator::mesh_topology::resolve_single_or_filtered_faces(
+                args, scene, node_id,
+            )?;
             let delta = parse_opt_vec3(args, "delta")?
                 .ok_or_else(|| AiError::InvalidArguments("missing 'delta'".into()))?;
             if face_ids.len() == 1 {
@@ -412,7 +416,7 @@ pub(super) fn execute(
             }))
         }
         "mesh_move_vertices" => {
-            crate::translator::mesh_d1::execute_move_vertices(args, scene, history)
+            crate::translator::mesh_topology::execute_move_vertices(args, scene, history)
         }
         "mesh_set_vertex" => {
             let node_id = args
@@ -735,7 +739,7 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_ids = crate::translator::mesh_d1::resolve_multi_or_filtered_faces(
+            let face_ids = crate::translator::mesh_topology::resolve_multi_or_filtered_faces(
                 args, scene, node_id, true,
             )?;
             history.execute(scene, Command::FlipMeshNormals { node_id, face_ids })?;
@@ -772,8 +776,8 @@ pub(super) fn execute(
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .clamp(1, 3) as usize;
-            let explicit_max = crate::translator::mesh_d2::parse_opt_max_triangles(args)?;
-            let max_triangles = crate::translator::mesh_d2::effective_node_max_triangles(
+            let explicit_max = crate::translator::mesh_csg_uv::parse_opt_max_triangles(args)?;
+            let max_triangles = crate::translator::mesh_csg_uv::effective_node_max_triangles(
                 scene,
                 node_id,
                 explicit_max,
@@ -806,7 +810,7 @@ pub(super) fn execute(
                 "iterations": iterations,
                 "faces": faces,
                 "triangles": triangles,
-                "polyguard": crate::translator::mesh_d2::polyguard_summary_json(&guard_report)
+                "polyguard": crate::translator::mesh_csg_uv::polyguard_summary_json(&guard_report)
             });
             if !guard_report.warnings.is_empty() {
                 resp["warnings"] = json!(guard_report.warnings);
