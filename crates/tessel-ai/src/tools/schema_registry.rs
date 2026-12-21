@@ -142,6 +142,9 @@ pub fn is_action_allowed_for_tier(group: &str, action: &str, tier: GroupTypeFile
     {
         return false;
     }
+    if !tier.allows_cloth_bone_grid() && group == "character_rig" && action == "create_bone_grid" {
+        return false;
+    }
     if group == "mesh_edit" {
         if !tier.allows_dense_sculpt_or_smooth_subdivide()
             && matches!(action, "sculpt_stroke" | "smooth_subdivide")
@@ -225,7 +228,15 @@ fn lookup_record(group: &str, action: &str) -> Result<&'static ActionSchemaRecor
         )));
     }
     let reg = registry();
-    if let Some(&idx) = reg.by_group_action.get(&(group, action)) {
+    let canonical = match (group, action) {
+        ("mesh_edit", "sdf_cutout") => ("voxel", "sdf_cutout"),
+        ("mesh_create", "simulate_rope_whip") => ("character_rig", "simulate_rope_whip"),
+        ("character_anim", "scene_create_clip") => ("scene_anim", "create_clip"),
+        ("character_anim", "set_node_keyframe") => ("scene_anim", "set_node_keyframe"),
+        ("character_anim", "remove_node_keyframe") => ("scene_anim", "remove_node_keyframe"),
+        _ => (group, action),
+    };
+    if let Some(&idx) = reg.by_group_action.get(&canonical) {
         if let Some(rec) = reg.records.get(idx) {
             return Ok(rec);
         }
@@ -941,6 +952,104 @@ mod tests {
         assert_eq!(
             extract_grouped_action(&json!({ "args_json": "{\"action\":\"export\"}" })),
             Some("export".to_string())
+        );
+    }
+
+    #[test]
+    fn wave2_mg10_and_dp12_rehomed_aliases_and_cloth_bone_grid_tier_filter() {
+        // MG-10: all 5 hidden rehomed aliases resolve in describe_action while enforcing tier rules.
+        let alias_cases = [
+            ("mesh_edit", "sdf_cutout", "voxel", "sdf_cutout"),
+            (
+                "mesh_create",
+                "simulate_rope_whip",
+                "character_rig",
+                "simulate_rope_whip",
+            ),
+            (
+                "character_anim",
+                "scene_create_clip",
+                "scene_anim",
+                "create_clip",
+            ),
+            (
+                "character_anim",
+                "set_node_keyframe",
+                "scene_anim",
+                "set_node_keyframe",
+            ),
+            (
+                "character_anim",
+                "remove_node_keyframe",
+                "scene_anim",
+                "remove_node_keyframe",
+            ),
+        ];
+        for (alias_group, alias_action, canon_group, canon_action) in alias_cases {
+            let desc = describe_action(alias_group, alias_action, None)
+                .expect("rehomed alias must resolve in describe_action");
+            assert_eq!(desc["group"], json!(canon_group));
+            assert_eq!(desc["action"], json!(canon_action));
+        }
+        assert!(
+            describe_action("mesh_edit", "sdf_cutout", Some(GroupTypeFile::LowPoly)).is_err(),
+            "rehomed sdf_cutout must still be blocked on low-poly"
+        );
+        assert!(
+            describe_action("mesh_edit", "sdf_cutout", Some(GroupTypeFile::LowMidPoly)).is_ok(),
+            "rehomed sdf_cutout must be allowed on low-mid-poly"
+        );
+
+        // DP-12: character_rig(create_bone_grid) filtered on low-poly in both Layer-1 and Layer-2.
+        assert!(!is_action_allowed_for_tier(
+            "character_rig",
+            "create_bone_grid",
+            GroupTypeFile::LowPoly
+        ));
+        assert!(is_action_allowed_for_tier(
+            "character_rig",
+            "create_bone_grid",
+            GroupTypeFile::LowMidPoly
+        ));
+        assert!(describe_action(
+            "character_rig",
+            "create_bone_grid",
+            Some(GroupTypeFile::LowPoly)
+        )
+        .is_err());
+        assert!(describe_action(
+            "character_rig",
+            "create_bone_grid",
+            Some(GroupTypeFile::LowMidPoly)
+        )
+        .is_ok());
+
+        let low_tools =
+            crate::tools::tool_definitions_for_modes_and_tier(&[], Some(GroupTypeFile::LowPoly));
+        let rig_low = low_tools
+            .iter()
+            .find(|t| t["name"] == "character_rig")
+            .expect("character_rig tool");
+        let low_enum = rig_low["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .expect("action enum");
+        assert!(
+            !low_enum.contains(&json!("create_bone_grid")),
+            "create_bone_grid must be filtered out on low-poly"
+        );
+
+        let mid_tools =
+            crate::tools::tool_definitions_for_modes_and_tier(&[], Some(GroupTypeFile::LowMidPoly));
+        let rig_mid = mid_tools
+            .iter()
+            .find(|t| t["name"] == "character_rig")
+            .expect("character_rig tool");
+        let mid_enum = rig_mid["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .expect("action enum");
+        assert!(
+            mid_enum.contains(&json!("create_bone_grid")),
+            "create_bone_grid must remain enabled on low-mid-poly"
         );
     }
 }

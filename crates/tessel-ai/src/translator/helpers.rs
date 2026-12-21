@@ -621,11 +621,13 @@ pub(super) fn resolve_voxel_node(
 }
 
 /// Resolves `node_id` to a pixel canvas, creating a default 32x32 canvas when
-/// neither an explicit id nor an active pixel node exists.
+/// neither an explicit id nor an active pixel node exists (routing through
+/// [`super::guards::execute_node_creation`] so `.tesselstudio` group invariants are preserved).
 pub(super) fn resolve_pixel_node(
     args: &Value,
     scene: &mut SceneState,
     history: &mut HistoryStack,
+    target_group: Option<&tessel_core::GroupPath>,
 ) -> Result<NodeId, AiError> {
     if let Some(raw_id) = args.get("node_id").and_then(Value::as_u64) {
         return Ok(NodeId(raw_id));
@@ -633,13 +635,16 @@ pub(super) fn resolve_pixel_node(
     if let Some(existing) = scene.active_pixel_node() {
         return Ok(existing);
     }
-    history.execute(
+    super::guards::execute_node_creation(
+        history,
         scene,
         Command::CreatePixelCanvas {
             name: "AI Pixel".into(),
             width: 32,
             height: 32,
         },
+        target_group,
+        None,
     )?;
     scene
         .active_pixel_node()

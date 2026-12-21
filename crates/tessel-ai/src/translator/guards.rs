@@ -955,18 +955,17 @@ pub(super) fn sync_render_refs_after_tool(
     touched_groups.into_iter().collect()
 }
 
-/// Executes a single-node creation `Command` respecting `.tesselstudio` strict 3-level
-/// `MainGroup -> ChildGroup -> Object` invariants when `scene.is_studio_workspace()` is active.
-pub(super) fn execute_node_creation(
-    history: &mut tessel_core::HistoryStack,
-    scene: &mut SceneState,
+/// Wraps a single-node creation `Command` in [`tessel_core::Command::CreateInStudioChildGroup`]
+/// when `scene.is_studio_workspace()` is active, enforcing strict 3-level
+/// `MainGroup -> ChildGroup -> Object` invariants.
+pub(super) fn wrap_node_creation_command(
+    scene: &SceneState,
     cmd: tessel_core::Command,
     target_group: Option<&GroupPath>,
     parent_node: Option<NodeId>,
-) -> Result<(), AiError> {
+) -> Result<tessel_core::Command, AiError> {
     if !scene.is_studio_workspace() {
-        history.execute(scene, cmd)?;
-        return Ok(());
+        return Ok(cmd);
     }
     let resolved_child = target_group
         .filter(|gp| gp.is_studio_direct_child_group())
@@ -984,14 +983,24 @@ pub(super) fn execute_node_creation(
                 "TesselStudio requires creating objects inside a registered Child Group ('group-scenes/<main>/<child>'); select a Child Group or pass group_path via tessel_change".into(),
             ))
         })?;
-    history.execute(
-        scene,
-        tessel_core::Command::CreateInStudioChildGroup {
-            child_group_path: resolved_child,
-            parent_node,
-            command: Box::new(cmd),
-        },
-    )?;
+    Ok(tessel_core::Command::CreateInStudioChildGroup {
+        child_group_path: resolved_child,
+        parent_node,
+        command: Box::new(cmd),
+    })
+}
+
+/// Executes a single-node creation `Command` respecting `.tesselstudio` strict 3-level
+/// `MainGroup -> ChildGroup -> Object` invariants when `scene.is_studio_workspace()` is active.
+pub(super) fn execute_node_creation(
+    history: &mut tessel_core::HistoryStack,
+    scene: &mut SceneState,
+    cmd: tessel_core::Command,
+    target_group: Option<&GroupPath>,
+    parent_node: Option<NodeId>,
+) -> Result<(), AiError> {
+    let wrapped = wrap_node_creation_command(scene, cmd, target_group, parent_node)?;
+    history.execute(scene, wrapped)?;
     Ok(())
 }
 

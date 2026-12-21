@@ -145,7 +145,7 @@ pub(super) fn execute(
             }))
         }
         "pixel_add_layer" => {
-            let node_id = resolve_pixel_node(args, scene, history)?;
+            let node_id = resolve_pixel_node(args, scene, history, target_group)?;
             let (frame_count, active_frame) = {
                 let canvas = scene
                     .pixel_canvases
@@ -183,7 +183,7 @@ pub(super) fn execute(
         }
         "pixel_draw" => {
             const MAX_PIXEL_EDITS: usize = 16_384;
-            let node_id = resolve_pixel_node(args, scene, history)?;
+            let node_id = resolve_pixel_node(args, scene, history, target_group)?;
             let canvas = scene
                 .pixel_canvases
                 .get(&node_id)
@@ -679,7 +679,7 @@ pub(super) fn execute(
             }))
         }
         "pixel_draw_line" => {
-            let node_id = resolve_pixel_node(args, scene, history)?;
+            let node_id = resolve_pixel_node(args, scene, history, target_group)?;
             let canvas = scene
                 .pixel_canvases
                 .get(&node_id)
@@ -746,7 +746,7 @@ pub(super) fn execute(
             }))
         }
         "pixel_draw_rect" => {
-            let node_id = resolve_pixel_node(args, scene, history)?;
+            let node_id = resolve_pixel_node(args, scene, history, target_group)?;
             let canvas = scene
                 .pixel_canvases
                 .get(&node_id)
@@ -841,7 +841,7 @@ pub(super) fn execute(
         }
         "pixel_draw_circle" | "pixel_draw_ellipse" => {
             const MAX_ELLIPSE_PIXEL_EDITS: usize = 16_384;
-            let node_id = resolve_pixel_node(args, scene, history)?;
+            let node_id = resolve_pixel_node(args, scene, history, target_group)?;
             let canvas = scene
                 .pixel_canvases
                 .get(&node_id)
@@ -1041,7 +1041,7 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "new_node_id": scene.selected_node.map(|n| n.0) }))
         }
         "pixel_add_frame" => {
-            let node_id = resolve_pixel_node(args, scene, history)?;
+            let node_id = resolve_pixel_node(args, scene, history, target_group)?;
             history.execute(scene, Command::AddPixelFrame { node_id })?;
             let canvas = scene
                 .pixel_canvases

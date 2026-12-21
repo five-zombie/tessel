@@ -222,8 +222,7 @@ pub(super) fn execute(
                 }
             }
             let palette_applied = palette_cmds.len();
-            super::guards::execute_node_creation(
-                history,
+            let import_cmd = super::guards::wrap_node_creation_command(
                 scene,
                 Command::ImportVoxelVolume {
                     name: name.clone(),
@@ -232,12 +231,17 @@ pub(super) fn execute(
                 target_group,
                 None,
             )?;
+            if palette_cmds.is_empty() {
+                history.execute(scene, import_cmd)?;
+            } else {
+                let mut tx_cmds = Vec::with_capacity(1 + palette_cmds.len());
+                tx_cmds.push(import_cmd);
+                tx_cmds.extend(palette_cmds);
+                history.execute(scene, Command::Transaction(tx_cmds))?;
+            }
             let node_id = scene
                 .selected_node
                 .ok_or_else(|| AiError::InvalidArguments("failed to create voxel volume".into()))?;
-            if !palette_cmds.is_empty() {
-                history.execute(scene, Command::Transaction(palette_cmds))?;
-            }
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
@@ -427,8 +431,19 @@ pub(super) fn execute(
             let color = parse_opt_palette_index(args, Some(4))?;
             let hollow = args.get("hollow").and_then(Value::as_bool).unwrap_or(false);
             let sym = parse_symmetry_3d(args)?;
-            let base_edits =
-                voxel_ops::cylinder_fill_edits(center, axis, radius, height, color, hollow);
+            let base_edits = tessel_core::try_cylinder_fill_edits(
+                center,
+                axis,
+                radius,
+                height,
+                color,
+                hollow,
+                MAX_BATCH_VOXELS,
+            )
+            .map_err(|err| match err {
+                tessel_core::CoreError::OutOfBounds => AiError::BatchLimitExceeded,
+                other => AiError::Core(other),
+            })?;
             let edits = expand_and_validate_voxel_edits(base_edits, sym)?;
             let node_id = resolve_voxel_node(args, scene, history)?;
             let modified = edits.len();
@@ -1023,7 +1038,11 @@ fn execute_voxel_fill_cone(
         ));
     }
     let height = height_raw as i32;
-    let color = parse_opt_palette_field(args, "color", Some(4))?;
+    let color = if args.get("palette_index").is_some() {
+        parse_opt_palette_field(args, "palette_index", Some(4))?
+    } else {
+        parse_opt_palette_field(args, "color", Some(4))?
+    };
     let hollow = parse_opt_bool_default(args, "hollow", false)?;
     let sym = parse_symmetry_3d(args)?;
 
@@ -1073,10 +1092,14 @@ fn execute_voxel_crop(
             .voxel_volumes
             .get(&node_id)
             .ok_or_else(|| AiError::InvalidArguments("voxel volume not found".into()))?;
-        tessel_core::crop_volume_edits(vol, min, max, MAX_BATCH_VOXELS)
+        tessel_core::try_crop_volume_edits(vol, min, max, MAX_BATCH_VOXELS).map_err(
+            |err| match err {
+                tessel_core::CoreError::OutOfBounds => AiError::BatchLimitExceeded,
+                other => AiError::Core(other),
+            },
+        )?
     };
     let erased = edits.len();
-    let truncated = erased >= MAX_BATCH_VOXELS;
     if !edits.is_empty() {
         history.execute(scene, Command::SetVoxels { node_id, edits })?;
     }
@@ -1088,7 +1111,7 @@ fn execute_voxel_crop(
         "ok": true,
         "node_id": node_id.0,
         "voxels_erased": erased,
-        "truncated": truncated,
+        "truncated": false,
         "total_voxels": total
     }))
 }

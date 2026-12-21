@@ -170,7 +170,7 @@ pub(super) fn voxel_tools() -> Vec<Value> {
         }),
         json!({
             "name": "voxel_fill_cone",
-            "description": "Fill or carve a 3D voxel cone or frustum (solid or hollow) along X, Y (default), or Z axis. Pass color: null to erase/carve. Supports mirror_x/y/z.",
+            "description": "Fill or carve a 3D voxel cone or frustum (solid or hollow) along X, Y (default), or Z axis. Pass palette_index: null to erase/carve. Supports mirror_x/y/z.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -180,7 +180,7 @@ pub(super) fn voxel_tools() -> Vec<Value> {
                     "base_radius": { "type": "number", "minimum": 0.0, "maximum": 128.0 },
                     "top_radius": { "type": "number", "minimum": 0.0, "maximum": 128.0 },
                     "height": { "type": "integer", "minimum": 1, "maximum": 256 },
-                    "color": { "type": ["integer", "null"], "minimum": 1, "maximum": 255 },
+                    "palette_index": { "type": ["integer", "null"], "minimum": 1, "maximum": 255 },
                     "hollow": { "type": "boolean" },
                     "mirror_x": { "type": "boolean" },
                     "mirror_y": { "type": "boolean" },

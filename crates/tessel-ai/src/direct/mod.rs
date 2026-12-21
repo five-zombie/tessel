@@ -344,6 +344,8 @@ fn sanitize_schema_for_gemini(schema: &Value) -> Value {
                                         "description": "JSON-encoded object of action parameters (flattened with top-level arguments)"
                                     }),
                                 );
+                            } else if pk == "args_json" && clean_props.contains_key("args_json") {
+                                continue;
                             } else {
                                 clean_props.insert(pk.clone(), sanitize_schema_for_gemini(pv));
                             }
@@ -1563,5 +1565,25 @@ mod tests {
         assert_eq!(desc["ok"], json!(true));
         assert_eq!(desc["group"], json!("project"));
         assert_eq!(desc["action"], json!("export"));
+    }
+
+    #[test]
+    fn wave2_mg08_sanitize_schema_for_gemini_preserves_rich_args_json_description() {
+        let raw = json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["inspect", "describe"] },
+                "args": { "type": "object", "description": "Action params" },
+                "args_json": { "type": "string", "description": "JSON action args" }
+            },
+            "required": ["action"]
+        });
+        let sanitized = sanitize_schema_for_gemini(&raw);
+        let props = sanitized["properties"].as_object().expect("properties");
+        assert!(!props.contains_key("args"));
+        assert_eq!(
+            props["args_json"]["description"],
+            json!("JSON-encoded object of action parameters (flattened with top-level arguments)")
+        );
     }
 }

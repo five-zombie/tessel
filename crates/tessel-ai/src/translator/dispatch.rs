@@ -2030,11 +2030,17 @@ pub(crate) fn flatten_grouped_args(
         }
     }
 
+    const MAX_ARGS_JSON_BYTES: usize = 2 * 1024 * 1024;
     if let Some(raw_args_json) = merged.remove("args_json") {
         match raw_args_json {
             Value::Null => {}
             Value::String(s) => {
                 let trimmed = s.trim();
+                if trimmed.len() > MAX_ARGS_JSON_BYTES {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'args_json' exceeds maximum size of {MAX_ARGS_JSON_BYTES} bytes"
+                    )));
+                }
                 if !trimmed.is_empty() {
                     let parsed: Value = serde_json::from_str(trimmed).map_err(|e| {
                         AiError::InvalidArguments(format!("'args_json' is not valid JSON: {e}"))
@@ -2116,6 +2122,12 @@ pub fn resolve_grouped_tool_call(
             )));
         }
     };
+
+    if action == "describe" {
+        return Err(AiError::InvalidArguments(format!(
+            "action 'describe' on tool '{name}' is a top-level read-only schema introspection call and cannot be nested inside 'scene_batch' or 'tessel_change'; invoke '{name}' with action='describe' directly at top level or read 'tessel://tools/{name}/<action>'"
+        )));
+    }
 
     // Backward-compatible hidden aliases for domain-rehomed actions (`PL-06`, `CH-01`).
     let entry_opt = GROUPED_TOOL_DISPATCH

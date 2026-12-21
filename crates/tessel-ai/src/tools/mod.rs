@@ -257,6 +257,7 @@ pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
     let allow_dense = tier.allows_dense_sculpt_or_smooth_subdivide();
     let allow_morphs = tier.allows_morph_targets();
     let allow_sdf = tier.allows_volumetric_sdf_remesh();
+    let allow_cloth_bone_grid = tier.allows_cloth_bone_grid();
     let tier_label = tier.as_str();
 
     for tool in tools {
@@ -265,7 +266,7 @@ pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
         };
         if !matches!(
             name.as_str(),
-            "mesh_create" | "mesh_edit" | "mesh_material" | "voxel"
+            "mesh_create" | "mesh_edit" | "mesh_material" | "voxel" | "character_rig"
         ) {
             continue;
         }
@@ -301,6 +302,13 @@ pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
                     format!(" [Active tier: {tier_label} | max_triangles_per_mesh: {max_tris}]")
                 } else {
                     format!(" [Active tier: {tier_label} | sdf_cutout: disabled]")
+                }
+            }
+            "character_rig" => {
+                if allow_cloth_bone_grid {
+                    format!(" [Active tier: {tier_label}]")
+                } else {
+                    format!(" [Active tier: {tier_label} | create_bone_grid: disabled]")
                 }
             }
             _ => continue,
@@ -356,6 +364,15 @@ pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
                 .and_then(Value::as_array_mut)
             {
                 action_enum.retain(|v| v.as_str() != Some("sdf_cutout"));
+            }
+        } else if name == "character_rig" && !allow_cloth_bone_grid {
+            if let Some(action_enum) = props
+                .get_mut("action")
+                .and_then(Value::as_object_mut)
+                .and_then(|a| a.get_mut("enum"))
+                .and_then(Value::as_array_mut)
+            {
+                action_enum.retain(|v| v.as_str() != Some("create_bone_grid"));
             }
         }
     }

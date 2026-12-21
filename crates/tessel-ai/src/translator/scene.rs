@@ -3062,7 +3062,12 @@ pub(super) fn execute(
             }
 
             let created_main_group = !scene.render_refs.contains_key(&main_gp);
-            let cmds = if created_main_group {
+            let expected_child_node_id = NodeId(if created_main_group {
+                scene.next_node_id().saturating_add(1)
+            } else {
+                scene.next_node_id()
+            });
+            let mut cmds = if created_main_group {
                 tessel_core::build_studio_group_init_commands(
                     main_group_name,
                     Some(child_group_name),
@@ -3076,23 +3081,24 @@ pub(super) fn execute(
                     transform: tessel_core::Transform::default(),
                 }]
             };
-            history.execute(scene, Command::Transaction(cmds))?;
 
             if zone_id.is_some() || occluder_role.is_some() || collision_profile.is_some() {
-                if let Some(mut entry) = scene.render_refs.get(&child_gp).cloned() {
-                    if let Some(z) = zone_id {
-                        entry.zone_id = z;
-                    }
-                    if let Some(r) = occluder_role {
-                        entry.occluder_role = r;
-                    }
-                    if let Some(c) = collision_profile {
-                        entry.collision_profile = c;
-                    }
-                    entry.dirty = true;
-                    history.execute(scene, Command::UpsertRenderRef(entry))?;
+                let mut entry = tessel_core::RenderRefEntry::new(child_gp.clone(), type_file);
+                entry.root_node_id = Some(expected_child_node_id);
+                entry.member_node_ids.insert(expected_child_node_id);
+                if let Some(z) = zone_id {
+                    entry.zone_id = z;
                 }
+                if let Some(r) = occluder_role {
+                    entry.occluder_role = r;
+                }
+                if let Some(c) = collision_profile {
+                    entry.collision_profile = c;
+                }
+                entry.dirty = true;
+                cmds.push(Command::UpsertRenderRef(entry));
             }
+            history.execute(scene, Command::Transaction(cmds))?;
 
             let main_root_id = scene
                 .render_refs

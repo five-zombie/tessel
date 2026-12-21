@@ -11647,3 +11647,386 @@ fn p1_dp01_dp02_dp03_dp04_dp07_px02_pt01_core_ai_fixes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wave2_pt04_scene_create_studio_group_metadata_is_single_undo_step() {
+    let dir = std::env::temp_dir().join("tessel_wave2_pt04");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    execute_tool_call(
+        "project_new",
+        &json!({ "workspace_kind": "tesselstudio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("init tesselstudio");
+    let res = execute_tool_call(
+        "scene_create_studio_group",
+        &json!({
+            "main_group_name": "tower",
+            "child_group_name": "walls",
+            "type_file": "low-poly",
+            "zone_id": "zone-north",
+            "occluder_role": "occluder",
+            "collision_profile": "static_trimesh"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("scene_create_studio_group");
+    assert_eq!(res["ok"], json!(true));
+    assert_eq!(
+        history.undo_len(),
+        1,
+        "group creation + RenderRefEntry metadata must be 1 Undo step"
+    );
+
+    let child_gp = tessel_core::GroupPath::new("group-scenes/tower/walls").unwrap();
+    let child_ref = scene.render_refs.get(&child_gp).expect("child render ref");
+    assert_eq!(child_ref.zone_id, "zone-north");
+    assert_eq!(child_ref.occluder_role, tessel_core::OccluderRole::Occluder);
+    assert_eq!(
+        child_ref.collision_profile,
+        tessel_core::CollisionProfile::StaticTrimesh
+    );
+    assert_eq!(
+        child_ref.root_node_id.map(|id| id.0),
+        res["child_group_node_id"].as_u64()
+    );
+
+    history.undo(&mut scene).expect("single undo");
+    assert!(!scene.render_refs.contains_key(&child_gp));
+    assert!(scene.nodes.is_empty());
+
+    history.redo(&mut scene).expect("single redo");
+    let redone = scene
+        .render_refs
+        .get(&child_gp)
+        .expect("redone child render ref");
+    assert_eq!(redone.zone_id, "zone-north");
+    assert_eq!(redone.occluder_role, tessel_core::OccluderRole::Occluder);
+    assert_eq!(
+        redone.collision_profile,
+        tessel_core::CollisionProfile::StaticTrimesh
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave2_px04_resolve_pixel_node_respects_studio_child_group() {
+    let dir = std::env::temp_dir().join("tessel_wave2_px04");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    execute_tool_call(
+        "project_new",
+        &json!({ "workspace_kind": "tesselstudio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("init tesselstudio");
+    let grp = execute_tool_call(
+        "scene_create_studio_group",
+        &json!({
+            "main_group_name": "sprites",
+            "child_group_name": "icons",
+            "type_file": "pixel"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create pixel studio child group");
+    let child_root = tessel_core::NodeId(grp["child_group_node_id"].as_u64().unwrap());
+
+    let drawn = execute_tool_call(
+        "pixel_draw",
+        &json!({ "pixels": [{ "x": 1, "y": 1, "palette_index": 4 }] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("pixel_draw auto-creates canvas inside selected studio child group");
+    let canvas_id = tessel_core::NodeId(drawn["node_id"].as_u64().unwrap());
+    assert_eq!(scene.nodes[&canvas_id].parent, Some(child_root));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave2_mg05_nested_describe_returns_clear_error_and_mg07_args_json_cap() {
+    let dir = std::env::temp_dir().join("tessel_wave2_mg05");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let direct_err = super::dispatch::resolve_grouped_tool_call(
+        "voxel",
+        &json!({ "action": "describe", "target_action": "fill_box" }),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        direct_err.contains("top-level") && !direct_err.contains("unknown action 'describe'"),
+        "unexpected error: {direct_err}"
+    );
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let batch_err = execute_tool_call(
+        "scene_batch",
+        &json!({
+            "calls": [
+                { "name": "voxel", "arguments": { "action": "describe", "target_action": "fill_box" } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        batch_err.contains("top-level") && !batch_err.contains("unknown action 'describe'"),
+        "unexpected batch error: {batch_err}"
+    );
+
+    let tc_dry_err = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "dry_run": true,
+            "targets": [
+                { "name": "voxel", "arguments": { "action": "describe", "target_action": "fill_box" } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        tc_dry_err.contains("top-level") && !tc_dry_err.contains("unknown action 'describe'"),
+        "unexpected tessel_change dry_run error: {tc_dry_err}"
+    );
+
+    // MG-07: args_json > 2 MiB is rejected before JSON parsing.
+    let huge_err = super::dispatch::resolve_grouped_tool_call(
+        "voxel",
+        &json!({ "action": "inspect", "args_json": format!("{{\"pad\":\"{}\"}}", "a".repeat(2 * 1024 * 1024 + 16)) }),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        huge_err.contains("exceeds maximum size"),
+        "expected size cap error, got: {huge_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave2_mg09_voxel_fill_cone_supports_palette_index_and_color_alias() {
+    let dir = std::env::temp_dir().join("tessel_wave2_mg09");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let filled = execute_tool_call(
+        "voxel_fill_cone",
+        &json!({
+            "base_center": [0, 0, 0],
+            "base_radius": 2.0,
+            "top_radius": 0.0,
+            "height": 3,
+            "palette_index": 7
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("voxel_fill_cone with canonical palette_index");
+    let nid = tessel_core::NodeId(filled["node_id"].as_u64().unwrap());
+    assert_eq!(
+        scene.voxel_volumes[&nid].get(tessel_core::VoxelCoord::new(0, 0, 0)),
+        Some(tessel_core::PaletteIndex::new(7).unwrap())
+    );
+
+    // Backward-compatible legacy `color` alias still works.
+    execute_tool_call(
+        "voxel_fill_cone",
+        &json!({
+            "node_id": nid.0,
+            "base_center": [0, 0, 0],
+            "base_radius": 2.0,
+            "top_radius": 0.0,
+            "height": 3,
+            "color": 9
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("voxel_fill_cone with legacy color alias");
+    assert_eq!(
+        scene.voxel_volumes[&nid].get(tessel_core::VoxelCoord::new(0, 0, 0)),
+        Some(tessel_core::PaletteIndex::new(9).unwrap())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave2_dp09_voxel_import_volume_and_palette_single_undo_step() {
+    let dir = std::env::temp_dir().join("tessel_wave2_dp09");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut vol = tessel_core::VoxelVolume::new();
+    let custom_idx = tessel_core::PaletteIndex::new(19).unwrap();
+    vol.set(tessel_core::VoxelCoord::new(0, 0, 0), Some(custom_idx));
+
+    let mut pal = tessel_core::Palette::default();
+    let custom_rgba = tessel_core::Rgba8::rgba(200, 40, 120, 255);
+    pal.set(
+        custom_idx,
+        tessel_core::PaletteEntry::matte("VoxMagenta", custom_rgba),
+    );
+    let vox_bytes = tessel_io::export_vox_bytes(&vol, &pal).expect("export vox");
+    std::fs::write(dir.join("magenta.vox"), &vox_bytes).unwrap();
+
+    let mut scene = SceneState::new();
+    let prev_color = scene.palette.get(custom_idx).map(|e| e.color);
+    let mut history = HistoryStack::new();
+
+    execute_tool_call(
+        "voxel_import",
+        &json!({ "filename": "magenta.vox", "name": "MagentaVox" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("voxel_import");
+    assert_eq!(
+        history.undo_len(),
+        1,
+        "voxel_import volume + palette must be 1 Undo step"
+    );
+    assert_eq!(scene.voxel_volumes.len(), 1);
+    assert_eq!(
+        scene.palette.get(custom_idx).map(|e| e.color),
+        Some(custom_rgba)
+    );
+
+    history.undo(&mut scene).expect("single undo");
+    assert!(scene.voxel_volumes.is_empty());
+    assert_eq!(scene.palette.get(custom_idx).map(|e| e.color), prev_color);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave2_dp11_and_dp17_voxel_cylinder_and_crop_atomic_overflow() {
+    let dir = std::env::temp_dir().join("tessel_wave2_dp11_dp17");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // DP-11: cylinder exceeding 50,000 voxels fails atomically with BatchLimitExceeded.
+    let cyl_err = execute_tool_call(
+        "voxel_fill_cylinder",
+        &json!({
+            "center": [0, 0, 0],
+            "radius": 40.0,
+            "height": 20,
+            "palette_index": 4
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(cyl_err, crate::error::AiError::BatchLimitExceeded),
+        "expected BatchLimitExceeded, got: {cyl_err:?}"
+    );
+    assert!(scene.voxel_volumes.is_empty());
+
+    // DP-17: crop requiring 50,001 erasures fails atomically without partial mutation,
+    // while crop requiring exactly 50,000 erasures succeeds with truncated=false.
+    let created = execute_tool_call(
+        "voxel_create_volume",
+        &json!({ "name": "CropVol" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let nid = tessel_core::NodeId(created["node_id"].as_u64().unwrap());
+    let color = tessel_core::PaletteIndex::new(4).unwrap();
+    {
+        let vol = scene.voxel_volumes.get_mut(&nid).unwrap();
+        vol.set(tessel_core::VoxelCoord::new(0, 0, 0), Some(color));
+        // Add 50,001 voxels strictly outside [0,0,0]..=[0,0,0] (x in 1..=200, y in 0..=250 -> 50,200).
+        let mut added = 0usize;
+        'fill: for x in 1..=200 {
+            for y in 0..=255 {
+                vol.set(tessel_core::VoxelCoord::new(x, y, 0), Some(color));
+                added += 1;
+                if added == 50_001 {
+                    break 'fill;
+                }
+            }
+        }
+    }
+    assert_eq!(scene.voxel_volumes[&nid].voxel_count(), 50_002);
+
+    let crop_err = execute_tool_call(
+        "voxel_crop",
+        &json!({ "node_id": nid.0, "min": [0, 0, 0], "max": [0, 0, 0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(crop_err, crate::error::AiError::BatchLimitExceeded),
+        "expected BatchLimitExceeded on 50,001-voxel crop, got: {crop_err:?}"
+    );
+    assert_eq!(
+        scene.voxel_volumes[&nid].voxel_count(),
+        50_002,
+        "oversized crop must not partially mutate volume"
+    );
+
+    // Remove 1 outside voxel so exactly 50,000 remain outside -> succeeds with truncated=false.
+    scene
+        .voxel_volumes
+        .get_mut(&nid)
+        .unwrap()
+        .set(tessel_core::VoxelCoord::new(1, 0, 0), None);
+    let crop_ok = execute_tool_call(
+        "voxel_crop",
+        &json!({ "node_id": nid.0, "min": [0, 0, 0], "max": [0, 0, 0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("exact 50,000-voxel crop must succeed");
+    assert_eq!(crop_ok["voxels_erased"], json!(50_000));
+    assert_eq!(crop_ok["truncated"], json!(false));
+    assert_eq!(crop_ok["total_voxels"], json!(1));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

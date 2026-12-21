@@ -1212,31 +1212,116 @@ impl McpServer {
         }
     }
 
-    /// Runs the line-delimited JSON-RPC stdio transport loop until EOF.
+    /// Runs the line-delimited JSON-RPC stdio transport loop until EOF, enforcing
+    /// [`MAX_STDIO_LINE_BYTES`] per request line (`MG-07`).
     pub fn run_stdio(&mut self) -> io::Result<()> {
         let stdin = io::stdin();
+        let mut reader = stdin.lock();
         let mut stdout = io::stdout().lock();
-        for line in stdin.lock().lines() {
-            let line = line?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let response = match serde_json::from_str::<Value>(trimmed) {
-                Ok(req) => self.handle_message(&req),
-                Err(err) => Some(json!({
+        self.run_stdio_with_io(&mut reader, &mut stdout)
+    }
+
+    fn run_stdio_with_io<R: BufRead, W: Write>(
+        &mut self,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        loop {
+            let response = match read_bounded_line(reader, MAX_STDIO_LINE_BYTES)? {
+                BoundedLine::Eof => break,
+                BoundedLine::Oversized => Some(json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("parse error: {err}") }
+                    "error": {
+                        "code": -32600,
+                        "message": format!(
+                            "request line exceeds maximum size of {} bytes",
+                            MAX_STDIO_LINE_BYTES
+                        )
+                    }
                 })),
+                BoundedLine::Line(line) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(req) => self.handle_message(&req),
+                        Err(err) => Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32700, "message": format!("parse error: {err}") }
+                        })),
+                    }
+                }
             };
             if let Some(resp) = response {
-                writeln!(stdout, "{resp}")?;
-                stdout.flush()?;
+                writeln!(writer, "{resp}")?;
+                writer.flush()?;
             }
         }
         Ok(())
     }
+}
+
+/// Hard cap per JSON-RPC stdio request line (2 MiB, matching HTTP `/mcp` `Content-Length` cap).
+const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+enum BoundedLine {
+    Eof,
+    Line(String),
+    Oversized,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    let mut saw_any = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        saw_any = true;
+        let (to_consume, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !oversized {
+            let chunk = if found_newline {
+                &available[..to_consume - 1]
+            } else {
+                &available[..to_consume]
+            };
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                oversized = true;
+                buf.clear();
+                buf.shrink_to_fit();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(to_consume);
+        if found_newline {
+            break;
+        }
+    }
+    if oversized {
+        return Ok(BoundedLine::Oversized);
+    }
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    String::from_utf8(buf)
+        .map(BoundedLine::Line)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Curated `scene_batch` recipes exposed via `tessel://recipes/scene_batch`.
@@ -2198,6 +2283,42 @@ mod tests {
         assert_eq!(conv_events.first().unwrap().progress, 0.0);
         let last_conv = conv_events.last().unwrap();
         assert_eq!(Some(last_conv.progress), last_conv.total);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_mg07_stdio_rejects_oversized_line_and_continues() {
+        let dir = std::env::temp_dir().join("tessel_wave2_mg07_stdio");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut server = McpServer::new(dir.clone());
+        let mut input = vec![b'x'; MAX_STDIO_LINE_BYTES + 64];
+        input.push(b'\n');
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#);
+        input.push(b'\n');
+
+        let mut reader = io::Cursor::new(input);
+        let mut output = Vec::new();
+        server
+            .run_stdio_with_io(&mut reader, &mut output)
+            .expect("run_stdio_with_io");
+
+        let out_str = String::from_utf8(output).expect("utf8 output");
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 responses, got: {out_str}");
+
+        let err_resp: Value = serde_json::from_str(lines[0]).expect("parse error json");
+        assert_eq!(err_resp["error"]["code"], json!(-32600));
+        assert!(err_resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("exceeds maximum size"));
+
+        let ok_resp: Value = serde_json::from_str(lines[1]).expect("parse ping json");
+        assert_eq!(ok_resp["id"], json!(7));
+        assert!(ok_resp.get("result").is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
