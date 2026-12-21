@@ -148,12 +148,14 @@ fn request_mode_switch(
         *pending = None;
         return Ok(());
     }
-    if let Some(current_kind) = NewProjectKind::from_app_mode(scene.active_mode) {
-        *character_origin = current_kind;
+    if is_canvas_mode(scene.active_mode) {
+        *character_origin = crate::tabs::infer_canvas_origin(scene);
     }
     if let Some(target_kind) = NewProjectKind::from_app_mode(target_mode) {
-        let must_start_new_project =
-            is_canvas_mode(scene.active_mode) || target_kind != *character_origin;
+        let returning_to_origin_poly =
+            target_mode == tessel_core::AppMode::LowPoly && character_origin.is_poly();
+        let matches_origin = target_kind == *character_origin || returning_to_origin_poly;
+        let must_start_new_project = is_canvas_mode(scene.active_mode) || !matches_origin;
         if must_start_new_project {
             if should_confirm_discard(scene, has_unsaved_changes, has_saved_file) {
                 *pending = Some(PendingModeSwitch { target_kind });
@@ -300,15 +302,63 @@ fn prepare_scene_for_bundle_save(scene: &mut SceneState, kind: tessel_io::Bundle
     let has_voxel = !scene.voxel_volumes.is_empty();
     let has_poly = !scene.lowpoly_meshes.is_empty();
     let inferred = if has_poly || scene.character_rig.is_some() {
-        GroupTypeFile::LowPoly
+        let max_tris = scene
+            .lowpoly_meshes
+            .values()
+            .map(|m| m.triangle_count())
+            .max()
+            .unwrap_or(0);
+        if max_tris <= GroupTypeFile::LowPoly.max_triangles_per_mesh() {
+            GroupTypeFile::LowPoly
+        } else if max_tris <= GroupTypeFile::LowMidPoly.max_triangles_per_mesh() {
+            GroupTypeFile::LowMidPoly
+        } else if max_tris <= GroupTypeFile::MidPoly.max_triangles_per_mesh() {
+            GroupTypeFile::MidPoly
+        } else {
+            GroupTypeFile::MidHighPoly
+        }
     } else if has_voxel {
         GroupTypeFile::Voxel
     } else if has_pixel {
         GroupTypeFile::Pixel
     } else {
-        GroupTypeFile::LowPoly
+        match scene.active_mode {
+            tessel_core::AppMode::Pixel => GroupTypeFile::Pixel,
+            tessel_core::AppMode::Voxel => GroupTypeFile::Voxel,
+            tessel_core::AppMode::LowPoly | tessel_core::AppMode::Character => {
+                GroupTypeFile::LowPoly
+            }
+        }
     };
     let _ = tessel_core::wrap_scene_into_studio_main_child(scene, "main", "items", inferred);
+}
+
+/// Resolves the active reference-plane sandbox root directory (`DP-01`):
+/// active tab's saved project parent directory, else active tab's bound workspace root,
+/// else the active export directory (`None` if unavailable).
+fn active_reference_plane_root(
+    tab: &TabSession,
+    workspaces: &[tessel_io::WorkspaceEntry],
+    export_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if let Some(parent) = tab
+        .file_path()
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return Some(parent.to_path_buf());
+    }
+    if let Some(ws_id) = tab.workspace_id() {
+        if let Some(ws) = workspaces.iter().find(|w| w.id == ws_id) {
+            if !ws.root_dir.as_os_str().is_empty() {
+                return Some(ws.root_dir.clone());
+            }
+        }
+    }
+    if !export_dir.as_os_str().is_empty() {
+        return Some(export_dir.to_path_buf());
+    }
+    None
 }
 
 fn save_scene_bundle_to_path(
@@ -1229,11 +1279,7 @@ impl StudioState {
                         .map_err(tessel_ai::AiError::InvalidArguments)?;
                     self.quick_start.open = false;
                     self.reset_transient_ui_state();
-                    if let Some(kind) =
-                        NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode)
-                    {
-                        self.new_project_kind = kind;
-                    }
+                    self.new_project_kind = self.tabs.active().inferred_project_kind();
                     outcome.request_redraw = true;
                     let rel_path = tessel_ai::mcp::workspace::rel_display(&ws.root_dir, &resolved);
                     tracing::info!(
@@ -1588,15 +1634,13 @@ impl StudioState {
                 let mutated = target_tab.scene.revision != prev_rev
                     || scene_replaced
                     || (!prev_dirty && target_tab.scene.dirty_viewport);
-                let active_mode_after = target_tab.scene.active_mode;
+                let next_project_kind = target_tab.inferred_project_kind();
                 if target_tab.is_dirty() != prev_tab_dirty {
                     outcome.request_redraw = true;
                 }
                 if scene_replaced && is_active_tab {
                     self.reset_transient_ui_state();
-                    if let Some(kind) = NewProjectKind::from_app_mode(active_mode_after) {
-                        self.new_project_kind = kind;
-                    }
+                    self.new_project_kind = next_project_kind;
                     self.quick_start.has_recovery =
                         self.tabs.active().project_files.has_recovery_snapshot();
                 }
@@ -1639,9 +1683,7 @@ impl StudioState {
             .active_mut()
             .replace_scene(scene, history, clear_recovery);
         self.reset_transient_ui_state();
-        if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode) {
-            self.new_project_kind = kind;
-        }
+        self.new_project_kind = self.tabs.active().inferred_project_kind();
         if clear_recovery {
             self.quick_start.has_recovery =
                 self.tabs.active().project_files.has_recovery_snapshot();
@@ -1653,9 +1695,7 @@ impl StudioState {
     fn sync_after_external_scene_replace(&mut self) {
         self.tabs.active_mut().sync_after_external_scene_replace();
         self.reset_transient_ui_state();
-        if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode) {
-            self.new_project_kind = kind;
-        }
+        self.new_project_kind = self.tabs.active().inferred_project_kind();
         self.quick_start.has_recovery = self.tabs.active().project_files.has_recovery_snapshot();
     }
 
@@ -1686,10 +1726,7 @@ impl StudioState {
         self.ai_state.cancel_if_bound_to_tab(id);
         if self.tabs.close_tab(id) && was_active {
             self.reset_transient_ui_state();
-            if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode)
-            {
-                self.new_project_kind = kind;
-            }
+            self.new_project_kind = self.tabs.active().inferred_project_kind();
         }
     }
 
@@ -1703,9 +1740,7 @@ impl StudioState {
             return false;
         }
         self.reset_transient_ui_state();
-        if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode) {
-            self.new_project_kind = kind;
-        }
+        self.new_project_kind = self.tabs.active().inferred_project_kind();
         true
     }
 
@@ -1758,11 +1793,7 @@ impl StudioState {
             Ok(_) => {
                 self.quick_start.open = false;
                 self.reset_transient_ui_state();
-                if let Some(kind) =
-                    NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode)
-                {
-                    self.new_project_kind = kind;
-                }
+                self.new_project_kind = self.tabs.active().inferred_project_kind();
                 self.settings.record_recent_project(path);
                 if let Err(err) = self.settings.save(&self.paths) {
                     tracing::error!("{err}");
@@ -1963,9 +1994,7 @@ impl StudioState {
         self.finalize_active_tab_interactions(ctx);
         let vs_tab_id = self.tabs.open_virtual_studio_tab(parent_id, extraction)?;
         self.reset_transient_ui_state();
-        if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode) {
-            self.new_project_kind = kind;
-        }
+        self.new_project_kind = self.tabs.active().inferred_project_kind();
         let tab = self.tabs.active_mut();
         ui::viewport::focus_camera_on_selection_or_scene(&tab.scene, &mut tab.camera_3d);
         Ok(vs_tab_id)
@@ -3006,6 +3035,12 @@ impl GpuState {
                 let mut ui_vis = studio.settings.ui_visibility;
                 let prev_tab = ui_vis.active_inspector_tab;
                 let active_tab_id = studio.tabs.active_id();
+                let ref_plane_root = active_reference_plane_root(
+                    studio.tabs.active(),
+                    &studio.settings.workspaces,
+                    &studio.export_dialog.output_dir,
+                );
+                ui::inspector::set_active_reference_plane_root(ctx, ref_plane_root.as_deref());
                 let tab = studio.tabs.active_mut();
                 rig_io.merge(ui::inspector::show_inspector(
                     ctx,
@@ -3047,11 +3082,13 @@ impl GpuState {
                 let tab = studio.tabs.active_mut();
                 let rev = tab.scene.revision;
                 tab.finish_save(saved_path, rev);
+                studio.new_project_kind = studio.tabs.active().inferred_project_kind();
             }
             if let Some(opened_path) = studio.ai_state.last_opened_path.take() {
                 let tab = studio.tabs.active_mut();
                 let rev = tab.scene.revision;
                 tab.finish_open(opened_path, rev);
+                studio.new_project_kind = studio.tabs.active().inferred_project_kind();
             }
             ui::set_converter_dialog_open(ctx, studio.converter_dialog.open);
             let pointer_lock_active = {
@@ -3206,18 +3243,22 @@ impl GpuState {
                     },
                 );
             }
-            if let Some(current_kind) =
-                NewProjectKind::from_app_mode(studio.tabs.active().scene.active_mode)
-            {
-                studio.tabs.active_mut().character_origin = current_kind;
+            if is_canvas_mode(studio.tabs.active().scene.active_mode) {
+                let inferred = crate::tabs::infer_canvas_origin(&studio.tabs.active().scene);
+                studio.tabs.active_mut().character_origin = inferred;
             }
             if let Some(target_tier) = requested_poly_entry {
                 let target_kind = NewProjectKind::from_poly_entry_tier(target_tier);
                 let tab = studio.tabs.active();
+                let returning_from_character = !tab.is_studio_workspace()
+                    && tab.scene.active_mode == tessel_core::AppMode::Character
+                    && tab.character_origin.matches_poly_entry_tier(target_tier);
                 let already_active = !tab.is_studio_workspace()
                     && tab.scene.active_mode == tessel_core::AppMode::LowPoly
                     && tab.scene.single_asset_type_file() == target_tier;
-                if !already_active {
+                if returning_from_character {
+                    requested_mode = Some(tessel_core::AppMode::LowPoly);
+                } else if !already_active {
                     let has_unsaved = tab.is_dirty();
                     let has_saved_file = tab.project_files.current_path.is_some();
                     if should_confirm_discard(&tab.scene, has_unsaved, has_saved_file) {
@@ -4682,13 +4723,22 @@ impl GpuState {
             studio.toggle_live_mcp();
         }
         if rotate_mcp {
-            let next = rotate_mcp_token(&studio.paths);
-            studio.mcp_token = next.clone();
-            if let Some(handle) = studio.live_mcp.as_mut() {
-                handle.set_token(next);
+            match rotate_mcp_token(&studio.paths) {
+                Ok(next) => {
+                    studio.mcp_token = next.clone();
+                    if let Some(handle) = studio.live_mcp.as_mut() {
+                        handle.set_token(next);
+                    }
+                    studio.mcp_dialog.status_message =
+                        Some("Rotated MCP token. Update your client config.".into());
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to rotate MCP token");
+                    studio.last_error = Some(err.clone());
+                    studio.mcp_dialog.status_message =
+                        Some(format!("Token rotation failed: {err}"));
+                }
             }
-            studio.mcp_dialog.status_message =
-                Some("Rotated MCP token. Update your client config.".into());
         }
         if top_actions.save_project || top_actions.save_as_project || save_and_quit {
             if studio.tabs.active().is_virtual_studio()
@@ -4983,6 +5033,13 @@ impl GpuState {
             .set_walkthrough_capsule(walkthrough_capsule);
         self.sync_cursor_lock(studio);
         studio.mcp_debouncer.flush();
+        let ref_plane_root = active_reference_plane_root(
+            studio.tabs.active(),
+            &studio.settings.workspaces,
+            &studio.export_dialog.output_dir,
+        );
+        self.viewport_renderer
+            .set_reference_plane_root(ref_plane_root);
         {
             let tab = studio.tabs.active_mut();
             self.viewport_renderer.sync_scene_with_draft(

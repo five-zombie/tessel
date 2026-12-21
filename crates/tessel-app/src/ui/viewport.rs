@@ -2907,6 +2907,22 @@ fn place_primitive_at(
     world_pos: glam::Vec3,
 ) {
     let mesh = super::toolbar::build_toolbar_primitive_mesh(ctx, scene, kind, 0.8);
+    let tier = super::toolbar::active_poly_tier(scene);
+    let max_tris = tier.max_triangles_per_mesh();
+    let tri_count = mesh.triangle_count();
+    if max_tris > 0 && tri_count > max_tris {
+        super::push_ui_error(
+            ctx,
+            format!(
+                "{} primitive generates {} triangles, exceeding the {} tier limit of {} triangles per mesh. Lower segment count or upgrade the poly tier.",
+                kind.label(),
+                tri_count,
+                tier.label(),
+                max_tris
+            ),
+        );
+        return;
+    }
     super::exec_history(
         ctx,
         history,

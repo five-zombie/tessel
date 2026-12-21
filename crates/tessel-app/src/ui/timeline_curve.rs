@@ -262,6 +262,10 @@ pub(crate) fn show_mini_bezier_curve_editor(
 }
 
 /// Retimes every keyframe in `selected` on `clip` by `delta_secs`, returning the updated clip.
+///
+/// Uses a two-pass remove-then-upsert strategy (`DP-05`) so shifting adjacent keys into each
+/// other's former timestamps (e.g. `[0.0s=A, 1.0s=B]` by `+1.0s`) never overwrites B before
+/// B is moved to `2.0s`.
 pub(crate) fn retime_animation_clip_keys(
     clip: &AnimationClip,
     selected: &[DopeKeyRef],
@@ -272,7 +276,10 @@ pub(crate) fn retime_animation_clip_keys(
     }
     let mut updated = clip.clone();
     let mut next_selected = Vec::with_capacity(selected.len());
-    let mut moved_any = false;
+    let mut bone_staged = Vec::new();
+    let mut node_staged = Vec::new();
+    let mut vis_staged = Vec::new();
+    let mut morph_staged = Vec::new();
 
     for key in selected {
         let new_t = (key.time_secs() + delta_secs).clamp(0.0, 600.0);
@@ -280,33 +287,30 @@ pub(crate) fn retime_animation_clip_keys(
             DopeKeyRef::Bone { bone_id, time_secs } => {
                 if let Some(mut removed) = updated.remove_keyframe(*bone_id, *time_secs) {
                     removed.time_secs = new_t;
-                    updated.upsert_keyframe(*bone_id, removed);
+                    bone_staged.push((*bone_id, removed));
                     next_selected.push(DopeKeyRef::Bone {
                         bone_id: *bone_id,
                         time_secs: new_t,
                     });
-                    moved_any = true;
                 }
             }
             DopeKeyRef::NodeTransform { node_id, time_secs } => {
                 if let Some(mut removed) = updated.remove_node_transform_key(*node_id, *time_secs) {
                     removed.time_secs = new_t;
-                    updated.upsert_node_transform_key(*node_id, removed);
+                    node_staged.push((*node_id, removed));
                     next_selected.push(DopeKeyRef::NodeTransform {
                         node_id: *node_id,
                         time_secs: new_t,
                     });
-                    moved_any = true;
                 }
             }
             DopeKeyRef::Visibility { node_id, time_secs } => {
                 if let Some(vis) = updated.remove_visibility_key(*node_id, *time_secs) {
-                    updated.upsert_visibility_key(*node_id, new_t, vis);
+                    vis_staged.push((*node_id, new_t, vis));
                     next_selected.push(DopeKeyRef::Visibility {
                         node_id: *node_id,
                         time_secs: new_t,
                     });
-                    moved_any = true;
                 }
             }
             DopeKeyRef::Morph {
@@ -315,22 +319,41 @@ pub(crate) fn retime_animation_clip_keys(
                 time_secs,
             } => {
                 if let Some(w) = updated.remove_morph_weight(*node_id, target, *time_secs) {
-                    updated.upsert_morph_weight(*node_id, target, new_t, w);
+                    morph_staged.push((*node_id, target.clone(), new_t, w));
                     next_selected.push(DopeKeyRef::Morph {
                         node_id: *node_id,
                         target: target.clone(),
                         time_secs: new_t,
                     });
-                    moved_any = true;
                 }
             }
             DopeKeyRef::Camera { .. } => {}
         }
     }
-    moved_any.then_some((updated, next_selected))
+
+    if next_selected.is_empty() {
+        return None;
+    }
+
+    for (bone_id, kf) in bone_staged {
+        updated.upsert_keyframe(bone_id, kf);
+    }
+    for (node_id, kf) in node_staged {
+        updated.upsert_node_transform_key(node_id, kf);
+    }
+    for (node_id, new_t, vis) in vis_staged {
+        updated.upsert_visibility_key(node_id, new_t, vis);
+    }
+    for (node_id, target, new_t, w) in morph_staged {
+        updated.upsert_morph_weight(node_id, &target, new_t, w);
+    }
+
+    Some((updated, next_selected))
 }
 
 /// Retimes every keyframe in `selected` on a standalone [`SceneClip`] by `delta_secs`.
+///
+/// Uses a two-pass remove-then-upsert strategy (`DP-05`) to prevent keyframe collisions.
 pub(crate) fn retime_scene_clip_keys(
     clip: &SceneClip,
     selected: &[DopeKeyRef],
@@ -341,7 +364,10 @@ pub(crate) fn retime_scene_clip_keys(
     }
     let mut updated = clip.clone();
     let mut next_selected = Vec::with_capacity(selected.len());
-    let mut moved_any = false;
+    let mut node_staged = Vec::new();
+    let mut vis_staged = Vec::new();
+    let mut morph_staged = Vec::new();
+    let mut cam_staged = Vec::new();
 
     for key in selected {
         let new_t = (key.time_secs() + delta_secs).clamp(0.0, 600.0);
@@ -349,22 +375,20 @@ pub(crate) fn retime_scene_clip_keys(
             DopeKeyRef::NodeTransform { node_id, time_secs } => {
                 if let Some(mut removed) = updated.remove_node_transform_key(*node_id, *time_secs) {
                     removed.time_secs = new_t;
-                    updated.upsert_node_transform_key(*node_id, removed);
+                    node_staged.push((*node_id, removed));
                     next_selected.push(DopeKeyRef::NodeTransform {
                         node_id: *node_id,
                         time_secs: new_t,
                     });
-                    moved_any = true;
                 }
             }
             DopeKeyRef::Visibility { node_id, time_secs } => {
                 if let Some(vis) = updated.remove_visibility_key(*node_id, *time_secs) {
-                    updated.upsert_visibility_key(*node_id, new_t, vis);
+                    vis_staged.push((*node_id, new_t, vis));
                     next_selected.push(DopeKeyRef::Visibility {
                         node_id: *node_id,
                         time_secs: new_t,
                     });
-                    moved_any = true;
                 }
             }
             DopeKeyRef::Morph {
@@ -373,27 +397,43 @@ pub(crate) fn retime_scene_clip_keys(
                 time_secs,
             } => {
                 if let Some(w) = updated.remove_morph_weight(*node_id, target, *time_secs) {
-                    updated.upsert_morph_weight(*node_id, target, new_t, w);
+                    morph_staged.push((*node_id, target.clone(), new_t, w));
                     next_selected.push(DopeKeyRef::Morph {
                         node_id: *node_id,
                         target: target.clone(),
                         time_secs: new_t,
                     });
-                    moved_any = true;
                 }
             }
             DopeKeyRef::Camera { time_secs } => {
                 if let Some(mut removed) = updated.remove_camera_key(*time_secs) {
                     removed.time_secs = new_t;
-                    updated.upsert_camera_key(removed);
+                    cam_staged.push(removed);
                     next_selected.push(DopeKeyRef::Camera { time_secs: new_t });
-                    moved_any = true;
                 }
             }
             DopeKeyRef::Bone { .. } => {}
         }
     }
-    moved_any.then_some((updated, next_selected))
+
+    if next_selected.is_empty() {
+        return None;
+    }
+
+    for (node_id, kf) in node_staged {
+        updated.upsert_node_transform_key(node_id, kf);
+    }
+    for (node_id, new_t, vis) in vis_staged {
+        updated.upsert_visibility_key(node_id, new_t, vis);
+    }
+    for (node_id, target, new_t, w) in morph_staged {
+        updated.upsert_morph_weight(node_id, &target, new_t, w);
+    }
+    for kf in cam_staged {
+        updated.upsert_camera_key(kf);
+    }
+
+    Some((updated, next_selected))
 }
 
 /// Copies the keyframes referenced by `selected` from `clip` into a [`DopeClipboard`].
@@ -545,4 +585,132 @@ pub(crate) fn delete_animation_clip_keys(
         }
     }
     removed_any.then_some(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::{Quat, Vec3};
+    use tessel_core::CameraKeyframe;
+
+    #[test]
+    fn dp05_retime_animation_clip_keys_preserves_overlapping_shifted_keys() {
+        let mut clip = AnimationClip::new_empty("Walk", 4.0);
+        let bone_id = BoneId(1);
+        let kf_a = Keyframe {
+            time_secs: 0.0,
+            translation: Vec3::new(1.0, 0.0, 0.0),
+            rotation: Quat::from_rotation_y(0.25),
+            scale: Vec3::ONE,
+            interpolation: KeyframeInterpolation::Linear,
+        };
+        let kf_b = Keyframe {
+            time_secs: 1.0,
+            translation: Vec3::new(2.0, 0.0, 0.0),
+            rotation: Quat::from_rotation_y(1.25),
+            scale: Vec3::ONE,
+            interpolation: KeyframeInterpolation::Linear,
+        };
+        clip.upsert_keyframe(bone_id, kf_a);
+        clip.upsert_keyframe(bone_id, kf_b);
+
+        let selected = vec![
+            DopeKeyRef::Bone {
+                bone_id,
+                time_secs: 0.0,
+            },
+            DopeKeyRef::Bone {
+                bone_id,
+                time_secs: 1.0,
+            },
+        ];
+
+        let (retimed, next_sel) = retime_animation_clip_keys(&clip, &selected, 1.0).unwrap();
+        assert_eq!(next_sel.len(), 2);
+        let ch = retimed
+            .channels
+            .iter()
+            .find(|c| c.bone_id == bone_id)
+            .unwrap();
+        assert_eq!(ch.keyframes.len(), 2);
+        assert!((ch.keyframes[0].time_secs - 1.0).abs() <= 1e-4);
+        assert_eq!(ch.keyframes[0].translation, Vec3::new(1.0, 0.0, 0.0));
+        assert!((ch.keyframes[1].time_secs - 2.0).abs() <= 1e-4);
+        assert_eq!(ch.keyframes[1].translation, Vec3::new(2.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn dp05_retime_scene_clip_keys_preserves_overlapping_shifted_keys() {
+        let mut clip = SceneClip::new_empty("Pan", 4.0);
+        let node_id = NodeId(7);
+        clip.upsert_node_transform_key(
+            node_id,
+            Keyframe {
+                time_secs: 0.0,
+                translation: Vec3::new(1.0, 0.0, 0.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+                interpolation: KeyframeInterpolation::Linear,
+            },
+        );
+        clip.upsert_node_transform_key(
+            node_id,
+            Keyframe {
+                time_secs: 1.0,
+                translation: Vec3::new(2.0, 0.0, 0.0),
+                rotation: Quat::from_rotation_y(0.75),
+                scale: Vec3::ONE,
+                interpolation: KeyframeInterpolation::Linear,
+            },
+        );
+        clip.upsert_camera_key(CameraKeyframe {
+            time_secs: 0.0,
+            target: [1.0, 0.0, 0.0],
+            yaw: 0.1,
+            pitch: 0.2,
+            distance: 5.0,
+            interpolation: KeyframeInterpolation::Linear,
+        });
+        clip.upsert_camera_key(CameraKeyframe {
+            time_secs: 1.0,
+            target: [2.0, 0.0, 0.0],
+            yaw: 0.8,
+            pitch: 0.3,
+            distance: 8.0,
+            interpolation: KeyframeInterpolation::Linear,
+        });
+
+        let selected = vec![
+            DopeKeyRef::NodeTransform {
+                node_id,
+                time_secs: 0.0,
+            },
+            DopeKeyRef::NodeTransform {
+                node_id,
+                time_secs: 1.0,
+            },
+            DopeKeyRef::Camera { time_secs: 0.0 },
+            DopeKeyRef::Camera { time_secs: 1.0 },
+        ];
+
+        let (retimed, next_sel) = retime_scene_clip_keys(&clip, &selected, 1.0).unwrap();
+        assert_eq!(next_sel.len(), 4);
+        let nch = retimed
+            .node_transform_tracks
+            .iter()
+            .find(|c| c.node == node_id)
+            .unwrap();
+        assert_eq!(nch.keyframes.len(), 2);
+        assert!((nch.keyframes[0].time_secs - 1.0).abs() <= 1e-4);
+        assert_eq!(nch.keyframes[0].translation, Vec3::new(1.0, 0.0, 0.0));
+        assert!((nch.keyframes[1].time_secs - 2.0).abs() <= 1e-4);
+        assert_eq!(nch.keyframes[1].translation, Vec3::new(2.0, 0.0, 0.0));
+
+        let cam_keys = &retimed.camera_track.as_ref().unwrap().keys;
+        assert_eq!(cam_keys.len(), 2);
+        assert!((cam_keys[0].time_secs - 1.0).abs() <= 1e-4);
+        assert_eq!(cam_keys[0].target, [1.0, 0.0, 0.0]);
+        assert!((cam_keys[1].time_secs - 2.0).abs() <= 1e-4);
+        assert_eq!(cam_keys[1].target, [2.0, 0.0, 0.0]);
+    }
 }

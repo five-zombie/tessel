@@ -16,7 +16,7 @@ type TextureLoadResult = Option<(
     Result<tessel_core::MeshTexture, String>,
 )>;
 
-fn active_poly_tier(scene: &SceneState) -> tessel_core::GroupTypeFile {
+pub fn active_poly_tier(scene: &SceneState) -> tessel_core::GroupTypeFile {
     scene
         .active_lowpoly_node()
         .and_then(|node_id| scene.render_ref_for_node(node_id))

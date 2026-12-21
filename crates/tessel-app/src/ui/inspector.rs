@@ -285,6 +285,23 @@ fn show_inspector_group<R>(
     .body_returned
 }
 
+/// Stores the active reference-plane sandbox root directory for the current frame (`DP-01`).
+pub fn set_active_reference_plane_root(ctx: &egui::Context, root: Option<&Path>) {
+    let key = egui::Id::new("tessel_active_reference_plane_root");
+    ctx.data_mut(|d| {
+        d.insert_temp(key, root.map(Path::to_path_buf));
+    });
+}
+
+fn get_active_reference_plane_root(ctx: &egui::Context) -> Option<std::path::PathBuf> {
+    ctx.data(|d| {
+        d.get_temp::<Option<std::path::PathBuf>>(egui::Id::new(
+            "tessel_active_reference_plane_root",
+        ))
+    })
+    .flatten()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show_inspector(
     ctx: &egui::Context,
@@ -671,7 +688,12 @@ pub fn show_inspector(
                                 "Reference Planes",
                                 false,
                                 |ui| {
-                                    show_reference_planes_section(ui, scene, history);
+                                    show_reference_planes_section(
+                                        ui,
+                                        scene,
+                                        history,
+                                        allowed_export_dir,
+                                    );
                                 },
                             );
                         }
@@ -7196,11 +7218,16 @@ fn show_reference_planes_section(
     ui: &mut egui::Ui,
     scene: &mut SceneState,
     history: &mut HistoryStack,
+    allowed_export_dir: &Path,
 ) {
     if scene.active_mode == AppMode::Pixel {
         return;
     }
     let locked = scene.is_view_renderer_locked();
+    let active_root = get_active_reference_plane_root(ui.ctx()).or_else(|| {
+        (!allowed_export_dir.as_os_str().is_empty()).then(|| allowed_export_dir.to_path_buf())
+    });
+    let at_plane_limit = scene.reference_planes.len() >= tessel_core::MAX_REFERENCE_IMAGE_PLANES;
     let state_id = egui::Id::new(("tessel_ref_plane_ui", scene.scene_uid()));
     let mut st = ui
         .ctx()
@@ -7224,29 +7251,88 @@ fn show_reference_planes_section(
             ui.add(
                 egui::TextEdit::singleline(&mut st.path)
                     .desired_width(130.0)
-                    .hint_text("Image path…"),
+                    .hint_text("Relative image path…"),
             );
             if ui
                 .small_button("Browse...")
-                .on_hover_text("Choose a reference image file")
+                .on_hover_text("Choose a reference image inside the active project or export folder")
                 .clicked()
             {
-                if let Some(picked) = rfd::FileDialog::new()
-                    .add_filter(
-                        "Images",
-                        &["png", "jpg", "jpeg", "webp", "tga", "tiff", "exr"],
-                    )
-                    .pick_file()
-                {
-                    if st.name.trim().is_empty() || st.name == "Reference" {
-                        if let Some(stem) = picked.file_stem().and_then(|s| s.to_str()) {
-                            let trimmed = stem.trim();
-                            if !trimmed.is_empty() {
-                                st.name = trimmed.to_string();
+                let mut dialog = rfd::FileDialog::new().add_filter(
+                    "Images",
+                    &["png", "jpg", "jpeg", "webp", "tga", "tiff", "exr"],
+                );
+                if let Some(root_dir) = active_root.as_deref() {
+                    if root_dir.is_dir() {
+                        dialog = dialog.set_directory(root_dir);
+                    }
+                }
+                if let Some(picked) = dialog.pick_file() {
+                    if let Some(root_dir) = active_root.as_deref() {
+                        match (
+                            std::fs::canonicalize(root_dir),
+                            std::fs::canonicalize(&picked),
+                        ) {
+                            (Ok(canon_root), Ok(canon_picked)) => {
+                                match canon_picked.strip_prefix(&canon_root) {
+                                    Ok(rel) => {
+                                        let rel_str = rel
+                                            .components()
+                                            .map(|c| c.as_os_str().to_string_lossy())
+                                            .collect::<Vec<_>>()
+                                            .join("/");
+                                        if rel_str.is_empty() {
+                                            super::push_ui_error(
+                                                ui.ctx(),
+                                                "Reference image path must be a file inside the active project or export folder.",
+                                            );
+                                        } else {
+                                            if st.name.trim().is_empty() || st.name == "Reference" {
+                                                if let Some(stem) =
+                                                    picked.file_stem().and_then(|s| s.to_str())
+                                                {
+                                                    let trimmed = stem.trim();
+                                                    if !trimmed.is_empty() {
+                                                        st.name = trimmed.to_string();
+                                                    }
+                                                }
+                                            }
+                                            st.path = rel_str;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        super::push_ui_error(
+                                            ui.ctx(),
+                                            format!(
+                                                "Reference image must be inside '{}'. Copy it into the project or export folder first.",
+                                                canon_root.display()
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            (Err(err), _) => {
+                                super::push_ui_error(
+                                    ui.ctx(),
+                                    format!(
+                                        "Reference image folder '{}' is not accessible: {err}",
+                                        root_dir.display()
+                                    ),
+                                );
+                            }
+                            (_, Err(err)) => {
+                                super::push_ui_error(
+                                    ui.ctx(),
+                                    format!("Selected reference image is not accessible: {err}"),
+                                );
                             }
                         }
+                    } else {
+                        super::push_ui_error(
+                            ui.ctx(),
+                            "No active project or export directory is available for reference images.",
+                        );
                     }
-                    st.path = picked.display().to_string();
                 }
             }
         });
@@ -7292,10 +7378,19 @@ fn show_reference_planes_section(
             );
         });
         ui.add(egui::Slider::new(&mut st.opacity, 0.0..=1.0).text("Opacity"));
-        let can_add = !st.name.trim().is_empty() && !st.path.trim().is_empty();
+        let can_add =
+            !at_plane_limit && !st.name.trim().is_empty() && !st.path.trim().is_empty();
+        let add_tooltip = if at_plane_limit {
+            format!(
+                "Maximum {} reference planes reached. Remove a plane to add another.",
+                tessel_core::MAX_REFERENCE_IMAGE_PLANES
+            )
+        } else {
+            "Add a 3D viewport reference image plane".to_string()
+        };
         if ui
             .add_enabled(can_add, egui::Button::new("Add Plane").small())
-            .on_hover_text("Add a 3D viewport reference image plane")
+            .on_hover_text(add_tooltip)
             .clicked()
         {
             super::exec_history(
@@ -7313,6 +7408,17 @@ fn show_reference_planes_section(
                 },
             );
         }
+        if at_plane_limit {
+            ui.label(
+                RichText::new(format!(
+                    "Limit reached ({}/{}).",
+                    scene.reference_planes.len(),
+                    tessel_core::MAX_REFERENCE_IMAGE_PLANES
+                ))
+                .size(9.5)
+                .color(tokens::ON_SURFACE_VARIANT),
+            );
+        }
     });
 
     ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
@@ -7320,20 +7426,28 @@ fn show_reference_planes_section(
     ui.add_space(4.0);
     if scene.reference_planes.is_empty() {
         ui.label(
-            RichText::new("No reference planes loaded.")
-                .size(10.0)
-                .color(tokens::ON_SURFACE_VARIANT),
+            RichText::new(format!(
+                "No reference planes loaded (0/{}).",
+                tessel_core::MAX_REFERENCE_IMAGE_PLANES
+            ))
+            .size(10.0)
+            .color(tokens::ON_SURFACE_VARIANT),
         );
     } else {
         ui.label(
-            RichText::new(format!("Loaded Planes ({})", scene.reference_planes.len()))
-                .strong()
-                .size(10.5)
-                .color(tokens::ON_SURFACE),
+            RichText::new(format!(
+                "Loaded Planes ({}/{})",
+                scene.reference_planes.len(),
+                tessel_core::MAX_REFERENCE_IMAGE_PLANES
+            ))
+            .strong()
+            .size(10.5)
+            .color(tokens::ON_SURFACE),
         );
+        let mut remove_idx: Option<usize> = None;
         for (idx, plane) in scene.reference_planes.iter().enumerate() {
             ui.push_id(("ref_plane_item", idx), |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
                             "{} ({:.2}×{:.2}, {:.0}%)",
@@ -7345,6 +7459,15 @@ fn show_reference_planes_section(
                         .size(10.5)
                         .color(tokens::ON_SURFACE),
                     );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!locked, egui::Button::new("×").small())
+                            .on_hover_text("Remove reference plane")
+                            .clicked()
+                        {
+                            remove_idx = Some(idx);
+                        }
+                    });
                 });
                 let short_path = truncate_path_display(&plane.path, 32);
                 ui.label(
@@ -7355,6 +7478,14 @@ fn show_reference_planes_section(
                 )
                 .on_hover_text(&plane.path);
             });
+        }
+        if let Some(index) = remove_idx {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::RemoveReferenceImagePlane { index },
+            );
         }
     }
 }

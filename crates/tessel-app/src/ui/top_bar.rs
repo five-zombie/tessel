@@ -177,21 +177,42 @@ pub fn show_top_bar(
                                 ui.set_min_width(185.0);
                                 for tier in GroupTypeFile::POLY_ENTRY_TIERS {
                                     let is_cur = poly_selected && active_tier == tier;
-                                    let desc = match tier {
-                                        GroupTypeFile::LowPoly => {
-                                            "Hard-edge & low-polygon silhouette (upgradeable to Low-Mid-Poly)"
+                                    let returning_from_character = scene.active_mode
+                                        == AppMode::Character
+                                        && match tier {
+                                            GroupTypeFile::LowPoly => matches!(
+                                                active_tier,
+                                                GroupTypeFile::LowPoly | GroupTypeFile::LowMidPoly
+                                            ),
+                                            GroupTypeFile::MidPoly => matches!(
+                                                active_tier,
+                                                GroupTypeFile::MidPoly | GroupTypeFile::MidHighPoly
+                                            ),
+                                            _ => false,
+                                        };
+                                    let desc = if returning_from_character {
+                                        "Return to this project's Poly editing mode"
+                                    } else {
+                                        match tier {
+                                            GroupTypeFile::LowPoly => {
+                                                "Hard-edge & low-polygon silhouette (upgradeable to Low-Mid-Poly)"
+                                            }
+                                            GroupTypeFile::MidPoly => {
+                                                "Smooth bevels & normal control (upgradeable to Mid-High-Poly)"
+                                            }
+                                            _ => "",
                                         }
-                                        GroupTypeFile::MidPoly => {
-                                            "Smooth bevels & normal control (upgradeable to Mid-High-Poly)"
-                                        }
-                                        _ => "",
                                     };
                                     if ui
                                         .selectable_label(is_cur, tier.label())
                                         .on_hover_text(desc)
                                         .clicked()
                                     {
-                                        actions.request_poly_entry = Some(tier);
+                                        if returning_from_character {
+                                            actions.request_mode_switch = Some(AppMode::LowPoly);
+                                        } else {
+                                            actions.request_poly_entry = Some(tier);
+                                        }
                                         ui.close_menu();
                                     }
                                 }

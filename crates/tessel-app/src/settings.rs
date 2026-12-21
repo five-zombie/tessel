@@ -488,7 +488,7 @@ impl AppSettings {
                     "Corrupt settings.json ({err}); backing up to settings.json.corrupt and using defaults"
                 );
                 let backup = paths.settings_file.with_extension("json.corrupt");
-                let _ = fs::copy(&paths.settings_file, &backup);
+                backup_corrupt_settings(&backup, &raw);
                 Self::default()
             }
         }
@@ -713,11 +713,62 @@ fn mcp_token_file(paths: &AppPaths) -> PathBuf {
     paths.config_dir.join("mcp_token")
 }
 
+fn backup_corrupt_settings(backup: &std::path::Path, raw: &str) {
+    use std::io::Write;
+    if let Ok(meta) = fs::symlink_metadata(backup) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            tracing::warn!(
+                path = %backup.display(),
+                "Refusing to overwrite non-regular or symlinked corrupt settings backup"
+            );
+            return;
+        }
+    }
+    let Some(parent) = backup.parent() else {
+        return;
+    };
+    static BACKUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".settings.json.corrupt.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    let write_res: std::io::Result<()> = (|| {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(unix_o_nofollow()).mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(raw.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, backup)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        tracing::warn!(
+            path = %backup.display(),
+            error = %err,
+            "Failed to safely back up corrupt settings.json"
+        );
+    }
+}
+
 #[cfg(unix)]
 const fn unix_o_nofollow() -> i32 {
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
         any(
+            target_arch = "arm",
             target_arch = "aarch64",
             target_arch = "powerpc",
             target_arch = "powerpc64"
@@ -729,6 +780,7 @@ const fn unix_o_nofollow() -> i32 {
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
         not(any(
+            target_arch = "arm",
             target_arch = "aarch64",
             target_arch = "powerpc",
             target_arch = "powerpc64"
@@ -786,23 +838,28 @@ pub fn load_or_create_mcp_token(paths: &AppPaths) -> String {
         }
     }
     let token = tessel_ai::mcp::http::generate_local_token();
-    save_mcp_token(paths, &token);
+    if let Err(err) = save_mcp_token(paths, &token) {
+        tracing::warn!(error = %err, "Failed to persist initial MCP token");
+    }
     token
 }
 
-/// Rotates the persistent Live MCP bearer token on explicit user request.
-pub fn rotate_mcp_token(paths: &AppPaths) -> String {
+/// Rotates the persistent Live MCP bearer token on explicit user request (`TE-02`).
+///
+/// Only returns the new token when persistence succeeds so callers never display or
+/// install an unpersisted token on disk failure.
+pub fn rotate_mcp_token(paths: &AppPaths) -> Result<String, String> {
     let token = tessel_ai::mcp::http::generate_local_token();
-    save_mcp_token(paths, &token);
-    token
+    save_mcp_token(paths, &token)?;
+    Ok(token)
 }
 
-fn save_mcp_token(paths: &AppPaths, token: &str) {
+fn save_mcp_token(paths: &AppPaths, token: &str) -> Result<(), String> {
     #[cfg(not(test))]
     if let Ok(entry) = keyring::Entry::new("tessel", "mcp_live_token") {
         if entry.set_password(token).is_ok() {
             let _ = fs::remove_file(mcp_token_file(paths));
-            return;
+            return Ok(());
         }
     }
     let token_path = mcp_token_file(paths);
@@ -812,92 +869,58 @@ fn save_mcp_token(paths: &AppPaths, token: &str) {
                 path = %token_path.display(),
                 "Refusing to overwrite non-regular or symlinked MCP token file"
             );
-            return;
+            return Err(format!(
+                "Refusing to overwrite non-regular or symlinked MCP token file: {}",
+                token_path.display()
+            ));
         }
     }
     if let Some(parent) = token_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        match fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .custom_flags(unix_o_nofollow())
-            .mode(0o600)
-            .open(&token_path)
-        {
-            Ok(mut file) => {
-                if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
-                    tracing::warn!(
-                        path = %token_path.display(),
-                        "Refusing to write non-regular MCP token file descriptor"
-                    );
-                    return;
-                }
-                if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-                    tracing::warn!(
-                        path = %token_path.display(),
-                        error = %err,
-                        "Failed to enforce 0o600 permissions on MCP token file; skipping write"
-                    );
-                    return;
-                }
-                if let Err(err) = file.set_len(0) {
-                    tracing::warn!(
-                        path = %token_path.display(),
-                        error = %err,
-                        "Failed to truncate MCP token file"
-                    );
-                    return;
-                }
-                if let Err(err) = file.write_all(token.as_bytes()) {
-                    tracing::warn!(
-                        path = %token_path.display(),
-                        error = %err,
-                        "Failed to write MCP token file"
-                    );
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    path = %token_path.display(),
-                    error = %err,
-                    "Failed to open MCP token file for writing"
-                );
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::Write;
-        static TOKEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = TOKEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_path = paths
-            .config_dir
-            .join(format!(".mcp-token.tmp.{}.{seq}", std::process::id()));
-        let write_res: std::io::Result<()> = (|| {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(token.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, &token_path)?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
+        fs::create_dir_all(parent).map_err(|err| {
             tracing::warn!(
-                path = %token_path.display(),
+                path = %parent.display(),
                 error = %err,
-                "Failed to atomically write MCP token file"
+                "Failed to create MCP token directory"
             );
-        }
+            format!("Failed to create MCP token directory: {err}")
+        })?;
     }
+    use std::io::Write;
+    static TOKEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TOKEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = paths
+        .config_dir
+        .join(format!(".mcp-token.tmp.{}.{seq}", std::process::id()));
+    let write_res: std::io::Result<()> = (|| {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(unix_o_nofollow()).mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(token.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &token_path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        tracing::warn!(
+            path = %token_path.display(),
+            error = %err,
+            "Failed to atomically write MCP token file"
+        );
+        return Err(format!("Failed to persist MCP token: {err}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -920,9 +943,59 @@ mod tests {
         let second = load_or_create_mcp_token(&paths);
         assert_eq!(first, second);
 
-        let rotated = rotate_mcp_token(&paths);
+        let rotated = rotate_mcp_token(&paths).unwrap();
         assert_ne!(first, rotated);
         assert_eq!(load_or_create_mcp_token(&paths), rotated);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn te02_rotate_mcp_token_returns_error_on_unwritable_path_and_backup_skips_symlink() {
+        let dir = std::env::temp_dir().join(format!("tessel_te02_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. rotate_mcp_token returns Err when config_dir is a regular file (unwritable).
+        let blocking_file = dir.join("not_a_dir");
+        fs::write(&blocking_file, b"occupied").unwrap();
+        let bad_paths = AppPaths {
+            config_dir: blocking_file.clone(),
+            settings_file: blocking_file.join("settings.json"),
+            recovery_file: dir.join("autosave.tessel"),
+            log_file: dir.join("tessel.log"),
+        };
+        assert!(rotate_mcp_token(&bad_paths).is_err());
+
+        // 2. Atomic token write enforces 0o600 permissions on Unix and refuses symlink targets.
+        let ok_dir = dir.join("ok_cfg");
+        let ok_paths = AppPaths {
+            config_dir: ok_dir.clone(),
+            settings_file: ok_dir.join("settings.json"),
+            recovery_file: dir.join("autosave.tessel"),
+            log_file: dir.join("tessel.log"),
+        };
+        let rotated = rotate_mcp_token(&ok_paths).unwrap();
+        assert!(rotated.starts_with("tsl_"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(mcp_token_file(&ok_paths))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // Corrupt settings backup must not follow or overwrite a symlinked backup target.
+            let victim = dir.join("victim.txt");
+            fs::write(&victim, "keep-me").unwrap();
+            let backup_link = ok_paths.settings_file.with_extension("json.corrupt");
+            std::os::unix::fs::symlink(&victim, &backup_link).unwrap();
+            fs::write(&ok_paths.settings_file, "{not valid json").unwrap();
+            let _ = AppSettings::load(&ok_paths);
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
