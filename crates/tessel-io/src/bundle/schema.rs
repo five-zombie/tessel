@@ -290,11 +290,18 @@ pub struct BundleItemPayload {
 impl BundleItemPayload {
     pub fn extract_from_scene(scene: &SceneState, node_id: NodeId) -> Option<Self> {
         let node = scene.nodes.get(&node_id)?.clone();
+        let voxel_volume = scene.voxel_volumes.get(&node_id).cloned();
+        let mut voxel_flipbook = scene.voxel_flipbooks.get(&node_id).cloned();
+        if let (Some(vol), Some(fb)) = (voxel_volume.as_ref(), voxel_flipbook.as_mut()) {
+            if let Some(frame) = fb.frames.get_mut(fb.active_frame) {
+                frame.volume = vol.clone();
+            }
+        }
         Some(Self {
             node,
             pixel_canvas: scene.pixel_canvases.get(&node_id).cloned(),
-            voxel_volume: scene.voxel_volumes.get(&node_id).cloned(),
-            voxel_flipbook: scene.voxel_flipbooks.get(&node_id).cloned(),
+            voxel_volume,
+            voxel_flipbook,
             lowpoly_mesh: scene.lowpoly_meshes.get(&node_id).cloned(),
             scene_light: scene.scene_lights.get(&node_id).copied(),
             decal: scene.decals.get(&node_id).cloned(),

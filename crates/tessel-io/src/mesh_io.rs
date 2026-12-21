@@ -99,9 +99,9 @@ const MAX_IMPORT_FACES: usize = 500_000;
 const MAX_IMPORT_ACCESSOR_ITEMS: usize = 2_000_000;
 const MAX_IMPORT_MORPH_TARGETS: usize = 128;
 const MAX_OBJ_FACE_VERTICES: usize = 256;
-const MAX_IMPORT_RIG_BONES: usize = 1024;
-const MAX_IMPORT_RIG_CLIPS: usize = 256;
-const MAX_IMPORT_KEYFRAMES_PER_CHANNEL: usize = 16_384;
+const MAX_IMPORT_RIG_BONES: usize = tessel_core::MAX_RIG_BONES;
+const MAX_IMPORT_RIG_CLIPS: usize = tessel_core::MAX_RIG_CLIPS;
+const MAX_IMPORT_KEYFRAMES_PER_CHANNEL: usize = tessel_core::MAX_KEYFRAMES_PER_CHANNEL;
 
 /// Imports a Wavefront `.obj` text document into a `LowPolyMesh`, preserving `vt` UVs when present.
 pub fn import_obj_str(obj_text: &str, material: PaletteIndex) -> Result<LowPolyMesh, IoError> {
@@ -1079,6 +1079,21 @@ pub fn import_glb_module_bytes(
                     )));
                 }
             }
+            for semantic in [
+                gltf::Semantic::Joints(0),
+                gltf::Semantic::Weights(0),
+                gltf::Semantic::Colors(0),
+                gltf::Semantic::TexCoords(0),
+            ] {
+                if let Some(acc) = prim.get(&semantic) {
+                    if acc.count() > MAX_IMPORT_ACCESSOR_ITEMS {
+                        return Err(IoError::InvalidFormat(format!(
+                            "GLB accessor count {} exceeds limit {MAX_IMPORT_ACCESSOR_ITEMS}",
+                            acc.count()
+                        )));
+                    }
+                }
+            }
             if prim.morph_targets().len() > MAX_IMPORT_MORPH_TARGETS {
                 return Err(IoError::PayloadTooLarge(format!(
                     "GLB morph target count exceeds limit {MAX_IMPORT_MORPH_TARGETS}"
@@ -1486,7 +1501,14 @@ pub fn import_glb_bytes(bytes: &[u8], material: PaletteIndex) -> Result<LowPolyM
                 })
                 .unwrap_or_default();
             let indices: Vec<usize> = match reader.read_indices() {
-                Some(iter) => iter.into_u32().map(|i| base + i as usize).collect(),
+                Some(iter) => iter
+                    .into_u32()
+                    .map(|i| {
+                        base.checked_add(i as usize).ok_or_else(|| {
+                            IoError::InvalidFormat("GLB vertex index overflow".into())
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
                 None => (base..base + added).collect(),
             };
             for tri in indices.as_chunks::<3>().0 {
@@ -2063,7 +2085,7 @@ pub fn import_mesh_from_path(
 /// `MAX_MESH_TEX_SIZE` (4096×4096) before full pixel allocation (`D13-01`, `D13-03`).
 const MAX_IMPORT_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_IMPORT_IMAGE_DIM: u32 = tessel_core::MAX_MESH_TEX_SIZE;
-const MAX_IMPORT_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_IMPORT_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
 pub fn import_mesh_texture_from_path(path: &Path) -> Result<MeshTexture, IoError> {
     let bytes =
@@ -2587,5 +2609,53 @@ mod tests {
             import_glb_module_bytes(&glb, PaletteIndex::DEFAULT_ACTIVE),
             Err(IoError::InvalidFormat(_))
         ));
+    }
+
+    #[test]
+    fn glb_module_rejects_oversized_joints_and_weights_accessor_count_before_allocation() {
+        let mut bin = Vec::with_capacity(36);
+        for f in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let oversized_count = MAX_IMPORT_ACCESSOR_ITEMS + 1;
+        for (attr_name, comp_type) in [("JOINTS_0", 5123u32), ("WEIGHTS_0", 5126u32)] {
+            let gltf_json = serde_json::json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": bin.len() }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len() }],
+                "accessors": [
+                    {
+                        "bufferView": 0,
+                        "componentType": 5126,
+                        "count": 3,
+                        "type": "VEC3",
+                        "min": [0.0, 0.0, 0.0],
+                        "max": [1.0, 1.0, 0.0]
+                    },
+                    {
+                        "componentType": comp_type,
+                        "count": oversized_count,
+                        "type": "VEC4"
+                    }
+                ],
+                "meshes": [{
+                    "primitives": [{
+                        "attributes": {
+                            "POSITION": 0,
+                            attr_name: 1
+                        }
+                    }]
+                }],
+                "nodes": [{ "mesh": 0 }]
+            });
+            let glb = build_minimal_glb(gltf_json, &bin);
+            assert!(
+                matches!(
+                    import_glb_module_bytes(&glb, PaletteIndex::DEFAULT_ACTIVE),
+                    Err(IoError::InvalidFormat(_))
+                ),
+                "expected InvalidFormat for oversized {attr_name} accessor count"
+            );
+        }
     }
 }
