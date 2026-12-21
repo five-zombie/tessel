@@ -1205,6 +1205,7 @@ mod tests {
         ));
 
         // 4. Headless PNG / GIF parity check across PBR HDR, NprSumie bypass, and Pixel bypass.
+        #[cfg(feature = "gpu-render")]
         if let Ok(mut renderer) = crate::headless::HeadlessRenderer::new(64, 64) {
             let cam = crate::headless::screenshot_camera(&json!({"distance": 2.5})).unwrap();
 

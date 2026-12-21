@@ -757,7 +757,7 @@ pub struct McpServer {
     pub change_sessions: Mutex<TesselChangeSessionStore>,
     workspace_sessions: BTreeMap<String, (SceneState, HistoryStack)>,
     workspace_loader: Option<Box<dyn Fn() -> Vec<WorkspaceEntry> + Send>>,
-    headless: Option<crate::headless::HeadlessRenderer>,
+    renderer: Option<Box<dyn crate::headless::OffscreenRenderer>>,
 }
 
 impl McpServer {
@@ -784,8 +784,44 @@ impl McpServer {
             change_sessions: Mutex::new(TesselChangeSessionStore::new()),
             workspace_sessions: BTreeMap::new(),
             workspace_loader: None,
-            headless: None,
+            renderer: None,
         }
+    }
+
+    /// Injects a custom [`crate::headless::OffscreenRenderer`] implementation for viewport tools.
+    pub fn with_renderer(mut self, renderer: Box<dyn crate::headless::OffscreenRenderer>) -> Self {
+        self.renderer = Some(renderer);
+        self
+    }
+
+    /// Replaces or clears the active [`crate::headless::OffscreenRenderer`] backend.
+    pub fn set_renderer(&mut self, renderer: Option<Box<dyn crate::headless::OffscreenRenderer>>) {
+        self.renderer = renderer;
+    }
+
+    fn ensure_renderer(
+        &mut self,
+        #[allow(unused_variables)] width: u32,
+        #[allow(unused_variables)] height: u32,
+    ) -> Result<&mut (dyn crate::headless::OffscreenRenderer + 'static), crate::error::AiError>
+    {
+        if self.renderer.is_none() {
+            #[cfg(feature = "gpu-render")]
+            {
+                self.renderer = Some(Box::new(crate::headless::HeadlessRenderer::new(
+                    width, height,
+                )?));
+            }
+            #[cfg(not(feature = "gpu-render"))]
+            {
+                return Err(crate::error::AiError::RendererUnavailable(
+                    "offscreen GPU renderer unavailable: build tessel-ai with the 'gpu-render' feature or inject a custom OffscreenRenderer".into(),
+                ));
+            }
+        }
+        self.renderer.as_deref_mut().ok_or_else(|| {
+            crate::error::AiError::RendererUnavailable("offscreen GPU renderer unavailable".into())
+        })
     }
 
     /// Registers a callback invoked before each request to reload authorized workspaces from disk
@@ -1037,17 +1073,15 @@ impl McpServer {
         let owner_ws = active_workspace.map(|w| w.id.as_str());
         let scene_snapshot = self.scene_for_workspace(active_workspace).clone();
         let result = (|| -> Result<Value, AiError> {
-            // Validate arguments and bookmark resolution before initializing GPU.
-            let parsed = crate::headless::parse_screenshot_args(&args)?;
-            let _ =
-                crate::headless::resolve_screenshot_camera(&scene_snapshot, &args, &parsed, None)?;
-            let renderer = match self.headless.as_mut() {
-                Some(r) => r,
-                None => self
-                    .headless
-                    .insert(crate::headless::HeadlessRenderer::new(640, 480)?),
+            // Validate arguments and bookmark resolution before initializing any renderer.
+            crate::headless::validate_screenshot_args_headless(&scene_snapshot, &args)?;
+            let _ = self.ensure_renderer(640, 480)?;
+            let Some(renderer) = self.renderer.as_deref_mut() else {
+                return Err(AiError::RendererUnavailable(
+                    "offscreen GPU renderer unavailable".into(),
+                ));
             };
-            renderer.render_screenshot_content_for_owner(
+            renderer.render_screenshot_content(
                 &scene_snapshot,
                 &args,
                 Some(&mut self.chunk_store),
@@ -1072,14 +1106,14 @@ impl McpServer {
         let owner_ws = active_workspace.map(|w| w.id.as_str());
         let scene_snapshot = self.scene_for_workspace(active_workspace).clone();
         let result = (|| -> Result<Value, AiError> {
-            let _ = crate::headless::parse_screenshot_grid_args(&scene_snapshot, &args)?;
-            let renderer = match self.headless.as_mut() {
-                Some(r) => r,
-                None => self
-                    .headless
-                    .insert(crate::headless::HeadlessRenderer::new(640, 480)?),
+            crate::headless::validate_screenshot_grid_args_headless(&scene_snapshot, &args)?;
+            let _ = self.ensure_renderer(640, 480)?;
+            let Some(renderer) = self.renderer.as_deref_mut() else {
+                return Err(AiError::RendererUnavailable(
+                    "offscreen GPU renderer unavailable".into(),
+                ));
             };
-            renderer.render_screenshot_grid_content_for_owner(
+            renderer.render_screenshot_grid_content(
                 &scene_snapshot,
                 &args,
                 Some(&mut self.chunk_store),
@@ -1104,25 +1138,18 @@ impl McpServer {
         };
         let scene_snapshot = self.scene_for_workspace(active_workspace).clone();
         let result = (|| -> Result<Value, AiError> {
-            // Validate all bookmark args and pre-resolve export paths before touching any GPU.
-            let _ = crate::headless::parse_render_bookmarks_args_in_sandbox(
+            // Validate all bookmark args and pre-resolve export paths before touching any renderer.
+            let effective_dir = active_workspace
+                .map(|ws| ws.root_dir.as_path())
+                .unwrap_or(export_dir);
+            crate::headless::validate_render_bookmarks_args_headless(
                 &scene_snapshot,
-                export_dir,
+                effective_dir,
                 &args,
                 active_workspace.is_some(),
             )?;
-            let renderer = match self.headless.as_mut() {
-                Some(r) => r,
-                None => self
-                    .headless
-                    .insert(crate::headless::HeadlessRenderer::new(512, 384)?),
-            };
-            renderer.render_bookmarks_content_in_sandbox(
-                &scene_snapshot,
-                export_dir,
-                &args,
-                active_workspace,
-            )
+            let renderer = self.ensure_renderer(512, 384)?;
+            renderer.render_bookmarks_content(&scene_snapshot, export_dir, &args, active_workspace)
         })();
         Self::wrap_content_result(id, result)
     }
@@ -1177,20 +1204,9 @@ impl McpServer {
         };
         let scene_snapshot = self.scene_for_workspace(active_workspace).clone();
         let result = (|| -> Result<Value, AiError> {
-            let parsed = crate::headless::parse_turntable_args_in_sandbox(
-                export_dir,
-                &args,
-                active_workspace,
-            )?;
-            if self.headless.is_none() {
-                self.headless = Some(crate::headless::HeadlessRenderer::new(320, 320)?);
-            }
-            let Some(renderer) = self.headless.as_mut() else {
-                return Err(AiError::InvalidArguments(
-                    "headless renderer unavailable".into(),
-                ));
-            };
-            renderer.render_turntable_gif(&scene_snapshot, &parsed)
+            crate::headless::validate_turntable_args_headless(export_dir, &args, active_workspace)?;
+            let renderer = self.ensure_renderer(320, 320)?;
+            renderer.render_turntable_gif(&scene_snapshot, export_dir, &args, active_workspace)
         })();
         match result {
             Ok(val) => json!({
@@ -1868,18 +1884,21 @@ mod tests {
         assert_eq!(joined_val["joined_sources"], 1);
 
         // H3: screenshot draft_mode inherits scene.draft_mode and live FB eligibility checks draft match
-        let mut draft_scene = SceneState::new();
-        draft_scene.draft_mode = true;
-        let parsed_default = crate::headless::parse_screenshot_args(&json!({})).unwrap();
-        assert!(parsed_default.effective_draft_mode(&draft_scene));
-        assert!(parsed_default.prefers_live_framebuffer_for_scene(&draft_scene));
-        let parsed_hq =
-            crate::headless::parse_screenshot_args(&json!({ "draft_mode": false })).unwrap();
-        assert!(!parsed_hq.effective_draft_mode(&draft_scene));
-        assert!(!parsed_hq.prefers_live_framebuffer_for_scene(&draft_scene));
-        let grid_default =
-            crate::headless::parse_screenshot_grid_args(&draft_scene, &json!({})).unwrap();
-        assert!(grid_default.draft_mode);
+        #[cfg(feature = "gpu-render")]
+        {
+            let mut draft_scene = SceneState::new();
+            draft_scene.draft_mode = true;
+            let parsed_default = crate::headless::parse_screenshot_args(&json!({})).unwrap();
+            assert!(parsed_default.effective_draft_mode(&draft_scene));
+            assert!(parsed_default.prefers_live_framebuffer_for_scene(&draft_scene));
+            let parsed_hq =
+                crate::headless::parse_screenshot_args(&json!({ "draft_mode": false })).unwrap();
+            assert!(!parsed_hq.effective_draft_mode(&draft_scene));
+            assert!(!parsed_hq.prefers_live_framebuffer_for_scene(&draft_scene));
+            let grid_default =
+                crate::headless::parse_screenshot_grid_args(&draft_scene, &json!({})).unwrap();
+            assert!(grid_default.draft_mode);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -17,6 +17,7 @@ pub use change_session_store::TesselChangeSessionStore;
 pub use chunk_store::ScreenshotChunkStore;
 pub use direct::{AiProviderKind, DirectAiConfig};
 pub use error::AiError;
+pub use headless::OffscreenRenderer;
 pub use mcp::{
     check_tool_mode_allowed, dispatch_mcp_message, dispatch_mcp_message_with_options,
     dispatch_mcp_message_with_preview, extract_body_workspace_id, resolve_workspace,

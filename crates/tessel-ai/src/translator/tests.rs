@@ -5644,30 +5644,72 @@ fn phase_b2_checkpoints_scene_diff_bookmarks_and_mode_scoped_toolsets() {
     assert_eq!(bms["bookmarks"][0]["name"], "hero_shot");
 
     // 4. B3 screenshot argument parsing (format, quality, render_scale, draft_mode, chunked)
-    let parsed = crate::headless::parse_screenshot_args(&json!({
-        "width": 800,
-        "height": 600,
-        "format": "jpeg",
-        "quality": 70,
-        "render_scale": 0.5,
-        "draft_mode": true,
-        "chunked": true,
-        "chunk_size_bytes": 16384
-    }))
-    .unwrap();
-    assert_eq!(parsed.scaled_dimensions(), (400, 300));
-    assert_eq!(parsed.format, tessel_render::ImageOutputFormat::Jpeg);
-    assert_eq!(parsed.quality, 70);
-    assert!(parsed.draft_mode);
-    assert!(parsed.chunked);
-    assert_eq!(parsed.chunk_size_bytes, 16384);
+    assert!(crate::headless::validate_screenshot_args_headless(
+        &server.scene,
+        &json!({
+            "width": 800,
+            "height": 600,
+            "format": "jpeg",
+            "quality": 70,
+            "render_scale": 0.5,
+            "draft_mode": true,
+            "chunked": true,
+            "chunk_size_bytes": 16384
+        })
+    )
+    .is_ok());
+    assert!(crate::headless::validate_screenshot_args_headless(
+        &server.scene,
+        &json!({ "format": "bmp" })
+    )
+    .is_err());
+    assert!(crate::headless::validate_screenshot_args_headless(
+        &server.scene,
+        &json!({ "quality": 0 })
+    )
+    .is_err());
+    assert!(crate::headless::validate_screenshot_args_headless(
+        &server.scene,
+        &json!({ "quality": 101 })
+    )
+    .is_err());
+    assert!(crate::headless::validate_screenshot_args_headless(
+        &server.scene,
+        &json!({ "render_scale": 0.1 })
+    )
+    .is_err());
+    assert!(crate::headless::validate_screenshot_args_headless(
+        &server.scene,
+        &json!({ "render_scale": 2.0 })
+    )
+    .is_err());
+    #[cfg(feature = "gpu-render")]
+    {
+        let parsed = crate::headless::parse_screenshot_args(&json!({
+            "width": 800,
+            "height": 600,
+            "format": "jpeg",
+            "quality": 70,
+            "render_scale": 0.5,
+            "draft_mode": true,
+            "chunked": true,
+            "chunk_size_bytes": 16384
+        }))
+        .unwrap();
+        assert_eq!(parsed.scaled_dimensions(), (400, 300));
+        assert_eq!(parsed.format, tessel_render::ImageOutputFormat::Jpeg);
+        assert_eq!(parsed.quality, 70);
+        assert!(parsed.draft_mode);
+        assert!(parsed.chunked);
+        assert_eq!(parsed.chunk_size_bytes, 16384);
 
-    // Invalid format / quality / render_scale rejected cleanly
-    assert!(crate::headless::parse_screenshot_args(&json!({ "format": "bmp" })).is_err());
-    assert!(crate::headless::parse_screenshot_args(&json!({ "quality": 0 })).is_err());
-    assert!(crate::headless::parse_screenshot_args(&json!({ "quality": 101 })).is_err());
-    assert!(crate::headless::parse_screenshot_args(&json!({ "render_scale": 0.1 })).is_err());
-    assert!(crate::headless::parse_screenshot_args(&json!({ "render_scale": 2.0 })).is_err());
+        // Invalid format / quality / render_scale rejected cleanly
+        assert!(crate::headless::parse_screenshot_args(&json!({ "format": "bmp" })).is_err());
+        assert!(crate::headless::parse_screenshot_args(&json!({ "quality": 0 })).is_err());
+        assert!(crate::headless::parse_screenshot_args(&json!({ "quality": 101 })).is_err());
+        assert!(crate::headless::parse_screenshot_args(&json!({ "render_scale": 0.1 })).is_err());
+        assert!(crate::headless::parse_screenshot_args(&json!({ "render_scale": 2.0 })).is_err());
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -5,14 +5,18 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+gpu-render = ["dep:tessel-render", "dep:wgpu", "dep:pollster", "dep:gif"]
+
 [dependencies]
 base64.workspace = true
 getrandom.workspace = true
-gif.workspace = true
+gif = { workspace = true, optional = true }
 glam.workspace = true
-pollster.workspace = true
-tessel-render = { path = "../tessel-render" }
-wgpu.workspace = true
+pollster = { workspace = true, optional = true }
+tessel-render = { path = "../tessel-render", optional = true }
+wgpu = { workspace = true, optional = true }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
