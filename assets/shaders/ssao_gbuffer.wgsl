@@ -48,6 +48,16 @@ struct GbufferOut {
     @location(1) depth: vec4<f32>,
 };
 
+fn encode_depth_rgba8(depth: f32) -> vec4<f32> {
+    let bits = bitcast<u32>(clamp(depth, 0.0, 1.0));
+    return vec4<f32>(
+        f32(bits & 0xFFu),
+        f32((bits >> 8u) & 0xFFu),
+        f32((bits >> 16u) & 0xFFu),
+        f32((bits >> 24u) & 0xFFu),
+    ) / 255.0;
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> GbufferOut {
     let raw_len = length(in.view_normal);
@@ -58,5 +68,5 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> GbufferO
     );
     let eff_front = select(front_facing, !front_facing, in.det_negative > 0.5);
     let n = select(-raw_n, raw_n, eff_front);
-    return GbufferOut(vec4<f32>(n, 1.0), vec4<f32>(in.clip_pos.z, 0.0, 0.0, 1.0));
+    return GbufferOut(vec4<f32>(n, 1.0), encode_depth_rgba8(in.clip_pos.z));
 }

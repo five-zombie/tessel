@@ -15,10 +15,16 @@ const SSAO_BLUR_WGSL: &str = include_str!("../../../assets/shaders/ssao_blur.wgs
 const SSAO_UPSAMPLE_WGSL: &str = include_str!("../../../assets/shaders/ssao_upsample.wgsl");
 
 const SSAO_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// Companion `R32Float` color attachment mirroring `Depth32Float` so fragment shaders fetch
-/// exact 32-bit NDC depth via `texture_2d<f32>` + `textureLoad`, avoiding `naga` GLSL backend's
-/// unsupported `textureLoad` on `texture_depth_2d` (Linux OpenGL/GLES runners).
-const SSAO_DEPTH_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+/// Companion `Rgba8Unorm` color attachment packing exact IEEE-754 `f32` `Depth32Float` bits
+/// across 4 linear 8-bit channels (`4 bytes/px`), avoiding both `naga` GLSL backend's unsupported
+/// `textureLoad` on `texture_depth_2d` and non-renderable `R32Float` on Linux GLES/llvmpipe CI.
+const SSAO_DEPTH_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const SSAO_DEPTH_COLOR_CLEAR: wgpu::Color = wgpu::Color {
+    r: 0.0,
+    g: 0.0,
+    b: 128.0 / 255.0,
+    a: 63.0 / 255.0,
+};
 const SSAO_AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 const SSAO_KERNEL_LEN: usize = 32;
 const SSAO_NOISE_DIM: u32 = 4;
@@ -254,7 +260,7 @@ fn create_gbuffer_pipelines(
                     Some(wgpu::ColorTargetState {
                         format: SSAO_DEPTH_COLOR_FORMAT,
                         blend: None,
-                        write_mask: wgpu::ColorWrites::RED,
+                        write_mask: wgpu::ColorWrites::ALL,
                     }),
                 ],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -322,7 +328,7 @@ fn create_gbuffer_cutout_pipelines(
                     Some(wgpu::ColorTargetState {
                         format: SSAO_DEPTH_COLOR_FORMAT,
                         blend: None,
-                        write_mask: wgpu::ColorWrites::RED,
+                        write_mask: wgpu::ColorWrites::ALL,
                     }),
                 ],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -810,8 +816,8 @@ impl SsaoPass {
         &self.targets.depth_view
     }
 
-    /// Returns the single-sample `R32Float` prepass color depth view shared by SSAO, DoF, and Decals
-    /// (`texture_2d<f32>` + `textureLoad`, GLSL/OpenGL-compatible across all backends).
+    /// Returns the single-sample `Rgba8Unorm` prepass color depth view (bit-packed `f32` depth)
+    /// shared by SSAO, DoF, and Decals (100% renderable and GLSL/OpenGL-compatible across backends).
     pub fn depth_color_view(&self) -> &wgpu::TextureView {
         &self.targets.depth_color_view
     }
@@ -916,12 +922,7 @@ impl SsaoPass {
                     view: &self.targets.depth_color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 1.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(SSAO_DEPTH_COLOR_CLEAR),
                         store: wgpu::StoreOp::Store,
                     },
                 }),
@@ -1071,12 +1072,7 @@ impl SsaoPass {
                         view: &self.targets.depth_color_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 1.0,
-                                g: 0.0,
-                                b: 0.0,
-                                a: 1.0,
-                            }),
+                            load: wgpu::LoadOp::Clear(SSAO_DEPTH_COLOR_CLEAR),
                             store: wgpu::StoreOp::Store,
                         },
                     }),
@@ -1350,5 +1346,33 @@ mod tests {
         assert_eq!(std::mem::size_of::<SsaoGbufferUniform>(), 128);
         assert_eq!(std::mem::size_of::<SsaoUniform>(), 672);
         assert_eq!(std::mem::size_of::<SsaoBlurUniform>(), 96);
+    }
+
+    #[test]
+    fn ssao_depth_rgba8_pack_unpack_roundtrips_exact_f32_bits() {
+        let clear_bytes = [
+            (SSAO_DEPTH_COLOR_CLEAR.r * 255.0).round() as u32,
+            (SSAO_DEPTH_COLOR_CLEAR.g * 255.0).round() as u32,
+            (SSAO_DEPTH_COLOR_CLEAR.b * 255.0).round() as u32,
+            (SSAO_DEPTH_COLOR_CLEAR.a * 255.0).round() as u32,
+        ];
+        let clear_bits = clear_bytes[0]
+            | (clear_bytes[1] << 8)
+            | (clear_bytes[2] << 16)
+            | (clear_bytes[3] << 24);
+        assert_eq!(f32::from_bits(clear_bits), 1.0);
+
+        for &d in &[0.0_f32, 1e-6, 0.05, 0.25, 0.5, 0.875, 0.99999, 1.0] {
+            let bits = d.clamp(0.0, 1.0).to_bits();
+            let packed = [
+                (bits & 0xFF) as f32 / 255.0,
+                ((bits >> 8) & 0xFF) as f32 / 255.0,
+                ((bits >> 16) & 0xFF) as f32 / 255.0,
+                ((bits >> 24) & 0xFF) as f32 / 255.0,
+            ];
+            let b = packed.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u32);
+            let unpacked = f32::from_bits(b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24));
+            assert_eq!(unpacked.to_bits(), d.to_bits());
+        }
     }
 }

@@ -51,6 +51,12 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOut {
     return out;
 }
 
+fn decode_depth_rgba8(packed: vec4<f32>) -> f32 {
+    let b = vec4<u32>(round(clamp(packed, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+    let bits = b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u);
+    return bitcast<f32>(bits);
+}
+
 fn linearize_dof_depth(ndc_z: f32) -> f32 {
     let z_near = params.dof_clip.x;
     let z_far = params.dof_clip.y;
@@ -74,7 +80,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let dims_f = vec2<f32>(dims_u);
     let max_coord = vec2<i32>(dims_u) - vec2<i32>(1, 1);
     let center_px = clamp(vec2<i32>(in.uv * dims_f), vec2<i32>(0, 0), max_coord);
-    let center_ndc = textureLoad(depth_tex, center_px, 0).r;
+    let center_ndc = decode_depth_rgba8(textureLoad(depth_tex, center_px, 0));
     let center_depth = linearize_dof_depth(center_ndc);
     let center_coc = compute_dof_coc(center_depth);
     let center_rgb = max(textureSampleLevel(hdr_tex, linear_sampler, in.uv, 0.0).rgb, vec3<f32>(0.0));
@@ -92,7 +98,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     for (var i: u32 = 0u; i < 12u; i = i + 1u) {
         let tap_uv = clamp(in.uv + disk[i] * radius_px * inv_dims, vec2<f32>(0.0), vec2<f32>(1.0));
         let tap_px = clamp(vec2<i32>(tap_uv * dims_f), vec2<i32>(0, 0), max_coord);
-        let tap_ndc = textureLoad(depth_tex, tap_px, 0).r;
+        let tap_ndc = decode_depth_rgba8(textureLoad(depth_tex, tap_px, 0));
         let tap_depth = linearize_dof_depth(tap_ndc);
         let tap_coc = compute_dof_coc(tap_depth);
 

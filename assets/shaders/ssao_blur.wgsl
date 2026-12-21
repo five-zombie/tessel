@@ -36,6 +36,12 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOut {
     return out;
 }
 
+fn decode_depth_rgba8(packed: vec4<f32>) -> f32 {
+    let b = vec4<u32>(round(clamp(packed, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+    let bits = b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u);
+    return bitcast<f32>(bits);
+}
+
 fn reconstruct_view_z(uv: vec2<f32>, depth: f32) -> f32 {
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     let view_h = blur.inv_proj * ndc;
@@ -64,7 +70,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     let center_ao = textureLoad(ssao_tex, px, 0).r;
-    let center_depth = textureLoad(depth_tex, center_full_px, 0).r;
+    let center_depth = decode_depth_rgba8(textureLoad(depth_tex, center_full_px, 0));
     let center_uv = (vec2<f32>(center_full_px) + vec2<f32>(0.5)) * full_inv_dims;
     let center_z = reconstruct_view_z(center_uv, center_depth);
     let cn_len = length(center_n_sample.xyz);
@@ -106,7 +112,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         );
         let normal_w = pow(max(dot(center_n, sample_n), 0.0), normal_power);
 
-        let sample_depth = textureLoad(depth_tex, sample_full_px, 0).r;
+        let sample_depth = decode_depth_rgba8(textureLoad(depth_tex, sample_full_px, 0));
         let sample_uv = (vec2<f32>(sample_full_px) + vec2<f32>(0.5)) * full_inv_dims;
         let sample_z = reconstruct_view_z(sample_uv, sample_depth);
         let depth_w = exp(-abs(center_z - sample_z) / depth_sigma);

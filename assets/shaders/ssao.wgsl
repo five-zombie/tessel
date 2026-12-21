@@ -42,6 +42,12 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOut {
     return out;
 }
 
+fn decode_depth_rgba8(packed: vec4<f32>) -> f32 {
+    let b = vec4<u32>(round(clamp(packed, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+    let bits = b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u);
+    return bitcast<f32>(bits);
+}
+
 fn reconstruct_view_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     let view_h = ssao.inv_proj * ndc;
@@ -66,7 +72,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
 
-    let depth = textureLoad(depth_tex, px, 0).r;
+    let depth = decode_depth_rgba8(textureLoad(depth_tex, px, 0));
     if (depth >= 0.99999) {
         return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
@@ -120,7 +126,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             vec2<i32>(0),
             full_dims - vec2<i32>(1),
         );
-        let sampled_depth = textureLoad(depth_tex, sample_px, 0).r;
+        let sampled_depth = decode_depth_rgba8(textureLoad(depth_tex, sample_px, 0));
         if (sampled_depth >= 0.99999) {
             continue;
         }
