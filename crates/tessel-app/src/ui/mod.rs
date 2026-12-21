@@ -994,12 +994,13 @@ pub fn show_ux4_dialogs(ctx: &egui::Context, scene: &mut SceneState, history: &m
 }
 
 /// Executes a `Command` through `HistoryStack`, surfacing any error to the UI banner.
-pub fn exec_history(
+/// Returns `true` if the command succeeded.
+pub fn exec_history_ok(
     ctx: &egui::Context,
     history: &mut HistoryStack,
     scene: &mut SceneState,
     command: Command,
-) {
+) -> bool {
     if let Err(err) = history.execute(scene, command) {
         if let tessel_core::CoreError::PolycountGuardExceeded {
             operation, reason, ..
@@ -1012,7 +1013,20 @@ pub fn exec_history(
             );
         }
         push_ui_error(ctx, err);
+        false
+    } else {
+        true
     }
+}
+
+/// Executes a `Command` through `HistoryStack`, surfacing any error to the UI banner.
+pub fn exec_history(
+    ctx: &egui::Context,
+    history: &mut HistoryStack,
+    scene: &mut SceneState,
+    command: Command,
+) {
+    let _ = exec_history_ok(ctx, history, scene, command);
 }
 
 /// Undoes the last command in `HistoryStack`, surfacing any error to the UI banner.

@@ -145,7 +145,7 @@ pub(super) fn execute(
             }))
         }
         "pixel_add_layer" => {
-            let node_id = resolve_pixel_node(args, scene, history)?;
+            let node_id = resolve_pixel_node(args, scene, history, target_group)?;
             let (frame_count, active_frame) = {
                 let canvas = scene
                     .pixel_canvases
@@ -183,7 +183,7 @@ pub(super) fn execute(
         }
         "pixel_draw" => {
             const MAX_PIXEL_EDITS: usize = 16_384;
-            let node_id = resolve_pixel_node(args, scene, history)?;
+            let node_id = resolve_pixel_node(args, scene, history, target_group)?;
             let canvas = scene
                 .pixel_canvases
                 .get(&node_id)
@@ -679,7 +679,7 @@ pub(super) fn execute(
             }))
         }
         "pixel_draw_line" => {
-            let node_id = resolve_pixel_node(args, scene, history)?;
+            let node_id = resolve_pixel_node(args, scene, history, target_group)?;
             let canvas = scene
                 .pixel_canvases
                 .get(&node_id)
@@ -746,7 +746,7 @@ pub(super) fn execute(
             }))
         }
         "pixel_draw_rect" => {
-            let node_id = resolve_pixel_node(args, scene, history)?;
+            let node_id = resolve_pixel_node(args, scene, history, target_group)?;
             let canvas = scene
                 .pixel_canvases
                 .get(&node_id)
@@ -841,7 +841,7 @@ pub(super) fn execute(
         }
         "pixel_draw_circle" | "pixel_draw_ellipse" => {
             const MAX_ELLIPSE_PIXEL_EDITS: usize = 16_384;
-            let node_id = resolve_pixel_node(args, scene, history)?;
+            let node_id = resolve_pixel_node(args, scene, history, target_group)?;
             let canvas = scene
                 .pixel_canvases
                 .get(&node_id)
@@ -1041,7 +1041,7 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "new_node_id": scene.selected_node.map(|n| n.0) }))
         }
         "pixel_add_frame" => {
-            let node_id = resolve_pixel_node(args, scene, history)?;
+            let node_id = resolve_pixel_node(args, scene, history, target_group)?;
             history.execute(scene, Command::AddPixelFrame { node_id })?;
             let canvas = scene
                 .pixel_canvases
@@ -1225,11 +1225,21 @@ pub(super) fn execute(
                 .pixel_canvases
                 .get(&node_id)
                 .ok_or_else(|| AiError::InvalidArguments("pixel canvas not found".into()))?;
-            let only_frame = match args.get("frame").and_then(Value::as_u64) {
-                Some(raw) => Some(
-                    usize::try_from(raw)
-                        .map_err(|_| AiError::InvalidArguments("frame overflow".into()))?,
-                ),
+            let only_frame = match args.get("frame").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let raw = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'frame' must be a non-negative integer".into())
+                    })?;
+                    let idx = usize::try_from(raw)
+                        .map_err(|_| AiError::InvalidArguments("frame overflow".into()))?;
+                    if idx >= canvas.frames.len() {
+                        return Err(AiError::InvalidArguments(format!(
+                            "pixel frame {idx} out of range (0..{})",
+                            canvas.frames.len()
+                        )));
+                    }
+                    Some(idx)
+                }
                 None => None,
             };
             let only_layer_id = match args.get("layer_id").filter(|v| !v.is_null()) {
@@ -1309,6 +1319,8 @@ pub(super) fn execute(
                 (0, 0, 0, 0)
             };
             let mut frames = Vec::with_capacity(canvas.frames.len());
+            let mut total_emitted_pixels: usize = 0;
+            let mut any_pixels_truncated = false;
             for (idx, frame) in canvas.frames.iter().enumerate() {
                 if only_frame.is_some_and(|f| f != idx) {
                     continue;
@@ -1325,10 +1337,12 @@ pub(super) fn execute(
                         'scan: for y in y0..=y1 {
                             for x in x0..=x1 {
                                 if let Some(col) = layer.get(PixelCoord::new(x, y)) {
-                                    if sparse.len() >= limit {
+                                    if total_emitted_pixels >= limit {
                                         truncated = true;
+                                        any_pixels_truncated = true;
                                         break 'scan;
                                     }
+                                    total_emitted_pixels += 1;
                                     sparse.push(json!({
                                         "x": x,
                                         "y": y,
@@ -1350,7 +1364,13 @@ pub(super) fn execute(
                     }
                     out_layers
                 } else {
-                    pixel_frame_summary(frame)
+                    let mut summary = pixel_frame_summary(frame);
+                    if let Some(lid) = only_layer_id {
+                        summary.retain(|l| {
+                            l.get("id").and_then(Value::as_u64) == Some(u64::from(lid.0))
+                        });
+                    }
+                    summary
                 };
                 frames.push(json!({
                     "index": idx,
@@ -1370,6 +1390,7 @@ pub(super) fn execute(
                 "onion_skin_settings": canvas.onion_skin_settings,
                 "active_frame": canvas.active_frame,
                 "frame_count": canvas.frames.len(),
+                "pixels_truncated": any_pixels_truncated,
                 "frames": frames,
             });
             if include_pixels {

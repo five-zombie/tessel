@@ -45,6 +45,9 @@ pub struct CameraBookmark {
     pub distance: f32,
 }
 
+/// Maximum number of 3D viewport reference image planes allowed per scene (`DP-01`).
+pub const MAX_REFERENCE_IMAGE_PLANES: usize = 16;
+
 /// 3D viewport reference image plane for 2D->3D authoring (`E7`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReferenceImagePlane {
@@ -1781,22 +1784,10 @@ impl SceneState {
                     }
                 }
                 AppMode::Pixel => {
-                    if self
-                        .render_refs
-                        .values()
-                        .any(|e| e.type_file == GroupTypeFile::Pixel)
-                    {
-                        return GroupTypeFile::Pixel;
-                    }
+                    return GroupTypeFile::Pixel;
                 }
                 AppMode::Voxel => {
-                    if self
-                        .render_refs
-                        .values()
-                        .any(|e| e.type_file == GroupTypeFile::Voxel)
-                    {
-                        return GroupTypeFile::Voxel;
-                    }
+                    return GroupTypeFile::Voxel;
                 }
             }
             if let Some(highest) = self.render_refs.values().map(|e| e.type_file).max() {
@@ -2317,6 +2308,9 @@ impl SceneState {
     /// Steps the active frame of a `PixelCanvas` during live timeline playback without recording
     /// an undo entry (`PX2`). Returns `true` when the active frame changed and viewport needs repaint.
     pub fn set_pixel_playback_frame(&mut self, node_id: NodeId, frame: usize) -> bool {
+        if self.view_renderer.active {
+            return false;
+        }
         let Some(canvas) = self.pixel_canvases.get_mut(&node_id) else {
             return false;
         };
@@ -2326,7 +2320,7 @@ impl SceneState {
         canvas.active_frame = frame;
         canvas.mark_full_dirty();
         self.bump_geometry_gen();
-        self.mark_command_revision();
+        self.dirty_viewport = true;
         true
     }
 
@@ -3010,5 +3004,62 @@ mod tests {
         assert!(!scene.is_mesh_edit_active());
         scene.preview_mesh_vertices(nid, &shifted);
         assert!((scene.lowpoly_meshes[&nid].vertices[0].y - orig_verts[0].y).abs() < 1e-5);
+    }
+
+    #[test]
+    fn px01_set_pixel_playback_frame_respects_view_renderer_and_preserves_revision() {
+        let mut scene = SceneState::new();
+        let mut history = crate::HistoryStack::new();
+        history
+            .execute(
+                &mut scene,
+                crate::Command::CreatePixelCanvas {
+                    name: "AnimSprite".into(),
+                    width: 8,
+                    height: 8,
+                },
+            )
+            .unwrap();
+        let nid = scene.selected_node.unwrap();
+        history
+            .execute(&mut scene, crate::Command::AddPixelFrame { node_id: nid })
+            .unwrap();
+        assert_eq!(scene.pixel_canvases[&nid].frames.len(), 2);
+
+        // Live playback step must not bump command revision, must dirty viewport & bump geometry_gen.
+        scene.dirty_viewport = false;
+        let rev_before = scene.revision;
+        let geom_before = scene.geometry_gen();
+        assert!(scene.set_pixel_playback_frame(nid, 0));
+        assert_eq!(scene.pixel_canvases[&nid].active_frame, 0);
+        assert_eq!(scene.revision, rev_before);
+        assert!(scene.geometry_gen() > geom_before);
+        assert!(scene.dirty_viewport);
+
+        // View Renderer read-only lock must block playback frame stepping.
+        scene.view_renderer.active = true;
+        scene.dirty_viewport = false;
+        assert!(!scene.set_pixel_playback_frame(nid, 1));
+        assert_eq!(scene.pixel_canvases[&nid].active_frame, 0);
+        assert!(!scene.dirty_viewport);
+    }
+
+    #[test]
+    fn te08_active_type_file_respects_voxel_and_pixel_modes_without_selection() {
+        let mut scene = SceneState::new();
+        let gp = GroupPath::new("group-scenes/main/props").unwrap();
+        scene
+            .render_refs
+            .insert(gp.clone(), RenderRefEntry::new(gp, GroupTypeFile::MidPoly));
+        scene.selected_node = None;
+
+        scene.active_mode = AppMode::Voxel;
+        assert_eq!(scene.active_type_file(), GroupTypeFile::Voxel);
+
+        scene.active_mode = AppMode::Pixel;
+        assert_eq!(scene.active_type_file(), GroupTypeFile::Pixel);
+
+        scene.active_mode = AppMode::LowPoly;
+        assert_eq!(scene.active_type_file(), GroupTypeFile::MidPoly);
     }
 }

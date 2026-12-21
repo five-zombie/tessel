@@ -435,6 +435,20 @@ pub(super) fn project_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "camera_snap",
+            "description": "Snap the live viewport camera pose to the scene/showcase camera (from='scene', default) or snap the scene camera to the viewport camera (from='viewport') in one call. Requires the live GUI viewport; unavailable headless.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": {
+                        "type": "string",
+                        "enum": ["scene", "viewport"],
+                        "description": "Source camera to copy pose from: 'scene' (default, snaps viewport to scene camera) or 'viewport' (snaps scene camera to viewport)"
+                    }
+                }
+            }
+        }),
+        json!({
             "name": "viewport_set_preview",
             "description": "Toggle clean Render Preview mode (hides wireframe overlay and editor gizmos in the live GUI viewport and tessel://viewport/preview). Requires the live GUI viewport.",
             "inputSchema": {
@@ -447,7 +461,7 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "viewport_screenshot",
-            "description": "Capture the current scene as PNG, JPEG, or WebP (lossy VP8 for quality 1..=99, lossless VP8L for quality=100). In Live GUI mode with no camera override, mirrors the active viewport camera asynchronously offscreen so the UI thread stays non-blocking; offscreen renders support automatic 0.5x draft fallback on readback timeout, draft_mode, render_scale, bookmark_name, and chunked transfer (chunked=true + viewport_screenshot_read_chunk).",
+            "description": "Capture the current scene as PNG, JPEG, or WebP (lossy VP8 for quality 1..=99, lossless VP8L for quality=100). When chunked=false (default), returns two MCP content blocks: content[0].text is plain non-JSON summary text (e.g. 'viewport 640x480 sRGB PNG', NOT JSON) paired with an 'image' content block (base64 data + mimeType). In Live GUI mode with no camera override, mirrors the active viewport camera asynchronously offscreen so the UI thread stays non-blocking; offscreen renders support automatic 0.5x draft fallback on readback timeout, draft_mode, render_scale, bookmark_name, and chunked transfer (chunked=true returns JSON job_id for viewport_screenshot_read_chunk).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

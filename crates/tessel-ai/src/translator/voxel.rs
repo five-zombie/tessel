@@ -222,8 +222,7 @@ pub(super) fn execute(
                 }
             }
             let palette_applied = palette_cmds.len();
-            super::guards::execute_node_creation(
-                history,
+            let import_cmd = super::guards::wrap_node_creation_command(
                 scene,
                 Command::ImportVoxelVolume {
                     name: name.clone(),
@@ -232,12 +231,17 @@ pub(super) fn execute(
                 target_group,
                 None,
             )?;
+            if palette_cmds.is_empty() {
+                history.execute(scene, import_cmd)?;
+            } else {
+                let mut tx_cmds = Vec::with_capacity(1 + palette_cmds.len());
+                tx_cmds.push(import_cmd);
+                tx_cmds.extend(palette_cmds);
+                history.execute(scene, Command::Transaction(tx_cmds))?;
+            }
             let node_id = scene
                 .selected_node
                 .ok_or_else(|| AiError::InvalidArguments("failed to create voxel volume".into()))?;
-            if !palette_cmds.is_empty() {
-                history.execute(scene, Command::Transaction(palette_cmds))?;
-            }
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
@@ -427,8 +431,19 @@ pub(super) fn execute(
             let color = parse_opt_palette_index(args, Some(4))?;
             let hollow = args.get("hollow").and_then(Value::as_bool).unwrap_or(false);
             let sym = parse_symmetry_3d(args)?;
-            let base_edits =
-                voxel_ops::cylinder_fill_edits(center, axis, radius, height, color, hollow);
+            let base_edits = tessel_core::try_cylinder_fill_edits(
+                center,
+                axis,
+                radius,
+                height,
+                color,
+                hollow,
+                MAX_BATCH_VOXELS,
+            )
+            .map_err(|err| match err {
+                tessel_core::CoreError::OutOfBounds => AiError::BatchLimitExceeded,
+                other => AiError::Core(other),
+            })?;
             let edits = expand_and_validate_voxel_edits(base_edits, sym)?;
             let node_id = resolve_voxel_node(args, scene, history)?;
             let modified = edits.len();
@@ -444,6 +459,9 @@ pub(super) fn execute(
                 "total_voxels": total
             }))
         }
+        "voxel_fill_cone" => execute_voxel_fill_cone(args, scene, history),
+        "voxel_crop" => execute_voxel_crop(args, scene, history),
+        "voxel_boolean" => execute_voxel_boolean(args, scene, history),
         "voxel_draw_line" => {
             let start = parse_ivec3(args, "start")?;
             let end = parse_ivec3(args, "end")?;
@@ -853,18 +871,8 @@ pub(super) fn execute(
                         .ok_or_else(|| {
                             AiError::InvalidArguments("region missing valid 'bone_id'".into())
                         })?;
-                    let min = parse_ivec3(
-                        item.get("min").ok_or_else(|| {
-                            AiError::InvalidArguments("region missing 'min'".into())
-                        })?,
-                        "region.min",
-                    )?;
-                    let max = parse_ivec3(
-                        item.get("max").ok_or_else(|| {
-                            AiError::InvalidArguments("region missing 'max'".into())
-                        })?,
-                        "region.max",
-                    )?;
+                    let min = parse_ivec3(item, "min")?;
+                    let max = parse_ivec3(item, "max")?;
                     regions.push(tessel_core::VoxelBoneRegion {
                         bone_id: bid,
                         min,
@@ -988,6 +996,235 @@ pub(super) fn execute(
     }
 }
 
+fn execute_voxel_fill_cone(
+    args: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+) -> Result<Value, AiError> {
+    let base_center = parse_ivec3(args, "base_center")?;
+    let axis = parse_voxel_axis(args, false)?;
+    let base_radius = args
+        .get("base_radius")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| AiError::InvalidArguments("missing numeric 'base_radius'".into()))?
+        as f32;
+    if !base_radius.is_finite() || !(0.0..=128.0).contains(&base_radius) {
+        return Err(AiError::InvalidArguments(
+            "'base_radius' must be finite and in 0.0..=128.0".into(),
+        ));
+    }
+    let top_radius = args
+        .get("top_radius")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| AiError::InvalidArguments("missing numeric 'top_radius'".into()))?
+        as f32;
+    if !top_radius.is_finite() || !(0.0..=128.0).contains(&top_radius) {
+        return Err(AiError::InvalidArguments(
+            "'top_radius' must be finite and in 0.0..=128.0".into(),
+        ));
+    }
+    if base_radius <= 0.0 && top_radius <= 0.0 {
+        return Err(AiError::InvalidArguments(
+            "at least one of 'base_radius' or 'top_radius' must be > 0.0".into(),
+        ));
+    }
+    let height_raw = args
+        .get("height")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| AiError::InvalidArguments("missing integer 'height'".into()))?;
+    if !(1..=256).contains(&height_raw) {
+        return Err(AiError::InvalidArguments(
+            "'height' must be in 1..=256".into(),
+        ));
+    }
+    let height = height_raw as i32;
+    let color = if args.get("palette_index").is_some() {
+        parse_opt_palette_field(args, "palette_index", Some(4))?
+    } else {
+        parse_opt_palette_field(args, "color", Some(4))?
+    };
+    let hollow = parse_opt_bool_default(args, "hollow", false)?;
+    let sym = parse_symmetry_3d(args)?;
+
+    let edits = tessel_core::cone_fill_edits(
+        base_center,
+        axis,
+        base_radius,
+        top_radius,
+        height,
+        color,
+        hollow,
+        sym,
+        MAX_BATCH_VOXELS,
+    )?;
+
+    let node_id = match args.get("node_id") {
+        None | Some(Value::Null) => resolve_voxel_node(args, scene, history)?,
+        Some(_) => find_voxel_node_strict(args, "node_id", scene, false)?,
+    };
+    let modified = edits.len();
+    if !edits.is_empty() {
+        history.execute(scene, Command::SetVoxels { node_id, edits })?;
+    }
+    let total = scene
+        .voxel_volumes
+        .get(&node_id)
+        .map_or(0, |v| v.voxel_count());
+    Ok(json!({
+        "ok": true,
+        "node_id": node_id.0,
+        "axis": axis.as_str(),
+        "voxels_modified": modified,
+        "total_voxels": total
+    }))
+}
+
+fn execute_voxel_crop(
+    args: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+) -> Result<Value, AiError> {
+    let node_id = find_voxel_node_strict(args, "node_id", scene, true)?;
+    let min = parse_ivec3(args, "min")?;
+    let max = parse_ivec3(args, "max")?;
+    let edits = {
+        let vol = scene
+            .voxel_volumes
+            .get(&node_id)
+            .ok_or_else(|| AiError::InvalidArguments("voxel volume not found".into()))?;
+        tessel_core::try_crop_volume_edits(vol, min, max, MAX_BATCH_VOXELS).map_err(
+            |err| match err {
+                tessel_core::CoreError::OutOfBounds => AiError::BatchLimitExceeded,
+                other => AiError::Core(other),
+            },
+        )?
+    };
+    let erased = edits.len();
+    if !edits.is_empty() {
+        history.execute(scene, Command::SetVoxels { node_id, edits })?;
+    }
+    let total = scene
+        .voxel_volumes
+        .get(&node_id)
+        .map_or(0, |v| v.voxel_count());
+    Ok(json!({
+        "ok": true,
+        "node_id": node_id.0,
+        "voxels_erased": erased,
+        "truncated": false,
+        "total_voxels": total
+    }))
+}
+
+fn execute_voxel_boolean(
+    args: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+) -> Result<Value, AiError> {
+    let node_id = find_voxel_node_strict(args, "node_id", scene, true)?;
+    let operand_node_id = find_voxel_node_strict(args, "operand_node_id", scene, false)?;
+    let raw_op = args.get("op").and_then(Value::as_str).ok_or_else(|| {
+        AiError::InvalidArguments(
+            "missing string 'op'; expected 'union', 'subtract', or 'intersect'".into(),
+        )
+    })?;
+    let norm_op = normalize_strict_enum_str(raw_op, "op")?;
+    let op = tessel_core::VoxelBooleanOp::parse(&norm_op).ok_or_else(|| {
+        AiError::InvalidArguments(format!(
+            "unsupported boolean op '{raw_op}'; expected 'union', 'subtract', or 'intersect'"
+        ))
+    })?;
+    let offset = if args.get("offset").is_some_and(|v| !v.is_null()) {
+        parse_ivec3(args, "offset")?
+    } else {
+        VoxelCoord::new(0, 0, 0)
+    };
+    let edits = {
+        let target = scene.voxel_volumes.get(&node_id).ok_or_else(|| {
+            AiError::InvalidArguments(format!(
+                "voxel volume node {} ('node_id') not found",
+                node_id.0
+            ))
+        })?;
+        let operand = scene.voxel_volumes.get(&operand_node_id).ok_or_else(|| {
+            AiError::InvalidArguments(format!(
+                "voxel volume node {} ('operand_node_id') not found",
+                operand_node_id.0
+            ))
+        })?;
+        tessel_core::voxel_boolean_edits(target, operand, op, offset, MAX_BATCH_VOXELS)?
+    };
+    let modified = edits.len();
+    if !edits.is_empty() {
+        history.execute(scene, Command::SetVoxels { node_id, edits })?;
+    }
+    let total = scene
+        .voxel_volumes
+        .get(&node_id)
+        .map_or(0, |v| v.voxel_count());
+    Ok(json!({
+        "ok": true,
+        "node_id": node_id.0,
+        "operand_node_id": operand_node_id.0,
+        "op": op.as_str(),
+        "offset": [offset.x, offset.y, offset.z],
+        "voxels_modified": modified,
+        "total_voxels": total
+    }))
+}
+
+fn find_voxel_node_strict(
+    args: &Value,
+    field: &str,
+    scene: &SceneState,
+    allow_active_fallback: bool,
+) -> Result<NodeId, AiError> {
+    match args.get(field) {
+        None | Some(Value::Null) if allow_active_fallback => scene
+            .active_voxel_node()
+            .ok_or_else(|| AiError::InvalidArguments("no voxel volume node in scene".into())),
+        None | Some(Value::Null) => Err(AiError::InvalidArguments(format!(
+            "missing integer '{field}'"
+        ))),
+        Some(v) => {
+            let raw_id = v.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+                AiError::InvalidArguments(format!("'{field}' must be an integer >= 1"))
+            })?;
+            let id = NodeId(raw_id);
+            if scene.voxel_volumes.contains_key(&id) {
+                Ok(id)
+            } else {
+                Err(AiError::InvalidArguments(format!(
+                    "voxel volume node {} ('{field}') not found or is not a VoxelVolume",
+                    id.0
+                )))
+            }
+        }
+    }
+}
+
+fn parse_opt_palette_field(
+    args: &Value,
+    field: &str,
+    default_if_missing: Option<u8>,
+) -> Result<Option<PaletteIndex>, AiError> {
+    match args.get(field) {
+        Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                AiError::InvalidArguments(format!("'{field}' must be an integer 1..=255 or null"))
+            })?;
+            let byte = u8::try_from(raw)
+                .map_err(|_| AiError::InvalidArguments(format!("'{field}' must be 1..=255")))?;
+            Ok(Some(PaletteIndex::new(byte)?))
+        }
+        None => match default_if_missing {
+            Some(d) => Ok(Some(PaletteIndex::new(d)?)),
+            None => Ok(None),
+        },
+    }
+}
+
 fn parse_voxel_axis(args: &Value, required: bool) -> Result<tessel_core::VoxelAxis, AiError> {
     match args.get("axis").filter(|v| !v.is_null()) {
         None if !required => Ok(tessel_core::VoxelAxis::Y),
@@ -998,7 +1235,8 @@ fn parse_voxel_axis(args: &Value, required: bool) -> Result<tessel_core::VoxelAx
             let s = v.as_str().ok_or_else(|| {
                 AiError::InvalidArguments("'axis' must be a string ('x'|'y'|'z')".into())
             })?;
-            tessel_core::VoxelAxis::parse(s).ok_or_else(|| {
+            let norm = normalize_strict_enum_str(s, "axis")?;
+            tessel_core::VoxelAxis::parse(&norm).ok_or_else(|| {
                 AiError::InvalidArguments(format!(
                     "unsupported axis '{s}'; expected 'x', 'y', or 'z'"
                 ))

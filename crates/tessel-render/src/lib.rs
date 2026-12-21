@@ -12,6 +12,7 @@ pub(crate) mod mipmap;
 pub mod overlay_pass;
 pub mod pixel_pass;
 pub mod post_process_pass;
+pub mod reference_plane;
 pub mod reflection_pass;
 pub(crate) mod shaders;
 pub mod shadow_pass;
@@ -43,6 +44,11 @@ pub use overlay_pass::{
     WalkthroughCapsuleOverlay, GIZMO_AXIS_LEN,
 };
 pub use pixel_pass::PixelCamera2D;
+pub use reference_plane::{
+    build_reference_plane_quad, load_reference_image_rgba, DecodedReferenceImage,
+    RefPlaneLoadError, ReferencePlanePass, ReferencePlaneVertex, MAX_REF_PLANES,
+    MAX_REF_PLANE_BYTES, MAX_REF_PLANE_DIM,
+};
 pub use reflection_pass::{
     compute_arbitrary_planar_reflection_matrix, compute_planar_reflection_matrix,
 };

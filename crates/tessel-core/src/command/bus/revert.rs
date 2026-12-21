@@ -367,6 +367,13 @@ impl UndoDelta {
                 for prev in previous_voxels.iter().rev() {
                     volume.set(prev.coord, prev.color);
                 }
+                if let Some(fb) = scene.voxel_flipbooks.get_mut(node_id) {
+                    if let Some(active_frame) = fb.frames.get_mut(fb.active_frame) {
+                        for prev in previous_voxels.iter().rev() {
+                            active_frame.volume.set(prev.coord, prev.color);
+                        }
+                    }
+                }
             }
             Self::RestoreLowPolyMesh {
                 node_id,
@@ -685,6 +692,7 @@ impl UndoDelta {
                 created_nodes,
                 previous_selection,
                 previous_bindings,
+                previous_render_ref_members,
             } => {
                 for &cid in created_nodes.iter().rev() {
                     if let Some(rig) = scene.character_rig.as_mut() {
@@ -699,6 +707,13 @@ impl UndoDelta {
                 }
                 if let Some(rig) = scene.character_rig.as_mut() {
                     rig.bindings = previous_bindings.clone();
+                }
+                if let Some((gp, prev_members)) = previous_render_ref_members {
+                    if let Some(entry) = scene.render_refs.get_mut(gp) {
+                        entry.member_node_ids = prev_members.clone();
+                        entry.dirty = true;
+                    }
+                    let _ = scene.recompute_render_ref_bounds(gp);
                 }
                 scene.selected_node = *previous_selection;
             }

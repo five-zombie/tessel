@@ -428,7 +428,10 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             name,
         } => {
             let trimmed = name.trim();
-            if trimmed.is_empty() || trimmed.len() > 64 {
+            if trimmed.is_empty()
+                || trimmed.chars().count() > 64
+                || trimmed.chars().any(char::is_control)
+            {
                 return Err(CoreError::OutOfBounds);
             }
             let canvas = scene
@@ -510,12 +513,14 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
             let previous = Box::new(frame_ref.clone());
             let upper = frame_ref.layers.remove(idx);
-            let lower = &mut frame_ref.layers[idx - 1];
-            for y in 0..h {
-                for x in 0..w {
-                    let coord = crate::pixel::PixelCoord::new(x, y);
-                    if let Some(color) = upper.get(coord) {
-                        let _ = lower.set(coord, Some(color));
+            if upper.visible {
+                let lower = &mut frame_ref.layers[idx - 1];
+                for y in 0..h {
+                    for x in 0..w {
+                        let coord = crate::pixel::PixelCoord::new(x, y);
+                        if let Some(color) = upper.get(coord) {
+                            let _ = lower.set(coord, Some(color));
+                        }
                     }
                 }
             }

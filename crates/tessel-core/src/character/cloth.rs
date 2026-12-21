@@ -11,7 +11,7 @@ use super::bone::Bone;
 use super::constraints::safe_quat_normalize;
 use super::ik::solve_chain_ik;
 use super::nano::{BoneId, Keyframe, KeyframeInterpolation};
-use super::rig::CharacterRig;
+use super::rig::{CharacterRig, MAX_RIG_CLIPS};
 
 /// Specification for generating an `M × N` multi-chain cloth bone grid.
 /// Each column `0..cols` forms a skeletal chain from row `0` (pinned root) to `rows - 1` (free tip).
@@ -287,7 +287,6 @@ pub fn bake_cloth_grid_animation(
     columns: &[Vec<BoneId>],
     params: &ClothWindParams,
 ) -> Result<usize, CoreError> {
-    const MAX_RIG_CLIPS: usize = 256;
     if columns.is_empty() {
         return Err(CoreError::OutOfBounds);
     }

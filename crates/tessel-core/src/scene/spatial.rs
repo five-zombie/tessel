@@ -942,66 +942,14 @@ fn ray_aabb_hit_with_normal(
     bmax: Vec3,
     max_t: f32,
 ) -> Option<(f32, Vec3)> {
-    let mut tmin = 0.0_f32;
-    let mut tmax = max_t;
-    let mut hit_axis = 0usize;
-    let mut hit_sign = -1.0_f32;
-    let mut exit_axis = 0usize;
-    let mut exit_sign = 1.0_f32;
-
-    for axis in 0..3 {
-        let d = dir[axis];
-        if d.abs() <= 1e-12 {
-            if origin[axis] < bmin[axis] || origin[axis] > bmax[axis] {
-                return None;
-            }
-            continue;
-        }
-        let inv = 1.0 / d;
-        let (t0, t1, enter_s, exit_s) = if inv >= 0.0 {
-            (
-                (bmin[axis] - origin[axis]) * inv,
-                (bmax[axis] - origin[axis]) * inv,
-                -1.0,
-                1.0,
-            )
-        } else {
-            (
-                (bmax[axis] - origin[axis]) * inv,
-                (bmin[axis] - origin[axis]) * inv,
-                1.0,
-                -1.0,
-            )
-        };
-        if t0 > tmin {
-            tmin = t0;
-            hit_axis = axis;
-            hit_sign = enter_s;
-        }
-        if t1 < tmax {
-            tmax = t1;
-            exit_axis = axis;
-            exit_sign = exit_s;
-        }
-        if tmax < tmin {
-            return None;
-        }
-    }
-    if tmax < 0.0 || tmin > max_t {
-        return None;
-    }
-    if tmin > 1e-5 {
-        let mut normal = Vec3::ZERO;
-        normal[hit_axis] = hit_sign;
-        Some((tmin, normal))
-    } else if tmax > 1e-5 && tmax <= max_t {
-        // Ray started inside the voxel: report exit face consistently with MeshBvh.
-        let mut normal = Vec3::ZERO;
-        normal[exit_axis] = -exit_sign;
-        Some((tmax, normal))
-    } else {
-        None
-    }
+    crate::math::ray_aabb(
+        crate::math::Ray3 { origin, dir },
+        &crate::math::Aabb3 {
+            min: bmin,
+            max: bmax,
+        },
+        max_t,
+    )
 }
 
 #[cfg(test)]

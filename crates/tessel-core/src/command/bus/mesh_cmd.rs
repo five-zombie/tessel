@@ -51,6 +51,46 @@ fn ensure_node_allows_morph_targets(scene: &SceneState, node_id: NodeId) -> Resu
     Ok(())
 }
 
+fn ensure_mesh_within_poly_tier(
+    tier: crate::scene::GroupTypeFile,
+    group_path: &str,
+    operation: &str,
+    mesh: &LowPolyMesh,
+) -> Result<(), CoreError> {
+    let limit = tier.max_triangles_per_mesh();
+    if limit == 0 {
+        return Ok(());
+    }
+    let tri_count = mesh.triangle_count();
+    if tri_count > limit {
+        return Err(CoreError::PolycountGuardExceeded {
+            operation: operation.to_string(),
+            estimated: tri_count as u64,
+            limit: limit as u64,
+            reason: format!(
+                "result has {} triangles, exceeding '{}' group '{}' limit of {} triangles",
+                tri_count,
+                tier.as_str(),
+                group_path,
+                limit
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_node_mesh_within_poly_tier(
+    scene: &SceneState,
+    node_id: NodeId,
+    operation: &str,
+    mesh: &LowPolyMesh,
+) -> Result<(), CoreError> {
+    if let Some((group_path, tier)) = owning_poly_tier(scene, node_id) {
+        ensure_mesh_within_poly_tier(tier, &group_path, operation, mesh)?;
+    }
+    Ok(())
+}
+
 pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, CoreError> {
     let delta = match cmd {
         Command::CreatePrimitiveMesh {
@@ -148,6 +188,16 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
         }
         Command::ImportLowPolyMesh { name, mesh } => {
+            if let Some(tier) = scene.standalone_asset_type_file_lock() {
+                if tier.is_poly() {
+                    ensure_mesh_within_poly_tier(
+                        tier,
+                        crate::scene::SINGLE_ASSET_GROUP_PATH,
+                        "import_lowpoly_mesh",
+                        mesh,
+                    )?;
+                }
+            }
             let (id, previous_selection) = insert_validated_scene_node(
                 scene,
                 name,
@@ -222,6 +272,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::inset_face(&current, *face_id, *factor)?;
+            ensure_node_mesh_within_poly_tier(scene, *node_id, "inset_mesh_face", &next)?;
             scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
@@ -241,6 +292,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .clone();
             let (next, _) =
                 mesh_ops::inset_faces_with_mirror_x(&current, face_ids, *factor, *mirror_x)?;
+            ensure_node_mesh_within_poly_tier(scene, *node_id, "inset_mesh_faces", &next)?;
             scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
@@ -349,6 +401,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::mirror_mesh(&current, *axis, *merge_original)?;
+            if *merge_original {
+                ensure_node_mesh_within_poly_tier(scene, *node_id, "mirror_lowpoly_mesh", &next)?;
+            }
             scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
@@ -512,6 +567,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 parts.push((m, *w));
             }
             let merged = mesh_ops::join_meshes(&parts, target_inv)?;
+            ensure_node_mesh_within_poly_tier(
+                scene,
+                *target_node_id,
+                "join_lowpoly_meshes",
+                &merged,
+            )?;
             scene
                 .lowpoly_meshes
                 .insert(*target_node_id, Arc::new(merged));
@@ -1926,6 +1987,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             floor_y,
             bake_as_morph,
         } => {
+            if bake_as_morph.is_some() {
+                ensure_node_allows_morph_targets(scene, *node_id)?;
+            }
             let current = scene
                 .lowpoly_meshes
                 .get(node_id)
@@ -2096,6 +2160,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let mut evaluated = crate::mesh::evaluate_modifier_stack(&current, &current.modifiers);
+            ensure_node_mesh_within_poly_tier(scene, *node_id, "apply_mesh_modifiers", &evaluated)?;
             evaluated.modifiers.clear();
             evaluated.mark_dirty();
             scene.lowpoly_meshes.insert(*node_id, Arc::new(evaluated));
@@ -2137,6 +2202,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let res = mesh_ops::loop_cut_mesh(&current, params)?;
+            ensure_node_mesh_within_poly_tier(scene, *node_id, "loop_cut_mesh", &res.mesh)?;
             scene.lowpoly_meshes.insert(*node_id, Arc::new(res.mesh));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,

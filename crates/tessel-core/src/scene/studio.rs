@@ -867,24 +867,19 @@ pub fn validate_type_file_for_mode(
     }
 }
 
-/// Validates transitioning `group_path` in `scene` to `target` [`GroupTypeFile`] (`PT1`).
+/// Validates `entry`'s member nodes against `target` [`GroupTypeFile`] (`PT-01`).
 ///
-/// Ensures:
-/// 1. `group_path` exists in `scene.render_refs`.
-/// 2. Every member node in the group is permitted by `target.allows_node_kind(node.kind)`.
-/// 3. No `LowPolyMesh` member exceeds `target.max_triangles_per_mesh()`.
-pub fn validate_group_type_file_transition(
+/// Scans all `scene.nodes` when `entry.group_path.is_single_asset_root()`, otherwise checks
+/// `entry.root_node_id` and `entry.member_node_ids`. Enforces both `target.allows_node_kind`
+/// and `target.max_triangles_per_mesh()` on `LowPolyMesh` members.
+pub(crate) fn validate_render_ref_members_for_type_file(
     scene: &SceneState,
-    group_path: &GroupPath,
+    entry: &RenderRefEntry,
     target: GroupTypeFile,
+    operation: &str,
 ) -> Result<(), CoreError> {
-    let entry = scene
-        .render_refs
-        .get(group_path)
-        .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
-
     let mut node_ids: BTreeSet<NodeId> = BTreeSet::new();
-    if group_path.is_single_asset_root() {
+    if entry.group_path.is_single_asset_root() {
         node_ids.extend(scene.nodes.keys().copied());
     } else {
         if let Some(root_id) = entry.root_node_id {
@@ -900,7 +895,7 @@ pub fn validate_group_type_file_transition(
         };
         if !target.allows_node_kind(node.kind) {
             return Err(CoreError::GroupTypeMismatch {
-                group_path: group_path.to_string(),
+                group_path: entry.group_path.to_string(),
                 expected: target.to_string(),
                 kind: node.kind,
             });
@@ -910,13 +905,13 @@ pub fn validate_group_type_file_transition(
                 let tri_count = mesh.triangle_count();
                 if tri_count > max_tris {
                     return Err(CoreError::PolycountGuardExceeded {
-                        operation: format!("set_group_type_file({})", target.as_str()),
+                        operation: operation.to_string(),
                         estimated: tri_count as u64,
                         limit: max_tris as u64,
                         reason: format!(
                             "mesh node {} in group '{}' has {} triangles, exceeding '{}' limit of {} triangles",
                             nid.0,
-                            group_path.as_str(),
+                            entry.group_path.as_str(),
                             tri_count,
                             target.as_str(),
                             max_tris
@@ -928,6 +923,25 @@ pub fn validate_group_type_file_transition(
     }
 
     Ok(())
+}
+
+/// Validates transitioning `group_path` in `scene` to `target` [`GroupTypeFile`] (`PT1`).
+///
+/// Ensures:
+/// 1. `group_path` exists in `scene.render_refs`.
+/// 2. Every member node in the group is permitted by `target.allows_node_kind(node.kind)`.
+/// 3. No `LowPolyMesh` member exceeds `target.max_triangles_per_mesh()`.
+pub fn validate_group_type_file_transition(
+    scene: &SceneState,
+    group_path: &GroupPath,
+    target: GroupTypeFile,
+) -> Result<(), CoreError> {
+    let entry = scene
+        .render_refs
+        .get(group_path)
+        .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
+    let operation = format!("set_group_type_file({})", target.as_str());
+    validate_render_ref_members_for_type_file(scene, entry, target, &operation)
 }
 
 #[cfg(test)]

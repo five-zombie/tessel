@@ -61,6 +61,7 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         | "camera_pan"
         | "camera_reset"
         | "camera_preset"
+        | "camera_snap"
         | "viewport_set_preview"
         | "viewport_screenshot"
         | "viewport_screenshot_grid"
@@ -505,6 +506,106 @@ fn validate_poly_tier_tool_limits(
                 return Err(tier_err());
             }
         }
+        "mesh_proxy_cage_deform" => {
+            let has_bake_morph = args.get("bake_as_morph").is_some_and(|v| !v.is_null());
+            if has_bake_morph && !entry.type_file.allows_morph_targets() {
+                return Err(tier_err());
+            }
+        }
+        "mesh_mirror" => {
+            if let Some((_, mesh)) = resolve_mesh(target_node) {
+                let merge_original = args
+                    .get("merge_original")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let est_tris = if merge_original {
+                    mesh.triangle_count().saturating_mul(2)
+                } else {
+                    mesh.triangle_count()
+                };
+                if est_tris > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_join" => {
+            if let Some((target_nid, target_mesh)) = resolve_mesh(target_node) {
+                let mut total_tris = target_mesh.triangle_count();
+                let mut seen = std::collections::BTreeSet::new();
+                seen.insert(target_nid);
+                if let Some(arr) = args.get("source_node_ids").and_then(Value::as_array) {
+                    for v in arr {
+                        if let Some(id) = v.as_u64() {
+                            let nid = NodeId(id);
+                            if seen.insert(nid) {
+                                if let Some(m) = scene.lowpoly_meshes.get(&nid) {
+                                    total_tris = total_tris.saturating_add(m.triangle_count());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(sname) = args.get("source_node_name").and_then(Value::as_str) {
+                    if let Ok(matched) =
+                        super::helpers::match_node_ids_by_name_pattern(scene, sname)
+                    {
+                        for nid in matched {
+                            if seen.insert(nid) {
+                                if let Some(m) = scene.lowpoly_meshes.get(&nid) {
+                                    total_tris = total_tris.saturating_add(m.triangle_count());
+                                }
+                            }
+                        }
+                    }
+                }
+                if total_tris > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_inset_face" => {
+            if let Some((nid, mesh)) = resolve_mesh(target_node) {
+                let cur_tris = mesh.triangle_count();
+                let mirror_x = args
+                    .get("mirror_x")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let base_added: usize =
+                    match super::mesh_d1::resolve_single_or_filtered_faces(args, scene, nid) {
+                        Ok(face_ids) => face_ids
+                            .iter()
+                            .filter_map(|fid| mesh.faces.get(fid.0))
+                            .map(|f| f.vertices.len().saturating_mul(2))
+                            .sum(),
+                        Err(_) => 8,
+                    };
+                let added_tris = if mirror_x {
+                    base_added.saturating_mul(2)
+                } else {
+                    base_added
+                };
+                if cur_tris.saturating_add(added_tris) > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_loop_cut" => {
+            if let Some((_, mesh)) = resolve_mesh(target_node) {
+                let cuts = args.get("cuts").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+                let cur_tris = mesh.triangle_count();
+                if cur_tris.saturating_add(cuts.saturating_mul(2)) > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_apply_modifiers" => {
+            if let Some((_, mesh)) = resolve_mesh(target_node) {
+                let evaluated = tessel_core::evaluate_modifier_stack(mesh, &mesh.modifiers);
+                if evaluated.triangle_count() > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
         "mesh_set_vertex_weights" => {
             if !entry.type_file.allows_advanced_weight_paint() {
                 let active_count = args
@@ -854,18 +955,17 @@ pub(super) fn sync_render_refs_after_tool(
     touched_groups.into_iter().collect()
 }
 
-/// Executes a single-node creation `Command` respecting `.tesselstudio` strict 3-level
-/// `MainGroup -> ChildGroup -> Object` invariants when `scene.is_studio_workspace()` is active.
-pub(super) fn execute_node_creation(
-    history: &mut tessel_core::HistoryStack,
-    scene: &mut SceneState,
+/// Wraps a single-node creation `Command` in [`tessel_core::Command::CreateInStudioChildGroup`]
+/// when `scene.is_studio_workspace()` is active, enforcing strict 3-level
+/// `MainGroup -> ChildGroup -> Object` invariants.
+pub(super) fn wrap_node_creation_command(
+    scene: &SceneState,
     cmd: tessel_core::Command,
     target_group: Option<&GroupPath>,
     parent_node: Option<NodeId>,
-) -> Result<(), AiError> {
+) -> Result<tessel_core::Command, AiError> {
     if !scene.is_studio_workspace() {
-        history.execute(scene, cmd)?;
-        return Ok(());
+        return Ok(cmd);
     }
     let resolved_child = target_group
         .filter(|gp| gp.is_studio_direct_child_group())
@@ -883,14 +983,24 @@ pub(super) fn execute_node_creation(
                 "TesselStudio requires creating objects inside a registered Child Group ('group-scenes/<main>/<child>'); select a Child Group or pass group_path via tessel_change".into(),
             ))
         })?;
-    history.execute(
-        scene,
-        tessel_core::Command::CreateInStudioChildGroup {
-            child_group_path: resolved_child,
-            parent_node,
-            command: Box::new(cmd),
-        },
-    )?;
+    Ok(tessel_core::Command::CreateInStudioChildGroup {
+        child_group_path: resolved_child,
+        parent_node,
+        command: Box::new(cmd),
+    })
+}
+
+/// Executes a single-node creation `Command` respecting `.tesselstudio` strict 3-level
+/// `MainGroup -> ChildGroup -> Object` invariants when `scene.is_studio_workspace()` is active.
+pub(super) fn execute_node_creation(
+    history: &mut tessel_core::HistoryStack,
+    scene: &mut SceneState,
+    cmd: tessel_core::Command,
+    target_group: Option<&GroupPath>,
+    parent_node: Option<NodeId>,
+) -> Result<(), AiError> {
+    let wrapped = wrap_node_creation_command(scene, cmd, target_group, parent_node)?;
+    history.execute(scene, wrapped)?;
     Ok(())
 }
 
@@ -981,6 +1091,7 @@ pub(super) fn validate_dry_run_disk_write(
         "project_save"
         | "project_export"
         | "pixel_export_sprite_sheet"
+        | "voxel_export"
         | "character_export_rig"
         | "viewport_render_turntable_gif" => {
             if let Some(filename) = sub_args.get("filename").and_then(Value::as_str) {

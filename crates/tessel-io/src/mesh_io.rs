@@ -99,9 +99,9 @@ const MAX_IMPORT_FACES: usize = 500_000;
 const MAX_IMPORT_ACCESSOR_ITEMS: usize = 2_000_000;
 const MAX_IMPORT_MORPH_TARGETS: usize = 128;
 const MAX_OBJ_FACE_VERTICES: usize = 256;
-const MAX_IMPORT_RIG_BONES: usize = 1024;
-const MAX_IMPORT_RIG_CLIPS: usize = 256;
-const MAX_IMPORT_KEYFRAMES_PER_CHANNEL: usize = 16_384;
+const MAX_IMPORT_RIG_BONES: usize = tessel_core::MAX_RIG_BONES;
+const MAX_IMPORT_RIG_CLIPS: usize = tessel_core::MAX_RIG_CLIPS;
+const MAX_IMPORT_KEYFRAMES_PER_CHANNEL: usize = tessel_core::MAX_KEYFRAMES_PER_CHANNEL;
 
 /// Imports a Wavefront `.obj` text document into a `LowPolyMesh`, preserving `vt` UVs when present.
 pub fn import_obj_str(obj_text: &str, material: PaletteIndex) -> Result<LowPolyMesh, IoError> {
@@ -426,8 +426,145 @@ pub fn import_obj_parts_str(
     Ok(out)
 }
 
-/// Reads a `VEC3` accessor supporting both standard `F32` and `KHR_mesh_quantization`
-/// integer (`I8`, `U8`, `I16`, `U16`) normalized/unnormalized component layouts (`MF3`).
+/// Validates that a GLB `bufferView` is backed by the embedded binary chunk (`Source::Bin`)
+/// and lies completely within `blob`, returning its exact byte slice (`TE-01`).
+fn glb_buffer_view_slice<'a>(
+    view: &gltf::buffer::View<'_>,
+    blob: Option<&'a [u8]>,
+    label: &str,
+) -> Result<&'a [u8], IoError> {
+    if !matches!(view.buffer().source(), gltf::buffer::Source::Bin) {
+        return Err(IoError::InvalidFormat(format!(
+            "GLB {label} bufferView must reference binary chunk (external URI buffers are not supported)"
+        )));
+    }
+    let Some(buf) = blob else {
+        return Err(IoError::InvalidFormat(
+            "GLB missing binary buffer chunk".into(),
+        ));
+    };
+    let view_end = view
+        .offset()
+        .checked_add(view.length())
+        .ok_or_else(|| IoError::InvalidFormat(format!("GLB {label} bufferView offset overflow")))?;
+    if view_end > buf.len() {
+        return Err(IoError::InvalidFormat(format!(
+            "GLB {label} bufferView extends past binary chunk"
+        )));
+    }
+    buf.get(view.offset()..view_end).ok_or_else(|| {
+        IoError::InvalidFormat(format!("GLB {label} bufferView extends past binary chunk"))
+    })
+}
+
+/// Applies glTF 2.0 `accessor.sparse` overrides to a decoded `VEC3` buffer (`TE-01`).
+/// Only `F32` `VEC3` values with `U8`/`U16`/`U32` index types backed by `Source::Bin` are supported.
+fn apply_glb_vec3_sparse_overrides(
+    acc: &gltf::Accessor<'_>,
+    sparse: &gltf::accessor::sparse::Sparse<'_>,
+    blob: Option<&[u8]>,
+    out: &mut [[f32; 3]],
+) -> Result<(), IoError> {
+    if acc.data_type() != gltf::accessor::DataType::F32 {
+        return Err(IoError::InvalidFormat(
+            "GLB sparse VEC3 accessor only supports F32 component type".into(),
+        ));
+    }
+    let sparse_count = sparse.count();
+    if sparse_count > MAX_IMPORT_ACCESSOR_ITEMS {
+        return Err(IoError::PayloadTooLarge(format!(
+            "GLB sparse accessor count {sparse_count} exceeds limit {MAX_IMPORT_ACCESSOR_ITEMS}"
+        )));
+    }
+    if sparse_count > out.len() {
+        return Err(IoError::InvalidFormat(
+            "GLB sparse override count exceeds accessor count".into(),
+        ));
+    }
+
+    let indices = sparse.indices();
+    let idx_slice = glb_buffer_view_slice(&indices.view(), blob, "sparse indices")?;
+    let idx_size: usize = match indices.index_type() {
+        gltf::accessor::sparse::IndexType::U8 => 1,
+        gltf::accessor::sparse::IndexType::U16 => 2,
+        gltf::accessor::sparse::IndexType::U32 => 4,
+    };
+    let idx_bytes = sparse_count
+        .checked_mul(idx_size)
+        .ok_or_else(|| IoError::InvalidFormat("GLB sparse indices byte range overflow".into()))?;
+    let idx_end = indices
+        .offset()
+        .checked_add(idx_bytes)
+        .ok_or_else(|| IoError::InvalidFormat("GLB sparse indices byte range overflow".into()))?;
+    if idx_end > idx_slice.len() {
+        return Err(IoError::InvalidFormat(
+            "GLB sparse indices extend past bufferView length".into(),
+        ));
+    }
+
+    let values = sparse.values();
+    let val_slice = glb_buffer_view_slice(&values.view(), blob, "sparse values")?;
+    const VEC3_F32_SIZE: usize = 12;
+    let val_bytes = sparse_count
+        .checked_mul(VEC3_F32_SIZE)
+        .ok_or_else(|| IoError::InvalidFormat("GLB sparse values byte range overflow".into()))?;
+    let val_end = values
+        .offset()
+        .checked_add(val_bytes)
+        .ok_or_else(|| IoError::InvalidFormat("GLB sparse values byte range overflow".into()))?;
+    if val_end > val_slice.len() {
+        return Err(IoError::InvalidFormat(
+            "GLB sparse values extend past bufferView length".into(),
+        ));
+    }
+
+    for i in 0..sparse_count {
+        let idx_off = indices
+            .offset()
+            .checked_add(i.saturating_mul(idx_size))
+            .ok_or_else(|| {
+                IoError::InvalidFormat("GLB sparse indices byte range overflow".into())
+            })?;
+        let idx_chunk = idx_slice.get(idx_off..idx_off + idx_size).ok_or_else(|| {
+            IoError::InvalidFormat("GLB sparse indices extend past bufferView length".into())
+        })?;
+        let target_idx = match indices.index_type() {
+            gltf::accessor::sparse::IndexType::U8 => usize::from(idx_chunk[0]),
+            gltf::accessor::sparse::IndexType::U16 => {
+                usize::from(u16::from_le_bytes([idx_chunk[0], idx_chunk[1]]))
+            }
+            gltf::accessor::sparse::IndexType::U32 => {
+                u32::from_le_bytes([idx_chunk[0], idx_chunk[1], idx_chunk[2], idx_chunk[3]])
+                    as usize
+            }
+        };
+        let slot = out.get_mut(target_idx).ok_or_else(|| {
+            IoError::InvalidFormat("GLB sparse index out of accessor bounds".into())
+        })?;
+
+        let val_off = values
+            .offset()
+            .checked_add(i.saturating_mul(VEC3_F32_SIZE))
+            .ok_or_else(|| {
+                IoError::InvalidFormat("GLB sparse values byte range overflow".into())
+            })?;
+        let v = val_slice
+            .get(val_off..val_off + VEC3_F32_SIZE)
+            .ok_or_else(|| {
+                IoError::InvalidFormat("GLB sparse values extend past bufferView length".into())
+            })?;
+        *slot = [
+            f32::from_le_bytes([v[0], v[1], v[2], v[3]]),
+            f32::from_le_bytes([v[4], v[5], v[6], v[7]]),
+            f32::from_le_bytes([v[8], v[9], v[10], v[11]]),
+        ];
+    }
+    Ok(())
+}
+
+/// Reads a `VEC3` accessor supporting both standard `F32`, `KHR_mesh_quantization`
+/// integer (`I8`, `U8`, `I16`, `U16`) normalized/unnormalized component layouts (`MF3`),
+/// and bounded glTF 2.0 `sparse` overrides (`TE-01`).
 fn read_glb_vec3_accessor(
     acc: &gltf::Accessor<'_>,
     blob: Option<&[u8]>,
@@ -437,107 +574,122 @@ fn read_glb_vec3_accessor(
             "expected VEC3 accessor for GLB positions".into(),
         ));
     }
-    if acc.count() > MAX_IMPORT_ACCESSOR_ITEMS {
+    let count = acc.count();
+    if count > MAX_IMPORT_ACCESSOR_ITEMS {
         return Err(IoError::PayloadTooLarge(format!(
-            "GLB accessor count {} exceeds limit {MAX_IMPORT_ACCESSOR_ITEMS}",
-            acc.count()
+            "GLB accessor count {count} exceeds limit {MAX_IMPORT_ACCESSOR_ITEMS}"
         )));
     }
-    let Some(view) = acc.view() else {
-        return Ok(vec![[0.0; 3]; acc.count()]);
-    };
-    let Some(buf) = blob else {
-        return Err(IoError::InvalidFormat(
-            "GLB missing binary buffer chunk".into(),
-        ));
-    };
-    let base_offset = view
-        .offset()
-        .checked_add(acc.offset())
-        .ok_or_else(|| IoError::InvalidFormat("GLB accessor offset overflow".into()))?;
     let comp_size = acc.data_type().size();
-    let elem_size = comp_size * 3;
-    let stride = view.stride().unwrap_or(elem_size);
-    if stride < elem_size {
-        return Err(IoError::InvalidFormat(
-            "GLB bufferView stride smaller than VEC3 element size".into(),
-        ));
-    }
-    let count = acc.count();
-    if count > 0 {
-        let span = (count - 1)
-            .checked_mul(stride)
-            .ok_or_else(|| IoError::InvalidFormat("GLB accessor byte range overflow".into()))?;
-        let last_start = base_offset
-            .checked_add(span)
-            .ok_or_else(|| IoError::InvalidFormat("GLB accessor byte range overflow".into()))?;
-        let last_end = last_start
-            .checked_add(elem_size)
-            .ok_or_else(|| IoError::InvalidFormat("GLB accessor byte range overflow".into()))?;
-        if last_end > buf.len() {
-            return Err(IoError::InvalidFormat(
-                "GLB accessor extends past binary chunk".into(),
-            ));
-        }
-    }
-    let normalized = acc.normalized();
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let start = base_offset
-            .checked_add(i.saturating_mul(stride))
-            .ok_or_else(|| IoError::InvalidFormat("GLB accessor byte range overflow".into()))?;
-        let end = start
-            .checked_add(elem_size)
-            .ok_or_else(|| IoError::InvalidFormat("GLB accessor byte range overflow".into()))?;
-        let slice = buf.get(start..end).ok_or_else(|| {
-            IoError::InvalidFormat("GLB accessor extends past binary chunk".into())
-        })?;
-        let decode = |c: usize| -> f32 {
-            let off = c * comp_size;
-            match acc.data_type() {
-                gltf::accessor::DataType::F32 => {
-                    f32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
-                }
-                gltf::accessor::DataType::I8 => {
-                    let v = slice[off] as i8;
-                    if normalized {
-                        (f32::from(v) / 127.0).max(-1.0)
-                    } else {
-                        f32::from(v)
-                    }
-                }
-                gltf::accessor::DataType::U8 => {
-                    let v = slice[off];
-                    if normalized {
-                        f32::from(v) / 255.0
-                    } else {
-                        f32::from(v)
-                    }
-                }
-                gltf::accessor::DataType::I16 => {
-                    let v = i16::from_le_bytes([slice[off], slice[off + 1]]);
-                    if normalized {
-                        (f32::from(v) / 32767.0).max(-1.0)
-                    } else {
-                        f32::from(v)
-                    }
-                }
-                gltf::accessor::DataType::U16 => {
-                    let v = u16::from_le_bytes([slice[off], slice[off + 1]]);
-                    if normalized {
-                        f32::from(v) / 65535.0
-                    } else {
-                        f32::from(v)
-                    }
-                }
-                gltf::accessor::DataType::U32 => {
-                    u32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
-                        as f32
+    let elem_size = comp_size
+        .checked_mul(3)
+        .ok_or_else(|| IoError::InvalidFormat("GLB accessor element size overflow".into()))?;
+
+    let mut out =
+        if let Some(view) = acc.view() {
+            let view_slice = glb_buffer_view_slice(&view, blob, "accessor")?;
+            let stride = view.stride().unwrap_or(elem_size);
+            if stride < elem_size {
+                return Err(IoError::InvalidFormat(
+                    "GLB bufferView stride smaller than VEC3 element size".into(),
+                ));
+            }
+            if acc.offset() > view_slice.len() {
+                return Err(IoError::InvalidFormat(
+                    "GLB accessor offset extends past bufferView length".into(),
+                ));
+            }
+            if count > 0 {
+                let span = (count - 1).checked_mul(stride).ok_or_else(|| {
+                    IoError::InvalidFormat("GLB accessor byte range overflow".into())
+                })?;
+                let last_start = acc.offset().checked_add(span).ok_or_else(|| {
+                    IoError::InvalidFormat("GLB accessor byte range overflow".into())
+                })?;
+                let last_end = last_start.checked_add(elem_size).ok_or_else(|| {
+                    IoError::InvalidFormat("GLB accessor byte range overflow".into())
+                })?;
+                if last_end > view_slice.len() {
+                    return Err(IoError::InvalidFormat(
+                        "GLB accessor extends past bufferView length".into(),
+                    ));
                 }
             }
+            let normalized = acc.normalized();
+            let mut decoded = Vec::with_capacity(count);
+            for i in 0..count {
+                let step = i.checked_mul(stride).ok_or_else(|| {
+                    IoError::InvalidFormat("GLB accessor byte range overflow".into())
+                })?;
+                let start = acc.offset().checked_add(step).ok_or_else(|| {
+                    IoError::InvalidFormat("GLB accessor byte range overflow".into())
+                })?;
+                let end = start.checked_add(elem_size).ok_or_else(|| {
+                    IoError::InvalidFormat("GLB accessor byte range overflow".into())
+                })?;
+                let slice = view_slice.get(start..end).ok_or_else(|| {
+                    IoError::InvalidFormat("GLB accessor extends past bufferView length".into())
+                })?;
+                let decode = |c: usize| -> f32 {
+                    let off = c * comp_size;
+                    match acc.data_type() {
+                        gltf::accessor::DataType::F32 => f32::from_le_bytes([
+                            slice[off],
+                            slice[off + 1],
+                            slice[off + 2],
+                            slice[off + 3],
+                        ]),
+                        gltf::accessor::DataType::I8 => {
+                            let v = slice[off] as i8;
+                            if normalized {
+                                (f32::from(v) / 127.0).max(-1.0)
+                            } else {
+                                f32::from(v)
+                            }
+                        }
+                        gltf::accessor::DataType::U8 => {
+                            let v = slice[off];
+                            if normalized {
+                                f32::from(v) / 255.0
+                            } else {
+                                f32::from(v)
+                            }
+                        }
+                        gltf::accessor::DataType::I16 => {
+                            let v = i16::from_le_bytes([slice[off], slice[off + 1]]);
+                            if normalized {
+                                (f32::from(v) / 32767.0).max(-1.0)
+                            } else {
+                                f32::from(v)
+                            }
+                        }
+                        gltf::accessor::DataType::U16 => {
+                            let v = u16::from_le_bytes([slice[off], slice[off + 1]]);
+                            if normalized {
+                                f32::from(v) / 65535.0
+                            } else {
+                                f32::from(v)
+                            }
+                        }
+                        gltf::accessor::DataType::U32 => u32::from_le_bytes([
+                            slice[off],
+                            slice[off + 1],
+                            slice[off + 2],
+                            slice[off + 3],
+                        ]) as f32,
+                    }
+                };
+                decoded.push([decode(0), decode(1), decode(2)]);
+            }
+            decoded
+        } else {
+            vec![[0.0; 3]; count]
         };
-        out.push([decode(0), decode(1), decode(2)]);
+
+    if let Some(sparse) = acc.sparse() {
+        apply_glb_vec3_sparse_overrides(acc, &sparse, blob, &mut out)?;
     }
+
     Ok(out)
 }
 
@@ -925,6 +1077,21 @@ pub fn import_glb_module_bytes(
                     return Err(IoError::PayloadTooLarge(format!(
                         "GLB face count exceeds limit {MAX_IMPORT_FACES}"
                     )));
+                }
+            }
+            for semantic in [
+                gltf::Semantic::Joints(0),
+                gltf::Semantic::Weights(0),
+                gltf::Semantic::Colors(0),
+                gltf::Semantic::TexCoords(0),
+            ] {
+                if let Some(acc) = prim.get(&semantic) {
+                    if acc.count() > MAX_IMPORT_ACCESSOR_ITEMS {
+                        return Err(IoError::InvalidFormat(format!(
+                            "GLB accessor count {} exceeds limit {MAX_IMPORT_ACCESSOR_ITEMS}",
+                            acc.count()
+                        )));
+                    }
                 }
             }
             if prim.morph_targets().len() > MAX_IMPORT_MORPH_TARGETS {
@@ -1334,7 +1501,14 @@ pub fn import_glb_bytes(bytes: &[u8], material: PaletteIndex) -> Result<LowPolyM
                 })
                 .unwrap_or_default();
             let indices: Vec<usize> = match reader.read_indices() {
-                Some(iter) => iter.into_u32().map(|i| base + i as usize).collect(),
+                Some(iter) => iter
+                    .into_u32()
+                    .map(|i| {
+                        base.checked_add(i as usize).ok_or_else(|| {
+                            IoError::InvalidFormat("GLB vertex index overflow".into())
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
                 None => (base..base + added).collect(),
             };
             for tri in indices.as_chunks::<3>().0 {
@@ -1911,7 +2085,7 @@ pub fn import_mesh_from_path(
 /// `MAX_MESH_TEX_SIZE` (4096×4096) before full pixel allocation (`D13-01`, `D13-03`).
 const MAX_IMPORT_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_IMPORT_IMAGE_DIM: u32 = tessel_core::MAX_MESH_TEX_SIZE;
-const MAX_IMPORT_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_IMPORT_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
 pub fn import_mesh_texture_from_path(path: &Path) -> Result<MeshTexture, IoError> {
     let bytes =
@@ -2288,5 +2462,200 @@ mod tests {
             import_glb_module_bytes(&glb, PaletteIndex::DEFAULT_ACTIVE),
             Err(IoError::InvalidFormat(_))
         ));
+    }
+
+    #[test]
+    fn glb_sparse_only_position_accessor_decodes_nonzero_triangle() {
+        // Vertex 0 defaults to [0,0,0]; sparse overrides vertex 1 -> [1,0,0] and vertex 2 -> [0,2,0].
+        let mut bin = Vec::new();
+        let idx_off = bin.len();
+        bin.extend_from_slice(&[1u8, 2u8]); // U8 sparse indices
+        let idx_len = bin.len() - idx_off;
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let val_off = bin.len();
+        for f in [1.0_f32, 0.0, 0.0, 0.0, 2.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let val_len = bin.len() - val_off;
+
+        let gltf_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len },
+                { "buffer": 0, "byteOffset": val_off, "byteLength": val_len }
+            ],
+            "accessors": [{
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [0.0, 0.0, 0.0],
+                "max": [1.0, 2.0, 0.0],
+                "sparse": {
+                    "count": 2,
+                    "indices": { "bufferView": 0, "byteOffset": 0, "componentType": 5121 },
+                    "values": { "bufferView": 1, "byteOffset": 0 }
+                }
+            }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 }
+                }]
+            }],
+            "nodes": [{ "mesh": 0 }]
+        });
+        let glb = build_minimal_glb(gltf_json, &bin);
+        let module = import_glb_module_bytes(&glb, PaletteIndex::DEFAULT_ACTIVE)
+            .expect("sparse-only POSITION GLB must decode");
+        assert_eq!(module.parts.len(), 1);
+        let verts = &module.parts[0].mesh.vertices;
+        assert_eq!(verts.len(), 3);
+        assert!((verts[0] - Vec3::new(0.0, 0.0, 0.0)).length() < 1e-5);
+        assert!((verts[1] - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-5);
+        assert!((verts[2] - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn glb_base_plus_sparse_position_accessor_applies_override() {
+        let mut bin = Vec::new();
+        let base_off = bin.len();
+        for f in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let base_len = bin.len() - base_off;
+
+        let idx_off = bin.len();
+        bin.extend_from_slice(&1u16.to_le_bytes()); // U16 sparse index = 1
+        let idx_len = bin.len() - idx_off;
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        let val_off = bin.len();
+        for f in [3.0_f32, 4.0, 5.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let val_len = bin.len() - val_off;
+
+        let gltf_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": base_off, "byteLength": base_len },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len },
+                { "buffer": 0, "byteOffset": val_off, "byteLength": val_len }
+            ],
+            "accessors": [{
+                "bufferView": 0,
+                "byteOffset": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [0.0, 0.0, 0.0],
+                "max": [3.0, 4.0, 5.0],
+                "sparse": {
+                    "count": 1,
+                    "indices": { "bufferView": 1, "byteOffset": 0, "componentType": 5123 },
+                    "values": { "bufferView": 2, "byteOffset": 0 }
+                }
+            }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 }
+                }]
+            }],
+            "nodes": [{ "mesh": 0 }]
+        });
+        let glb = build_minimal_glb(gltf_json, &bin);
+        let module = import_glb_module_bytes(&glb, PaletteIndex::DEFAULT_ACTIVE)
+            .expect("base+sparse POSITION GLB must decode");
+        assert_eq!(module.parts.len(), 1);
+        let verts = &module.parts[0].mesh.vertices;
+        assert_eq!(verts.len(), 3);
+        assert!((verts[0] - Vec3::new(0.0, 0.0, 0.0)).length() < 1e-5);
+        assert!((verts[1] - Vec3::new(3.0, 4.0, 5.0)).length() < 1e-5);
+        assert!((verts[2] - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn glb_rejects_accessor_extending_past_buffer_view_length_within_blob() {
+        // Blob has 64 bytes, bufferView only covers 24 bytes (2 vertices),
+        // while accessor requests 3 VEC3 F32 vertices (36 bytes > view.length()).
+        let bin = vec![0u8; 64];
+        let gltf_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 64 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 24 }],
+            "accessors": [{
+                "bufferView": 0,
+                "byteOffset": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [0.0, 0.0, 0.0],
+                "max": [0.0, 0.0, 0.0]
+            }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 }
+                }]
+            }],
+            "nodes": [{ "mesh": 0 }]
+        });
+        let glb = build_minimal_glb(gltf_json, &bin);
+        assert!(matches!(
+            import_glb_module_bytes(&glb, PaletteIndex::DEFAULT_ACTIVE),
+            Err(IoError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn glb_module_rejects_oversized_joints_and_weights_accessor_count_before_allocation() {
+        let mut bin = Vec::with_capacity(36);
+        for f in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let oversized_count = MAX_IMPORT_ACCESSOR_ITEMS + 1;
+        for (attr_name, comp_type) in [("JOINTS_0", 5123u32), ("WEIGHTS_0", 5126u32)] {
+            let gltf_json = serde_json::json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "byteLength": bin.len() }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len() }],
+                "accessors": [
+                    {
+                        "bufferView": 0,
+                        "componentType": 5126,
+                        "count": 3,
+                        "type": "VEC3",
+                        "min": [0.0, 0.0, 0.0],
+                        "max": [1.0, 1.0, 0.0]
+                    },
+                    {
+                        "componentType": comp_type,
+                        "count": oversized_count,
+                        "type": "VEC4"
+                    }
+                ],
+                "meshes": [{
+                    "primitives": [{
+                        "attributes": {
+                            "POSITION": 0,
+                            attr_name: 1
+                        }
+                    }]
+                }],
+                "nodes": [{ "mesh": 0 }]
+            });
+            let glb = build_minimal_glb(gltf_json, &bin);
+            assert!(
+                matches!(
+                    import_glb_module_bytes(&glb, PaletteIndex::DEFAULT_ACTIVE),
+                    Err(IoError::InvalidFormat(_))
+                ),
+                "expected InvalidFormat for oversized {attr_name} accessor count"
+            );
+        }
     }
 }

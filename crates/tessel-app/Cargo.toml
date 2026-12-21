@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 bytemuck.workspace = true
 directories.workspace = true
-egui-phosphor = "0.9"
+egui-phosphor.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 egui-winit.workspace = true
@@ -36,4 +36,4 @@ wgpu.workspace = true
 winit.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
-embed-resource = "2"
+embed-resource.workspace = true

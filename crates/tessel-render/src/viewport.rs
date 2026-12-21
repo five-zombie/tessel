@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,7 @@ use crate::overlay_pass::{
 };
 use crate::pixel_pass::{PixelCamera2D, PixelPass};
 use crate::post_process_pass::PostProcessPass;
+use crate::reference_plane::ReferencePlanePass;
 use crate::reflection_pass::{compute_arbitrary_planar_reflection_matrix, ReflectionPass};
 use crate::shadow_pass::{ShadowPass, ShadowUniform};
 use crate::skinning::{compute_skinned_world_aabb, GpuRestSkinVertex, GpuSkinningPool};
@@ -398,6 +400,7 @@ struct ViewportFrameCacheKey {
     geometry_sync_generation: u64,
     skinning_pose_generation: u64,
     overlay_generation: u64,
+    reference_plane_generation: u64,
     render_preview: bool,
     draft_mode: bool,
     structural_clay_only: bool,
@@ -826,6 +829,7 @@ pub struct ViewportRenderer {
     reflection_pass: ReflectionPass,
     ssao_pass: SsaoPass,
     decal_pass: DecalPass,
+    reference_plane_pass: ReferencePlanePass,
     post_process_pass: PostProcessPass,
     last_lut_fingerprint: Option<u64>,
     overlay_pass: OverlayPass,
@@ -952,6 +956,8 @@ impl ViewportRenderer {
             ssao_pass.depth_view(),
             ssao_pass.normal_view(),
         );
+        let reference_plane_pass =
+            ReferencePlanePass::new(device, VIEWPORT_FORMAT, DEPTH_FORMAT, 1);
         let post_process_pass = PostProcessPass::new(
             device,
             VIEWPORT_FORMAT,
@@ -983,6 +989,7 @@ impl ViewportRenderer {
             reflection_pass,
             ssao_pass,
             decal_pass,
+            reference_plane_pass,
             post_process_pass,
             last_lut_fingerprint: None,
             overlay_pass,
@@ -1135,6 +1142,22 @@ impl ViewportRenderer {
     /// Number of active projected decals drawn during the last 3D frame (`C2e`).
     pub fn last_decal_count(&self) -> u32 {
         self.decal_pass.last_decal_count()
+    }
+
+    /// Number of editor-only 3D reference image plane draw calls executed (`E7`).
+    pub fn reference_plane_draw_count(&self) -> u64 {
+        self.reference_plane_pass.draw_call_count()
+    }
+
+    /// Configures the sandbox root directory for resolving and loading 3D reference image planes.
+    ///
+    /// Passing `None` fails closed and refuses to open any reference image files from disk.
+    pub fn set_reference_plane_root(&mut self, root: Option<PathBuf>) {
+        let prev_gen = self.reference_plane_pass.generation();
+        self.reference_plane_pass.set_reference_plane_root(root);
+        if self.reference_plane_pass.generation() != prev_gen {
+            self.last_rendered_frame_key.set(None);
+        }
     }
 
     /// Number of HDR Sky/Environment Cubemap Reflection Probe bakes executed (`C2d`).
@@ -1652,6 +1675,13 @@ impl ViewportRenderer {
         }
         // Synchronize custom decal albedo & tangent-space normal-map textures (`AR3.3`).
         if self.decal_pass.sync_scene_textures(device, queue, scene) {
+            self.last_rendered_frame_key.set(None);
+        }
+        // Synchronize editor-only 3D reference image plane quads & GPU textures (`E7`).
+        if self
+            .reference_plane_pass
+            .sync_planes(device, queue, &scene.reference_planes)
+        {
             self.last_rendered_frame_key.set(None);
         }
 
@@ -4683,6 +4713,11 @@ impl ViewportRenderer {
             } else {
                 self.overlay_generation
             },
+            reference_plane_generation: if is_pixel_2d_mode {
+                0
+            } else {
+                self.reference_plane_pass.generation()
+            },
             render_preview,
             draft_mode,
             structural_clay_only,
@@ -4786,6 +4821,12 @@ impl ViewportRenderer {
             );
             self.mesh_pass.update_camera(queue, &uniform);
             self.overlay_pass.update_camera(queue, &uniform);
+            let draw_ref_planes = !render_preview
+                && !scene.view_renderer.active
+                && self.reference_plane_pass.has_draws();
+            if draw_ref_planes {
+                self.reference_plane_pass.update_camera(queue, &uniform);
+            }
 
             let composite_shading_mode = if structural_clay_only {
                 ViewportShadingMode::Pbr
@@ -4967,7 +5008,8 @@ impl ViewportRenderer {
             }
 
             // Pass 1.5: Real-Time SSAO (`C1c`, `AR3.2` half-res bilateral upsample & cutout prepass)
-            // & shared 1x Depth+Normal Prepass for DoF (`C2c`) and Decals (`C2e`).
+            // & shared 1x Depth+Normal Prepass for DoF (`C2c`), Decals (`C2e`), and 4x-MSAA
+            // post-tonemap Reference Planes (`DP-13`).
             if run_ssao {
                 self.ssao_pass.execute(
                     queue,
@@ -4977,7 +5019,10 @@ impl ViewportRenderer {
                     &self.mesh_pass,
                     culling.as_ref(),
                 );
-            } else if run_dof || !active_decals.is_empty() {
+            } else if run_dof
+                || !active_decals.is_empty()
+                || (draw_ref_planes && self.sample_count > 1)
+            {
                 self.ssao_pass.execute_depth_prepass_only(
                     queue,
                     encoder,
@@ -5183,6 +5228,40 @@ impl ViewportRenderer {
                 camera_3d,
                 &self.color_view,
             );
+
+            // Pass 4.5: Editor-only 3D Reference Image Planes (`E7`, `DP-13`), rendered in the
+            // post-tonemap SDR stage directly onto `color_view` (`VIEWPORT_FORMAT`, 1x) so ACES,
+            // bloom, DoF, and color grading never distort blueprint/reference imagery, while depth-
+            // testing (`LessEqual`, no depth write) against the matching 1x depth attachment.
+            if draw_ref_planes {
+                let ref_depth_view = if self.sample_count > 1 {
+                    self.ssao_pass.depth_view()
+                } else {
+                    &self.depth_view
+                };
+                let mut ref_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("tessel-3d-reference-planes-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.color_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: ref_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                });
+                self.reference_plane_pass.draw(&mut ref_pass, cam_pos);
+            }
 
             // Pass 5: Crisp UI & Overlay Pass directly over post-ACES LDR color_view
             if !render_preview {

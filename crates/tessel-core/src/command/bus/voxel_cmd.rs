@@ -62,6 +62,13 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     color: prev,
                 });
             }
+            if let Some(fb) = scene.voxel_flipbooks.get_mut(node_id) {
+                if let Some(active_frame) = fb.frames.get_mut(fb.active_frame) {
+                    for edit in edits {
+                        active_frame.volume.set(edit.coord, edit.color);
+                    }
+                }
+            }
             UndoDelta::RestoreVoxels {
                 node_id: *node_id,
                 previous_voxels,
@@ -80,12 +87,19 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .get_mut(node_id)
                 .ok_or(CoreError::VoxelVolumeNotFound(*node_id))?;
             let mut previous_voxels = Vec::with_capacity(edits.len());
-            for edit in edits {
+            for edit in &edits {
                 let prev = volume.set(edit.coord, edit.color);
                 previous_voxels.push(VoxelEdit {
                     coord: edit.coord,
                     color: prev,
                 });
+            }
+            if let Some(fb) = scene.voxel_flipbooks.get_mut(node_id) {
+                if let Some(active_frame) = fb.frames.get_mut(fb.active_frame) {
+                    for edit in &edits {
+                        active_frame.volume.set(edit.coord, edit.color);
+                    }
+                }
             }
             UndoDelta::RestoreVoxels {
                 node_id: *node_id,
@@ -177,6 +191,13 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let previous_selection = scene.selected_node;
             let previous_source_visible = source_node.visible;
             let previous_bindings = rig_snapshot.bindings.clone();
+            let previous_render_ref_members =
+                scene.group_path_for_node(*node_id).cloned().and_then(|gp| {
+                    scene
+                        .render_refs
+                        .get(&gp)
+                        .map(|entry| (gp, entry.member_node_ids.clone()))
+                });
             let mut created_nodes = Vec::with_capacity(parts.len());
 
             for part in parts {
@@ -208,6 +229,15 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     src.visible = false;
                 }
             }
+            if let Some((ref gp, _)) = previous_render_ref_members {
+                if let Some(entry) = scene.render_refs.get_mut(gp) {
+                    for &cid in &created_nodes {
+                        entry.member_node_ids.insert(cid);
+                    }
+                    entry.dirty = true;
+                }
+                let _ = scene.recompute_render_ref_bounds(gp);
+            }
             if let Some(&first_created) = created_nodes.first() {
                 scene.selected_node = Some(first_created);
             }
@@ -217,6 +247,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 created_nodes,
                 previous_selection,
                 previous_bindings,
+                previous_render_ref_members,
             }
         }
         Command::AddVoxelFlipbookFrame {

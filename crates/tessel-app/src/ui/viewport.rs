@@ -2906,35 +2906,47 @@ fn place_primitive_at(
     kind: tessel_core::PrimitiveKind,
     world_pos: glam::Vec3,
 ) {
-    super::exec_history(
-        ctx,
-        history,
-        scene,
-        Command::CreatePrimitiveMesh {
-            name: kind.label().into(),
-            kind,
-            size: 0.8,
-            material: scene.active_color,
-        },
-    );
-    if let Some(node_id) = scene.selected_node {
-        if world_pos.length_squared() > 1e-8 {
-            let mut tx = scene
-                .nodes
-                .get(&node_id)
-                .map(|n| n.transform)
-                .unwrap_or_default();
-            tx.translation = world_pos;
-            super::exec_history(
-                ctx,
-                history,
-                scene,
+    let mesh = super::toolbar::build_toolbar_primitive_mesh(ctx, scene, kind, 0.8);
+    let tier = super::toolbar::active_poly_tier(scene);
+    let max_tris = tier.max_triangles_per_mesh();
+    let tri_count = mesh.triangle_count();
+    if max_tris > 0 && tri_count > max_tris {
+        super::push_ui_error(
+            ctx,
+            format!(
+                "{} primitive generates {} triangles, exceeding the {} tier limit of {} triangles per mesh. Lower segment count or upgrade the poly tier.",
+                kind.label(),
+                tri_count,
+                tier.label(),
+                max_tris
+            ),
+        );
+        return;
+    }
+    let predicted_id = NodeId(scene.next_node_id());
+    let import_cmd = Command::ImportLowPolyMesh {
+        name: kind.label().into(),
+        mesh: Box::new(mesh),
+    };
+    if world_pos.length_squared() > 1e-8 {
+        let tx = tessel_core::Transform {
+            translation: world_pos,
+            ..Default::default()
+        };
+        super::exec_history(
+            ctx,
+            history,
+            scene,
+            Command::Transaction(vec![
+                import_cmd,
                 Command::SetNodeTransform {
-                    node_id,
+                    node_id: predicted_id,
                     transform: tx,
                 },
-            );
-        }
+            ]),
+        );
+    } else {
+        super::exec_history(ctx, history, scene, import_cmd);
     }
 }
 
@@ -7613,8 +7625,8 @@ fn handle_pixel_viewport_input(
                                 )
                             })
                             .unwrap_or(dest);
-                        if final_dest.x != src.x || final_dest.y != src.y {
-                            super::exec_history(
+                        if (final_dest.x != src.x || final_dest.y != src.y)
+                            && super::exec_history_ok(
                                 ui.ctx(),
                                 history,
                                 scene,
@@ -7625,7 +7637,8 @@ fn handle_pixel_viewport_input(
                                     src,
                                     dest: final_dest,
                                 },
-                            );
+                            )
+                        {
                             scene.set_pixel_selection(
                                 PixelRect::new(final_dest.x, final_dest.y, src.width, src.height)
                                     .clamp_to(canvas_w, canvas_h),
@@ -7721,13 +7734,51 @@ fn handle_pixel_viewport_input(
                 if let Some(end) =
                     pointer_to_clamped_pixel_coord(rect, camera_2d, canvas_w, canvas_h, pos)
                 {
+                    const MAX_UI_PIXEL_SHAPE_EDITS: usize = 16_384;
+                    let bounds = PixelRect::from_corners(start, end);
+                    let exceeds_filled_cap = scene.pixel_shape_filled
+                        && match scene.pixel_tool {
+                            PixelTool::Rect => bounds.area() > MAX_UI_PIXEL_SHAPE_EDITS as u64,
+                            PixelTool::Circle => {
+                                bounds.area() > (MAX_UI_PIXEL_SHAPE_EDITS as u64) * 2
+                            }
+                            _ => false,
+                        };
+                    if exceeds_filled_cap {
+                        super::push_ui_error(
+                            ui.ctx(),
+                            format!(
+                                "Pixel shape exceeds the {MAX_UI_PIXEL_SHAPE_EDITS}-pixel single-edit limit. Draw a smaller shape or use Bucket Fill."
+                            ),
+                        );
+                        return;
+                    }
                     let base_pts =
                         pixel_shape_points(scene.pixel_tool, start, end, scene.pixel_shape_filled);
+                    if base_pts.len() > MAX_UI_PIXEL_SHAPE_EDITS {
+                        super::push_ui_error(
+                            ui.ctx(),
+                            format!(
+                                "Pixel shape ({} pixels) exceeds the {MAX_UI_PIXEL_SHAPE_EDITS}-pixel single-edit limit. Draw a smaller shape or use Bucket Fill.",
+                                base_pts.len()
+                            ),
+                        );
+                        return;
+                    }
                     let mut unique = std::collections::BTreeSet::new();
                     for p in base_pts {
                         for sym in
                             pixel_ops::expand_symmetry(p, canvas_w, canvas_h, scene.pixel_symmetry)
                         {
+                            if !unique.contains(&sym) && unique.len() >= MAX_UI_PIXEL_SHAPE_EDITS {
+                                super::push_ui_error(
+                                    ui.ctx(),
+                                    format!(
+                                        "Pixel shape with symmetry exceeds the {MAX_UI_PIXEL_SHAPE_EDITS}-pixel single-edit limit. Draw a smaller shape or disable symmetry."
+                                    ),
+                                );
+                                return;
+                            }
                             unique.insert(sym);
                         }
                     }

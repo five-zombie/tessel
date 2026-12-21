@@ -115,6 +115,21 @@ impl NewProjectKind {
         }
     }
 
+    pub fn is_poly(self) -> bool {
+        matches!(
+            self,
+            Self::LowPoly | Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly
+        )
+    }
+
+    pub fn matches_poly_entry_tier(self, entry: GroupTypeFile) -> bool {
+        match entry {
+            GroupTypeFile::LowPoly => matches!(self, Self::LowPoly | Self::LowMidPoly),
+            GroupTypeFile::MidPoly => matches!(self, Self::MidPoly | Self::MidHighPoly),
+            _ => false,
+        }
+    }
+
     pub fn is_studio(self) -> bool {
         matches!(self, Self::TesselStudio)
     }
@@ -339,6 +354,15 @@ impl TabSession {
         self.bundle_kind == BundleKind::Studio && !self.is_virtual_studio()
     }
 
+    /// Infers the [`NewProjectKind`] matching this tab's workspace/poly tier (`PT-02`).
+    pub fn inferred_project_kind(&self) -> NewProjectKind {
+        if self.is_studio_workspace() {
+            NewProjectKind::TesselStudio
+        } else {
+            infer_canvas_origin(&self.scene)
+        }
+    }
+
     pub fn workspace_id(&self) -> Option<&str> {
         self.mcp_scope.workspace_id()
     }
@@ -430,6 +454,9 @@ impl TabSession {
 
     pub fn sync_after_external_scene_replace(&mut self) {
         self.set_file_path(None);
+        if !self.is_virtual_studio() {
+            self.bundle_kind = infer_bundle_kind(&self.scene, self.file_path());
+        }
         self.project_files
             .mark_baseline_revision(self.scene.revision);
         self.scene_generation = self.scene_generation.wrapping_add(1);
@@ -1110,5 +1137,27 @@ mod tests {
             .unwrap();
         assert_eq!(mgr.active_id(), asset_tab_id);
         assert!(!mgr.active().is_studio_workspace());
+    }
+
+    #[test]
+    fn pt02_sync_after_external_scene_replace_recomputes_bundle_kind_and_preserves_tier() {
+        let mut mgr = make_manager();
+        let (studio_scene, _) = create_project_scene(NewProjectKind::TesselStudio).unwrap();
+        let tab = mgr.active_mut();
+        assert_eq!(tab.bundle_kind, BundleKind::Asset);
+
+        // Replacing an asset tab's scene externally with a Studio scene updates bundle_kind.
+        tab.scene = studio_scene;
+        tab.sync_after_external_scene_replace();
+        assert_eq!(tab.bundle_kind, BundleKind::Studio);
+        assert_eq!(tab.inferred_project_kind(), NewProjectKind::TesselStudio);
+
+        // Replacing back externally with a MidHighPoly asset restores BundleKind::Asset and tier.
+        let (mhp_scene, _) = create_project_scene(NewProjectKind::MidHighPoly).unwrap();
+        tab.scene = mhp_scene;
+        tab.sync_after_external_scene_replace();
+        assert_eq!(tab.bundle_kind, BundleKind::Asset);
+        assert_eq!(tab.character_origin, NewProjectKind::MidHighPoly);
+        assert_eq!(tab.inferred_project_kind(), NewProjectKind::MidHighPoly);
     }
 }

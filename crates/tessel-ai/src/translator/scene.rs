@@ -6,10 +6,7 @@ use tessel_core::{
 };
 
 use super::helpers::*;
-use super::{
-    execute_tool_call_with_context, palette_summary_json, scene_summary_json_with_options,
-    SceneInspectOptions,
-};
+use super::{palette_summary_json, scene_summary_json_with_options, SceneInspectOptions};
 use crate::error::AiError;
 use crate::tools::ToolMode;
 
@@ -798,6 +795,10 @@ pub(super) fn execute(
                         continue;
                     }
                 };
+                let sub_grouped_ctx: Option<(&'static str, String)> =
+                    super::dispatch::grouped_tool_static_name(sub_name).and_then(|g| {
+                        super::dispatch::extract_grouped_action(&sub_args).map(|a| (g, a))
+                    });
                 let (sub_name, sub_args) =
                     match super::dispatch::resolve_grouped_tool_call(sub_name, &sub_args) {
                         Ok(Some((legacy_name, legacy_args))) => (legacy_name, legacy_args),
@@ -917,7 +918,7 @@ pub(super) fn execute(
                     succeeded += 1;
                     continue;
                 }
-                match execute_tool_call_with_context(
+                match super::execute_tool_call_with_runtime(
                     sub_name,
                     &sub_args,
                     work_scene,
@@ -925,6 +926,11 @@ pub(super) fn execute(
                     allowed_export_dir,
                     tool_modes,
                     active_workspace,
+                    None,
+                    super::TranslatorRuntime {
+                        grouped_call_ctx: sub_grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
+                        ..Default::default()
+                    },
                 ) {
                     Ok(val) => {
                         if !dry_run && is_disk_write_tool(sub_name) {
@@ -3056,7 +3062,12 @@ pub(super) fn execute(
             }
 
             let created_main_group = !scene.render_refs.contains_key(&main_gp);
-            let cmds = if created_main_group {
+            let expected_child_node_id = NodeId(if created_main_group {
+                scene.next_node_id().saturating_add(1)
+            } else {
+                scene.next_node_id()
+            });
+            let mut cmds = if created_main_group {
                 tessel_core::build_studio_group_init_commands(
                     main_group_name,
                     Some(child_group_name),
@@ -3070,23 +3081,24 @@ pub(super) fn execute(
                     transform: tessel_core::Transform::default(),
                 }]
             };
-            history.execute(scene, Command::Transaction(cmds))?;
 
             if zone_id.is_some() || occluder_role.is_some() || collision_profile.is_some() {
-                if let Some(mut entry) = scene.render_refs.get(&child_gp).cloned() {
-                    if let Some(z) = zone_id {
-                        entry.zone_id = z;
-                    }
-                    if let Some(r) = occluder_role {
-                        entry.occluder_role = r;
-                    }
-                    if let Some(c) = collision_profile {
-                        entry.collision_profile = c;
-                    }
-                    entry.dirty = true;
-                    history.execute(scene, Command::UpsertRenderRef(entry))?;
+                let mut entry = tessel_core::RenderRefEntry::new(child_gp.clone(), type_file);
+                entry.root_node_id = Some(expected_child_node_id);
+                entry.member_node_ids.insert(expected_child_node_id);
+                if let Some(z) = zone_id {
+                    entry.zone_id = z;
                 }
+                if let Some(r) = occluder_role {
+                    entry.occluder_role = r;
+                }
+                if let Some(c) = collision_profile {
+                    entry.collision_profile = c;
+                }
+                entry.dirty = true;
+                cmds.push(Command::UpsertRenderRef(entry));
             }
+            history.execute(scene, Command::Transaction(cmds))?;
 
             let main_root_id = scene
                 .render_refs
@@ -3130,6 +3142,11 @@ pub(super) fn execute(
                 None => tessel_core::GroupPath::single_asset_root(),
             };
 
+            if !scene.is_studio_workspace()
+                && group_path == tessel_core::GroupPath::single_asset_root()
+            {
+                tessel_core::validate_type_file_for_mode(scene.active_mode, target_type_file)?;
+            }
             tessel_core::validate_group_type_file_transition(scene, &group_path, target_type_file)?;
 
             let mut entry =
@@ -3149,8 +3166,173 @@ pub(super) fn execute(
                 "max_triangles_per_mesh": target_type_file.max_triangles_per_mesh()
             }))
         }
+        "scene_add_reference_plane" => execute_scene_add_reference_plane(
+            args,
+            scene,
+            history,
+            allowed_export_dir,
+            active_workspace,
+        ),
         other => Err(AiError::UnknownTool(other.to_string())),
     }
+}
+
+fn execute_scene_add_reference_plane(
+    args: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    allowed_export_dir: &Path,
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
+) -> Result<Value, AiError> {
+    let raw_name = parse_opt_str(args, "name")?
+        .ok_or_else(|| AiError::InvalidArguments("missing string 'name'".into()))?;
+    let name = raw_name.trim().to_string();
+    if name.is_empty() {
+        return Err(AiError::InvalidArguments("'name' cannot be empty".into()));
+    }
+
+    let raw_path = parse_opt_str(args, "path")?
+        .ok_or_else(|| AiError::InvalidArguments("missing string 'path'".into()))?;
+    if raw_path.trim().is_empty() {
+        return Err(AiError::InvalidArguments("'path' cannot be empty".into()));
+    }
+
+    let is_ws = active_workspace.is_some();
+    let resolved = tessel_io::resolve_sandbox_file_path(allowed_export_dir, raw_path, is_ws)?;
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "tga" | "tif" | "tiff" | "exr"
+    ) {
+        return Err(AiError::InvalidArguments(
+            "'path' must have a supported image extension (.png, .jpg, .jpeg, .webp, .tga, .tif, .tiff, .exr)".into(),
+        ));
+    }
+
+    let meta = std::fs::symlink_metadata(&resolved).map_err(|_| {
+        AiError::InvalidArguments(format!("reference image file not found: '{raw_path}'"))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(if is_ws {
+            tessel_io::IoError::WorkspaceAccessDenied(
+                "reference image path must not be a symlink".into(),
+            )
+            .into()
+        } else {
+            tessel_io::IoError::ExportPathDenied(
+                "reference image path must not be a symlink".into(),
+            )
+            .into()
+        });
+    }
+    if !meta.file_type().is_file() {
+        return Err(AiError::InvalidArguments(
+            "reference image 'path' must be a regular file".into(),
+        ));
+    }
+
+    let canon_root = std::fs::canonicalize(allowed_export_dir).map_err(|_| {
+        if is_ws {
+            AiError::Io(tessel_io::IoError::WorkspaceAccessDenied(
+                "workspace root directory cannot be canonicalized".into(),
+            ))
+        } else {
+            AiError::Io(tessel_io::IoError::ExportPathDenied(
+                "export root directory cannot be canonicalized".into(),
+            ))
+        }
+    })?;
+    let canon_file = std::fs::canonicalize(&resolved).map_err(|_| {
+        AiError::InvalidArguments(format!(
+            "reference image file cannot be canonicalized: '{raw_path}'"
+        ))
+    })?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err(if is_ws {
+            tessel_io::IoError::WorkspaceAccessDenied(
+                "reference image path escapes workspace directory".into(),
+            )
+            .into()
+        } else {
+            tessel_io::IoError::ExportPathDenied(
+                "reference image path escapes export directory".into(),
+            )
+            .into()
+        });
+    }
+
+    let position = parse_opt_vec3(args, "position")?.map_or([0.0, 0.0, 0.0], |v| v.to_array());
+
+    let size_arr = args.get("size").and_then(Value::as_array).ok_or_else(|| {
+        AiError::InvalidArguments("missing array 'size' ([width, height])".into())
+    })?;
+    if size_arr.len() != 2 {
+        return Err(AiError::InvalidArguments(
+            "'size' must have exactly 2 positive finite numbers [width, height]".into(),
+        ));
+    }
+    let mut size = [0.0f32; 2];
+    for (i, item) in size_arr.iter().enumerate() {
+        let v = item
+            .as_f64()
+            .ok_or_else(|| AiError::InvalidArguments(format!("'size[{i}]' must be a number")))?
+            as f32;
+        if !v.is_finite() || v <= 0.0 {
+            return Err(AiError::InvalidArguments(format!(
+                "'size[{i}]' must be finite and > 0.0"
+            )));
+        }
+        size[i] = v;
+    }
+
+    let opacity = read_opt_bounded_f32(args, "opacity", 0.0, 1.0)?.unwrap_or(0.5);
+
+    let rel_path = canon_file.strip_prefix(&canon_root).map_err(|_| {
+        AiError::InvalidArguments("reference image path escapes sandbox root".into())
+    })?;
+    let mut rel_parts = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                rel_parts.push(seg.to_string_lossy().into_owned());
+            }
+            _ => {
+                return Err(AiError::InvalidArguments(
+                    "reference image path must be a normalized relative path".into(),
+                ));
+            }
+        }
+    }
+    if rel_parts.is_empty() {
+        return Err(AiError::InvalidArguments(
+            "reference image path must point to a file".into(),
+        ));
+    }
+    let normalized_rel = rel_parts.join("/");
+
+    let plane = tessel_core::ReferenceImagePlane {
+        name: name.clone(),
+        path: normalized_rel.clone(),
+        position,
+        size,
+        opacity,
+    };
+    history.execute(scene, Command::AddReferenceImagePlane { plane })?;
+
+    Ok(json!({
+        "ok": true,
+        "index": scene.reference_planes.len().saturating_sub(1),
+        "reference_plane_count": scene.reference_planes.len(),
+        "name": name,
+        "path": normalized_rel,
+        "position": position,
+        "size": size,
+        "opacity": opacity
+    }))
 }
 
 pub(super) fn read_opt_bounded_f32(

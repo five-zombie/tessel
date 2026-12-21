@@ -31,11 +31,12 @@ use crate::change_session_store::TesselChangeSessionStore;
 use crate::error::AiError;
 use crate::mcp::McpProgressUpdate;
 
-/// Optional runtime services passed from MCP dispatch into translator handlers (`AR5`).
+/// Optional runtime services passed from MCP dispatch into translator handlers (`AR5`, `MG-01`).
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct TranslatorRuntime<'a> {
     pub change_sessions: Option<&'a Mutex<TesselChangeSessionStore>>,
     pub progress_tx: Option<&'a mpsc::SyncSender<McpProgressUpdate>>,
+    pub grouped_call_ctx: Option<(&'a str, &'a str)>,
 }
 
 pub use dispatch::resolve_grouped_tool_call;
@@ -195,7 +196,7 @@ pub(crate) fn execute_tool_call_with_runtime(
             .or_else(|| (name == "tessel_change").then(|| "apply".to_string()))
             .map(|a| (name, a))
     } else {
-        None
+        runtime.grouped_call_ctx.map(|(g, a)| (g, a.to_string()))
     };
     // Resolve action-dispatched grouped domain tools to their canonical legacy handler name and
     // normalized arguments BEFORE node_name resolution and centralized View Renderer / type_file guards.
@@ -386,7 +387,7 @@ pub(crate) fn execute_tool_call_with_runtime(
     }
 }
 
-fn execute_describe_action(
+pub(crate) fn execute_describe_action(
     group: &str,
     args: &Value,
     scene: &SceneState,

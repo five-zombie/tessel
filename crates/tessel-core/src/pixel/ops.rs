@@ -158,7 +158,7 @@ pub fn ellipse_points(start: PixelCoord, end: PixelCoord, filled: bool) -> Vec<P
     }
     // Reject spans exceeding the 4K canvas ceiling to prevent unbounded scanline buffers.
     let max_span = i64::from(super::MAX_PIXEL_CANVAS_DIM);
-    if orig_x1 - orig_x0 >= max_span || orig_y1 - orig_y0 >= max_span {
+    if orig_x1 - orig_x0 > max_span || orig_y1 - orig_y0 > max_span {
         return Vec::new();
     }
 
@@ -820,5 +820,23 @@ mod tests {
 
         let ell = ellipse_points(lo, hi, true);
         assert!(ell.is_empty());
+    }
+
+    #[test]
+    fn px03_ellipse_points_allows_exact_max_canvas_span() {
+        let max_dim = crate::MAX_PIXEL_CANVAS_DIM;
+        let outline = ellipse_points(
+            PixelCoord::new(0, 0),
+            PixelCoord::new(max_dim, max_dim),
+            false,
+        );
+        assert!(!outline.is_empty());
+
+        let too_wide = ellipse_points(
+            PixelCoord::new(0, 0),
+            PixelCoord::new(max_dim + 1, max_dim),
+            false,
+        );
+        assert!(too_wide.is_empty());
     }
 }

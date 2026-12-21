@@ -14,6 +14,27 @@ use tessel_core::{
     ViewportShadingMode, VoxelTool, VoxelVolume,
 };
 
+/// Maximum number of reference image planes retained when loading a bundle snapshot (`DP-01`).
+pub const MAX_REFERENCE_PLANES: usize = 16;
+
+/// Returns `true` iff `raw` is a safe relative reference-plane path: non-empty/non-whitespace,
+/// free of NUL bytes, no leading `/` or `\`, no Windows drive prefix (e.g. `C:` or `c:\`),
+/// and no `..` path component when split on `/` or `\` (`DP-01`).
+pub fn is_safe_reference_plane_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || raw.contains('\0') {
+        return false;
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    !trimmed.split(['/', '\\']).any(|segment| segment == "..")
+}
+
 /// Scene-wide workspace settings persisted once in `meta` (`.tessel`) or `studio/config` (`.tesselstudio`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneSettingsSnapshot {
@@ -207,7 +228,28 @@ impl SceneSettingsSnapshot {
         scene.stick_gizmo = self.stick_gizmo;
         scene.lookdev_preset = self.lookdev_preset;
         scene.camera_bookmarks = self.camera_bookmarks;
-        scene.reference_planes = self.reference_planes;
+        let original_plane_count = self.reference_planes.len();
+        let mut safe_planes: Vec<ReferenceImagePlane> = self
+            .reference_planes
+            .into_iter()
+            .filter(|p| is_safe_reference_plane_path(&p.path))
+            .collect();
+        let dropped_unsafe = original_plane_count.saturating_sub(safe_planes.len());
+        if dropped_unsafe > 0 {
+            tracing::warn!(
+                dropped_unsafe,
+                "Dropped untrusted reference plane path(s) from bundle settings snapshot"
+            );
+        }
+        if safe_planes.len() > MAX_REFERENCE_PLANES {
+            tracing::warn!(
+                original = safe_planes.len(),
+                max = MAX_REFERENCE_PLANES,
+                "Capped reference planes from bundle settings snapshot to safety limit"
+            );
+            safe_planes.truncate(MAX_REFERENCE_PLANES);
+        }
+        scene.reference_planes = safe_planes;
         scene.npr_look = self.npr_look;
         scene.post_process = self.post_process;
         scene.sumie = self.sumie;
@@ -248,11 +290,18 @@ pub struct BundleItemPayload {
 impl BundleItemPayload {
     pub fn extract_from_scene(scene: &SceneState, node_id: NodeId) -> Option<Self> {
         let node = scene.nodes.get(&node_id)?.clone();
+        let voxel_volume = scene.voxel_volumes.get(&node_id).cloned();
+        let mut voxel_flipbook = scene.voxel_flipbooks.get(&node_id).cloned();
+        if let (Some(vol), Some(fb)) = (voxel_volume.as_ref(), voxel_flipbook.as_mut()) {
+            if let Some(frame) = fb.frames.get_mut(fb.active_frame) {
+                frame.volume = vol.clone();
+            }
+        }
         Some(Self {
             node,
             pixel_canvas: scene.pixel_canvases.get(&node_id).cloned(),
-            voxel_volume: scene.voxel_volumes.get(&node_id).cloned(),
-            voxel_flipbook: scene.voxel_flipbooks.get(&node_id).cloned(),
+            voxel_volume,
+            voxel_flipbook,
             lowpoly_mesh: scene.lowpoly_meshes.get(&node_id).cloned(),
             scene_light: scene.scene_lights.get(&node_id).copied(),
             decal: scene.decals.get(&node_id).cloned(),
@@ -483,4 +532,49 @@ pub struct StudioRefFile {
 
 fn default_next_node_id() -> u64 {
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_plane(name: &str, path: &str) -> ReferenceImagePlane {
+        ReferenceImagePlane {
+            name: name.into(),
+            path: path.into(),
+            position: [0.0, 0.0, 0.0],
+            size: [1.0, 1.0],
+            opacity: 0.5,
+        }
+    }
+
+    #[test]
+    fn apply_to_scene_drops_untrusted_reference_plane_paths_and_caps_count() {
+        let mut snapshot = SceneSettingsSnapshot::from_scene(&SceneState::new());
+        snapshot.reference_planes = vec![
+            make_plane("abs_unix", "/etc/passwd"),
+            make_plane("traversal", "../secret.png"),
+            make_plane("win_drive", "C:\\secret.png"),
+            make_plane("win_drive_lower", "c:secret.png"),
+            make_plane("unc", "\\\\server\\share\\x.png"),
+            make_plane("nul", "refs/hero\0.png"),
+            make_plane("blank", "   "),
+            make_plane("safe", "refs/hero_front.png"),
+        ];
+
+        let mut scene = SceneState::new();
+        snapshot.apply_to_scene(&mut scene);
+
+        assert_eq!(scene.reference_planes.len(), 1);
+        assert_eq!(scene.reference_planes[0].path, "refs/hero_front.png");
+
+        // Cap at MAX_REFERENCE_PLANES (16) even when all paths are valid.
+        let mut capped_snapshot = SceneSettingsSnapshot::from_scene(&SceneState::new());
+        capped_snapshot.reference_planes = (0..24)
+            .map(|i| make_plane(&format!("p{i}"), &format!("refs/plane_{i}.png")))
+            .collect();
+        let mut capped_scene = SceneState::new();
+        capped_snapshot.apply_to_scene(&mut capped_scene);
+        assert_eq!(capped_scene.reference_planes.len(), MAX_REFERENCE_PLANES);
+    }
 }

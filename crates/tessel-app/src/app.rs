@@ -148,12 +148,14 @@ fn request_mode_switch(
         *pending = None;
         return Ok(());
     }
-    if let Some(current_kind) = NewProjectKind::from_app_mode(scene.active_mode) {
-        *character_origin = current_kind;
+    if is_canvas_mode(scene.active_mode) {
+        *character_origin = crate::tabs::infer_canvas_origin(scene);
     }
     if let Some(target_kind) = NewProjectKind::from_app_mode(target_mode) {
-        let must_start_new_project =
-            is_canvas_mode(scene.active_mode) || target_kind != *character_origin;
+        let returning_to_origin_poly =
+            target_mode == tessel_core::AppMode::LowPoly && character_origin.is_poly();
+        let matches_origin = target_kind == *character_origin || returning_to_origin_poly;
+        let must_start_new_project = is_canvas_mode(scene.active_mode) || !matches_origin;
         if must_start_new_project {
             if should_confirm_discard(scene, has_unsaved_changes, has_saved_file) {
                 *pending = Some(PendingModeSwitch { target_kind });
@@ -300,15 +302,63 @@ fn prepare_scene_for_bundle_save(scene: &mut SceneState, kind: tessel_io::Bundle
     let has_voxel = !scene.voxel_volumes.is_empty();
     let has_poly = !scene.lowpoly_meshes.is_empty();
     let inferred = if has_poly || scene.character_rig.is_some() {
-        GroupTypeFile::LowPoly
+        let max_tris = scene
+            .lowpoly_meshes
+            .values()
+            .map(|m| m.triangle_count())
+            .max()
+            .unwrap_or(0);
+        if max_tris <= GroupTypeFile::LowPoly.max_triangles_per_mesh() {
+            GroupTypeFile::LowPoly
+        } else if max_tris <= GroupTypeFile::LowMidPoly.max_triangles_per_mesh() {
+            GroupTypeFile::LowMidPoly
+        } else if max_tris <= GroupTypeFile::MidPoly.max_triangles_per_mesh() {
+            GroupTypeFile::MidPoly
+        } else {
+            GroupTypeFile::MidHighPoly
+        }
     } else if has_voxel {
         GroupTypeFile::Voxel
     } else if has_pixel {
         GroupTypeFile::Pixel
     } else {
-        GroupTypeFile::LowPoly
+        match scene.active_mode {
+            tessel_core::AppMode::Pixel => GroupTypeFile::Pixel,
+            tessel_core::AppMode::Voxel => GroupTypeFile::Voxel,
+            tessel_core::AppMode::LowPoly | tessel_core::AppMode::Character => {
+                GroupTypeFile::LowPoly
+            }
+        }
     };
     let _ = tessel_core::wrap_scene_into_studio_main_child(scene, "main", "items", inferred);
+}
+
+/// Resolves the active reference-plane sandbox root directory (`DP-01`):
+/// active tab's saved project parent directory, else active tab's bound workspace root,
+/// else the active export directory (`None` if unavailable).
+fn active_reference_plane_root(
+    tab: &TabSession,
+    workspaces: &[tessel_io::WorkspaceEntry],
+    export_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if let Some(parent) = tab
+        .file_path()
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return Some(parent.to_path_buf());
+    }
+    if let Some(ws_id) = tab.workspace_id() {
+        if let Some(ws) = workspaces.iter().find(|w| w.id == ws_id) {
+            if !ws.root_dir.as_os_str().is_empty() {
+                return Some(ws.root_dir.clone());
+            }
+        }
+    }
+    if !export_dir.as_os_str().is_empty() {
+        return Some(export_dir.to_path_buf());
+    }
+    None
 }
 
 fn save_scene_bundle_to_path(
@@ -630,6 +680,36 @@ fn handle_camera_tool_call(
     handle_camera_tool_call_with_aspect(tool_name, args, scene, viewport_cam, scene_cam, 16.0 / 9.0)
 }
 
+fn parse_camera_snap_from(args: &serde_json::Value) -> Result<&'static str, tessel_ai::AiError> {
+    use tessel_ai::AiError;
+    match args.get("from") {
+        None | Some(serde_json::Value::Null) => Ok("scene"),
+        Some(serde_json::Value::String(raw)) => {
+            if raw.chars().any(|c| {
+                (c.is_control() && c != '\t')
+                    || matches!(
+                        c,
+                        '\u{00A0}' | '\u{FEFF}' | '\u{200B}' | '\u{200C}' | '\u{200D}'
+                    )
+            }) {
+                return Err(AiError::InvalidArguments(
+                    "'from' must be 'scene' or 'viewport'".into(),
+                ));
+            }
+            match raw.trim_matches([' ', '\t']).to_ascii_lowercase().as_str() {
+                "scene" => Ok("scene"),
+                "viewport" => Ok("viewport"),
+                _ => Err(AiError::InvalidArguments(
+                    "'from' must be 'scene' or 'viewport'".into(),
+                )),
+            }
+        }
+        Some(_) => Err(AiError::InvalidArguments(
+            "'from' must be a string ('scene' or 'viewport')".into(),
+        )),
+    }
+}
+
 fn handle_camera_tool_call_with_aspect(
     tool_name: &str,
     args: &serde_json::Value,
@@ -639,6 +719,38 @@ fn handle_camera_tool_call_with_aspect(
     viewport_aspect: f32,
 ) -> Result<serde_json::Value, tessel_ai::AiError> {
     use tessel_ai::AiError;
+    if tool_name == "camera_snap" {
+        let from = parse_camera_snap_from(args)?;
+        let (target_label, snapped) = if from == "scene" {
+            let src = *scene_cam;
+            viewport_cam.target = src.target;
+            viewport_cam.yaw = src.yaw;
+            viewport_cam.pitch = src.pitch.clamp(-1.52, 1.52);
+            viewport_cam.set_distance(src.distance);
+            viewport_cam.fov_y_radians = src.fov_y_radians;
+            viewport_cam.orthographic = src.orthographic;
+            ("viewport", *viewport_cam)
+        } else {
+            let src = *viewport_cam;
+            scene_cam.target = src.target;
+            scene_cam.yaw = src.yaw;
+            scene_cam.pitch = src.pitch.clamp(-1.52, 1.52);
+            scene_cam.set_distance(src.distance);
+            scene_cam.fov_y_radians = src.fov_y_radians;
+            scene_cam.orthographic = src.orthographic;
+            ("scene", *scene_cam)
+        };
+        let framing = camera_framing_json(scene, &snapped, args, viewport_aspect)?;
+        return Ok(serde_json::json!({
+            "ok": true,
+            "from": from,
+            "target_camera": target_label,
+            "camera": camera_state_json(&snapped),
+            "viewport": camera_state_json(viewport_cam),
+            "scene": camera_state_json(scene_cam),
+            "framing": framing,
+        }));
+    }
     let is_scene = select_camera_target(args)?;
     let cam_label = if is_scene { "scene" } else { "viewport" };
     if tool_name == "camera_get" {
@@ -1167,11 +1279,7 @@ impl StudioState {
                         .map_err(tessel_ai::AiError::InvalidArguments)?;
                     self.quick_start.open = false;
                     self.reset_transient_ui_state();
-                    if let Some(kind) =
-                        NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode)
-                    {
-                        self.new_project_kind = kind;
-                    }
+                    self.new_project_kind = self.tabs.active().inferred_project_kind();
                     outcome.request_redraw = true;
                     let rel_path = tessel_ai::mcp::workspace::rel_display(&ws.root_dir, &resolved);
                     tracing::info!(
@@ -1299,7 +1407,12 @@ impl StudioState {
                 ) {
                     Ok(val) => {
                         if call_name != "camera_get" {
-                            if select_camera_target(&args).unwrap_or(false) {
+                            let target_is_scene = if call_name == "camera_snap" {
+                                parse_camera_snap_from(&args).is_ok_and(|from| from == "viewport")
+                            } else {
+                                select_camera_target(&args).unwrap_or(false)
+                            };
+                            if target_is_scene {
                                 target_tab.showcase_camera_target = Some(sc_goal);
                             } else {
                                 target_tab.camera_3d_target = Some(vp_goal);
@@ -1521,15 +1634,13 @@ impl StudioState {
                 let mutated = target_tab.scene.revision != prev_rev
                     || scene_replaced
                     || (!prev_dirty && target_tab.scene.dirty_viewport);
-                let active_mode_after = target_tab.scene.active_mode;
+                let next_project_kind = target_tab.inferred_project_kind();
                 if target_tab.is_dirty() != prev_tab_dirty {
                     outcome.request_redraw = true;
                 }
                 if scene_replaced && is_active_tab {
                     self.reset_transient_ui_state();
-                    if let Some(kind) = NewProjectKind::from_app_mode(active_mode_after) {
-                        self.new_project_kind = kind;
-                    }
+                    self.new_project_kind = next_project_kind;
                     self.quick_start.has_recovery =
                         self.tabs.active().project_files.has_recovery_snapshot();
                 }
@@ -1572,9 +1683,7 @@ impl StudioState {
             .active_mut()
             .replace_scene(scene, history, clear_recovery);
         self.reset_transient_ui_state();
-        if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode) {
-            self.new_project_kind = kind;
-        }
+        self.new_project_kind = self.tabs.active().inferred_project_kind();
         if clear_recovery {
             self.quick_start.has_recovery =
                 self.tabs.active().project_files.has_recovery_snapshot();
@@ -1586,9 +1695,7 @@ impl StudioState {
     fn sync_after_external_scene_replace(&mut self) {
         self.tabs.active_mut().sync_after_external_scene_replace();
         self.reset_transient_ui_state();
-        if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode) {
-            self.new_project_kind = kind;
-        }
+        self.new_project_kind = self.tabs.active().inferred_project_kind();
         self.quick_start.has_recovery = self.tabs.active().project_files.has_recovery_snapshot();
     }
 
@@ -1619,10 +1726,7 @@ impl StudioState {
         self.ai_state.cancel_if_bound_to_tab(id);
         if self.tabs.close_tab(id) && was_active {
             self.reset_transient_ui_state();
-            if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode)
-            {
-                self.new_project_kind = kind;
-            }
+            self.new_project_kind = self.tabs.active().inferred_project_kind();
         }
     }
 
@@ -1636,9 +1740,7 @@ impl StudioState {
             return false;
         }
         self.reset_transient_ui_state();
-        if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode) {
-            self.new_project_kind = kind;
-        }
+        self.new_project_kind = self.tabs.active().inferred_project_kind();
         true
     }
 
@@ -1691,11 +1793,7 @@ impl StudioState {
             Ok(_) => {
                 self.quick_start.open = false;
                 self.reset_transient_ui_state();
-                if let Some(kind) =
-                    NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode)
-                {
-                    self.new_project_kind = kind;
-                }
+                self.new_project_kind = self.tabs.active().inferred_project_kind();
                 self.settings.record_recent_project(path);
                 if let Err(err) = self.settings.save(&self.paths) {
                     tracing::error!("{err}");
@@ -1896,9 +1994,7 @@ impl StudioState {
         self.finalize_active_tab_interactions(ctx);
         let vs_tab_id = self.tabs.open_virtual_studio_tab(parent_id, extraction)?;
         self.reset_transient_ui_state();
-        if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode) {
-            self.new_project_kind = kind;
-        }
+        self.new_project_kind = self.tabs.active().inferred_project_kind();
         let tab = self.tabs.active_mut();
         ui::viewport::focus_camera_on_selection_or_scene(&tab.scene, &mut tab.camera_3d);
         Ok(vs_tab_id)
@@ -2898,7 +2994,17 @@ impl GpuState {
             {
                 let tab = studio.tabs.active_mut();
                 if studio.settings.ui_visibility.animation_timeline {
-                    ui::timeline::show_timeline(ctx, &mut tab.scene, &mut tab.history);
+                    let live_cam = if tab.render_preview {
+                        &tab.showcase_camera
+                    } else {
+                        &tab.camera_3d
+                    };
+                    ui::timeline::show_timeline_with_camera(
+                        ctx,
+                        &mut tab.scene,
+                        &mut tab.history,
+                        Some(live_cam),
+                    );
                 }
                 if studio.settings.ui_visibility.left_toolbar {
                     let prev_compact = studio.settings.ui_visibility.left_toolbar_compact;
@@ -2939,6 +3045,12 @@ impl GpuState {
                 let mut ui_vis = studio.settings.ui_visibility;
                 let prev_tab = ui_vis.active_inspector_tab;
                 let active_tab_id = studio.tabs.active_id();
+                let ref_plane_root = active_reference_plane_root(
+                    studio.tabs.active(),
+                    &studio.settings.workspaces,
+                    &studio.export_dialog.output_dir,
+                );
+                ui::inspector::set_active_reference_plane_root(ctx, ref_plane_root.as_deref());
                 let tab = studio.tabs.active_mut();
                 rig_io.merge(ui::inspector::show_inspector(
                     ctx,
@@ -2980,11 +3092,13 @@ impl GpuState {
                 let tab = studio.tabs.active_mut();
                 let rev = tab.scene.revision;
                 tab.finish_save(saved_path, rev);
+                studio.new_project_kind = studio.tabs.active().inferred_project_kind();
             }
             if let Some(opened_path) = studio.ai_state.last_opened_path.take() {
                 let tab = studio.tabs.active_mut();
                 let rev = tab.scene.revision;
                 tab.finish_open(opened_path, rev);
+                studio.new_project_kind = studio.tabs.active().inferred_project_kind();
             }
             ui::set_converter_dialog_open(ctx, studio.converter_dialog.open);
             let pointer_lock_active = {
@@ -3139,18 +3253,22 @@ impl GpuState {
                     },
                 );
             }
-            if let Some(current_kind) =
-                NewProjectKind::from_app_mode(studio.tabs.active().scene.active_mode)
-            {
-                studio.tabs.active_mut().character_origin = current_kind;
+            if is_canvas_mode(studio.tabs.active().scene.active_mode) {
+                let inferred = crate::tabs::infer_canvas_origin(&studio.tabs.active().scene);
+                studio.tabs.active_mut().character_origin = inferred;
             }
             if let Some(target_tier) = requested_poly_entry {
                 let target_kind = NewProjectKind::from_poly_entry_tier(target_tier);
                 let tab = studio.tabs.active();
+                let returning_from_character = !tab.is_studio_workspace()
+                    && tab.scene.active_mode == tessel_core::AppMode::Character
+                    && tab.character_origin.matches_poly_entry_tier(target_tier);
                 let already_active = !tab.is_studio_workspace()
                     && tab.scene.active_mode == tessel_core::AppMode::LowPoly
                     && tab.scene.single_asset_type_file() == target_tier;
-                if !already_active {
+                if returning_from_character {
+                    requested_mode = Some(tessel_core::AppMode::LowPoly);
+                } else if !already_active {
                     let has_unsaved = tab.is_dirty();
                     let has_saved_file = tab.project_files.current_path.is_some();
                     if should_confirm_discard(&tab.scene, has_unsaved, has_saved_file) {
@@ -4615,13 +4733,22 @@ impl GpuState {
             studio.toggle_live_mcp();
         }
         if rotate_mcp {
-            let next = rotate_mcp_token(&studio.paths);
-            studio.mcp_token = next.clone();
-            if let Some(handle) = studio.live_mcp.as_mut() {
-                handle.set_token(next);
+            match rotate_mcp_token(&studio.paths) {
+                Ok(next) => {
+                    studio.mcp_token = next.clone();
+                    if let Some(handle) = studio.live_mcp.as_mut() {
+                        handle.set_token(next);
+                    }
+                    studio.mcp_dialog.status_message =
+                        Some("Rotated MCP token. Update your client config.".into());
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to rotate MCP token");
+                    studio.last_error = Some(err.clone());
+                    studio.mcp_dialog.status_message =
+                        Some(format!("Token rotation failed: {err}"));
+                }
             }
-            studio.mcp_dialog.status_message =
-                Some("Rotated MCP token. Update your client config.".into());
         }
         if top_actions.save_project || top_actions.save_as_project || save_and_quit {
             if studio.tabs.active().is_virtual_studio()
@@ -4916,6 +5043,13 @@ impl GpuState {
             .set_walkthrough_capsule(walkthrough_capsule);
         self.sync_cursor_lock(studio);
         studio.mcp_debouncer.flush();
+        let ref_plane_root = active_reference_plane_root(
+            studio.tabs.active(),
+            &studio.settings.workspaces,
+            &studio.export_dialog.output_dir,
+        );
+        self.viewport_renderer
+            .set_reference_plane_root(ref_plane_root);
         {
             let tab = studio.tabs.active_mut();
             self.viewport_renderer.sync_scene_with_draft(
@@ -7168,5 +7302,121 @@ mod tests {
             .find_mcp_target_tab_mut(Some("ws_unknown"))
             .is_none());
         assert_eq!(studio.tabs.len(), tab_count_before);
+    }
+
+    #[test]
+    fn camera_snap_syncs_both_directions_and_rejects_invalid_from() {
+        let scene = SceneState::new();
+        let mut viewport_cam = OrbitCamera::default();
+        let mut scene_cam = OrbitCamera::default_showcase();
+        scene_cam.target = glam::Vec3::new(1.5, 2.0, -3.5);
+        scene_cam.yaw = 0.75;
+        scene_cam.pitch = 2.4; // intentionally exceeds clamp limit
+        scene_cam.set_distance(7.25);
+        scene_cam.set_fov_degrees(38.0);
+        scene_cam.set_orthographic(true);
+
+        // 1. Default (missing `from`) snaps viewport_cam <- scene_cam and clamps pitch.
+        let res_default = handle_camera_tool_call(
+            "camera_snap",
+            &serde_json::json!({}),
+            &scene,
+            &mut viewport_cam,
+            &mut scene_cam,
+        )
+        .unwrap();
+        assert_eq!(res_default["ok"], true);
+        assert_eq!(res_default["from"], "scene");
+        assert_eq!(res_default["target_camera"], "viewport");
+        assert!(res_default.get("camera").is_some());
+        assert!(res_default.get("viewport").is_some());
+        assert!(res_default.get("scene").is_some());
+        assert!(res_default.get("framing").is_some());
+        assert!((viewport_cam.target - scene_cam.target).length() < 1e-5);
+        assert!((viewport_cam.yaw - scene_cam.yaw).abs() < 1e-5);
+        assert!((viewport_cam.pitch - 1.52).abs() < 1e-5);
+        assert!((viewport_cam.distance - 7.25).abs() < 1e-5);
+        assert!((viewport_cam.fov_y_radians - scene_cam.fov_y_radians).abs() < 1e-5);
+        assert!(viewport_cam.orthographic);
+
+        // 2. Explicit `from: "viewport"` snaps scene_cam <- viewport_cam.
+        viewport_cam.target = glam::Vec3::new(-2.0, 0.5, 4.0);
+        viewport_cam.yaw = -1.1;
+        viewport_cam.pitch = -0.45;
+        viewport_cam.set_distance(4.5);
+        viewport_cam.set_fov_degrees(52.0);
+        viewport_cam.set_orthographic(false);
+
+        let res_vp = handle_camera_tool_call(
+            "camera_snap",
+            &serde_json::json!({ "from": "viewport" }),
+            &scene,
+            &mut viewport_cam,
+            &mut scene_cam,
+        )
+        .unwrap();
+        assert_eq!(res_vp["ok"], true);
+        assert_eq!(res_vp["from"], "viewport");
+        assert_eq!(res_vp["target_camera"], "scene");
+        assert!((scene_cam.target - viewport_cam.target).length() < 1e-5);
+        assert!((scene_cam.yaw - viewport_cam.yaw).abs() < 1e-5);
+        assert!((scene_cam.pitch - viewport_cam.pitch).abs() < 1e-5);
+        assert!((scene_cam.distance - 4.5).abs() < 1e-5);
+        assert!((scene_cam.fov_y_radians - viewport_cam.fov_y_radians).abs() < 1e-5);
+        assert!(!scene_cam.orthographic);
+
+        // 3. Explicit null `from` defaults to `"scene"`.
+        let res_null = handle_camera_tool_call(
+            "camera_snap",
+            &serde_json::json!({ "from": null }),
+            &scene,
+            &mut viewport_cam,
+            &mut scene_cam,
+        )
+        .unwrap();
+        assert_eq!(res_null["from"], "scene");
+        assert_eq!(res_null["target_camera"], "viewport");
+
+        // 3b. Spaces and tabs are trimmed/accepted to match `normalize_strict_enum_str` (`DP-19`).
+        for (raw, expected_from) in [
+            ("\t scene \t", "scene"),
+            ("viewport\t", "viewport"),
+            ("  SCENE  ", "scene"),
+        ] {
+            let res_ws = handle_camera_tool_call(
+                "camera_snap",
+                &serde_json::json!({ "from": raw }),
+                &scene,
+                &mut viewport_cam,
+                &mut scene_cam,
+            )
+            .unwrap();
+            assert_eq!(res_ws["from"], expected_from);
+        }
+
+        // 4. Invalid `from` values are strictly rejected.
+        for bad in [
+            serde_json::json!({ "from": "other" }),
+            serde_json::json!({ "from": "" }),
+            serde_json::json!({ "from": 123 }),
+            serde_json::json!({ "from": true }),
+            serde_json::json!({ "from": "scene\n" }),
+            serde_json::json!({ "from": "scene\r" }),
+            serde_json::json!({ "from": "\u{00A0}scene" }),
+            serde_json::json!({ "from": "viewport\u{200B}" }),
+            serde_json::json!({ "from": "\u{FEFF}scene" }),
+        ] {
+            assert!(
+                handle_camera_tool_call(
+                    "camera_snap",
+                    &bad,
+                    &scene,
+                    &mut viewport_cam,
+                    &mut scene_cam
+                )
+                .is_err(),
+                "expected camera_snap to reject {bad}"
+            );
+        }
     }
 }

@@ -1277,6 +1277,7 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
         Command::SaveCameraBookmark { .. } => "SaveCameraBookmark",
         Command::DeleteCameraBookmark { .. } => "DeleteCameraBookmark",
         Command::AddReferenceImagePlane { .. } => "AddReferenceImagePlane",
+        Command::RemoveReferenceImagePlane { .. } => "RemoveReferenceImagePlane",
         Command::SetNprLookParams { .. } => "SetNprLookParams",
         Command::SetPostProcess(_) => "SetPostProcess",
         Command::SetSumieSettings(_) => "SetSumieSettings",

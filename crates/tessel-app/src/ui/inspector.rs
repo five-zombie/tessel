@@ -43,7 +43,49 @@ pub struct DirectAiUiState {
     pub last_opened_path: Option<std::path::PathBuf>,
 }
 
+fn project_tool_io_kind(name: &str, arguments: &serde_json::Value) -> Option<&'static str> {
+    match name {
+        "project_save" => Some("save"),
+        "project_open" => Some("open"),
+        "project" => {
+            let action = arguments
+                .get("action")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    arguments
+                        .get("args")
+                        .and_then(|a| a.get("action"))
+                        .and_then(|v| v.as_str())
+                })?
+                .trim()
+                .to_ascii_lowercase();
+            match action.as_str() {
+                "save" => Some("save"),
+                "open" => Some("open"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 impl DirectAiUiState {
+    fn record_project_tool_paths(&mut self, call: &PlannedToolCall, val: &serde_json::Value) {
+        match project_tool_io_kind(&call.name, &call.arguments) {
+            Some("save") => {
+                if let Some(p) = val.get("output_path").and_then(|v| v.as_str()) {
+                    self.last_saved_path = Some(std::path::PathBuf::from(p));
+                }
+            }
+            Some("open") => {
+                if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
+                    self.last_opened_path = Some(std::path::PathBuf::from(p));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Cancels any in-flight or pending confirmation Direct AI task bound to `closed_tab_id` (`F-06`).
     pub fn cancel_if_bound_to_tab(&mut self, closed_tab_id: crate::tabs::TabId) {
         if self.origin_tab_id == Some(closed_tab_id) {
@@ -106,15 +148,7 @@ impl DirectAiUiState {
                         allowed_export_dir,
                     ) {
                         Ok(val) => {
-                            if call.name == "project_save" {
-                                if let Some(p) = val.get("output_path").and_then(|v| v.as_str()) {
-                                    self.last_saved_path = Some(std::path::PathBuf::from(p));
-                                }
-                            } else if call.name == "project_open" {
-                                if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
-                                    self.last_opened_path = Some(std::path::PathBuf::from(p));
-                                }
-                            }
+                            self.record_project_tool_paths(call, &val);
                             summary_lines.push(format!("[OK] {}", call.name));
                         }
                         Err(err) => summary_lines.push(format!("[ERR] {}: {err}", call.name)),
@@ -161,15 +195,7 @@ impl DirectAiUiState {
                 allowed_export_dir,
             ) {
                 Ok(val) => {
-                    if call.name == "project_save" {
-                        if let Some(p) = val.get("output_path").and_then(|v| v.as_str()) {
-                            self.last_saved_path = Some(std::path::PathBuf::from(p));
-                        }
-                    } else if call.name == "project_open" {
-                        if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
-                            self.last_opened_path = Some(std::path::PathBuf::from(p));
-                        }
-                    }
+                    self.record_project_tool_paths(call, &val);
                     lines.push(format!("[APPROVED OK] {}", call.name));
                 }
                 Err(err) => lines.push(format!("[APPROVED ERR] {}: {err}", call.name)),
@@ -283,6 +309,23 @@ fn show_inspector_group<R>(
     .default_open(default_open)
     .show(ui, add_body)
     .body_returned
+}
+
+/// Stores the active reference-plane sandbox root directory for the current frame (`DP-01`).
+pub fn set_active_reference_plane_root(ctx: &egui::Context, root: Option<&Path>) {
+    let key = egui::Id::new("tessel_active_reference_plane_root");
+    ctx.data_mut(|d| {
+        d.insert_temp(key, root.map(Path::to_path_buf));
+    });
+}
+
+fn get_active_reference_plane_root(ctx: &egui::Context) -> Option<std::path::PathBuf> {
+    ctx.data(|d| {
+        d.get_temp::<Option<std::path::PathBuf>>(egui::Id::new(
+            "tessel_active_reference_plane_root",
+        ))
+    })
+    .flatten()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -658,6 +701,25 @@ pub fn show_inspector(
                                 true,
                                 |ui| {
                                     show_environment_and_grid_section(ui, scene, history);
+                                },
+                            );
+                        }
+                        if scene.active_mode != AppMode::Pixel {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            show_inspector_group(
+                                ui,
+                                "inspector_group_reference_planes",
+                                "Reference Planes",
+                                false,
+                                |ui| {
+                                    show_reference_planes_section(
+                                        ui,
+                                        scene,
+                                        history,
+                                        allowed_export_dir,
+                                    );
                                 },
                             );
                         }
@@ -1774,23 +1836,31 @@ fn show_character_rig_section(
                         }
                     });
                     ui.add_space(4.0);
-                    let hide_src_id = egui::Id::new(("dp4_split_voxel_hide_src", selected_id));
+                    let hide_src_id =
+                        egui::Id::new(("dp4_split_voxel_hide_src", scene.scene_uid(), selected_id));
                     let mut hide_source = ui
                         .ctx()
                         .data(|d| d.get_temp::<bool>(hide_src_id))
                         .unwrap_or(true);
+                    let regions_id =
+                        egui::Id::new(("dp4_split_voxel_regions", scene.scene_uid(), selected_id));
+                    let mut regions = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<Vec<tessel_core::VoxelBoneRegion>>(regions_id))
+                        .unwrap_or_default();
+                    regions.retain(|r| bones.iter().any(|b| b.id == r.bone_id));
+                    let non_empty = scene
+                        .voxel_volumes
+                        .get(&selected_id)
+                        .is_some_and(|v| !v.is_empty());
                     ui.horizontal_wrapped(|ui| {
-                        let non_empty = scene
-                            .voxel_volumes
-                            .get(&selected_id)
-                            .is_some_and(|v| !v.is_empty());
                         if ui
                             .add_enabled(
                                 non_empty,
                                 egui::Button::new("Auto-Split to Rigid Bone Parts").small(),
                             )
                             .on_hover_text(
-                                "Partition this VoxelVolume into rigid child VoxelVolume parts, each bound to its nearest bone",
+                                "Partition this VoxelVolume into rigid child VoxelVolume parts using explicit bone regions (if any) plus nearest-bone fallback",
                             )
                             .clicked()
                         {
@@ -1800,15 +1870,147 @@ fn show_character_rig_section(
                                 scene,
                                 Command::SplitVoxelVolumeByRig {
                                     node_id: selected_id,
-                                    regions: Vec::new(),
+                                    regions: regions.clone(),
                                     hide_source,
                                 },
                             );
                         }
+                        if ui
+                            .add_enabled(
+                                !bones.is_empty(),
+                                egui::Button::new("+ Region").small(),
+                            )
+                            .on_hover_text(
+                                "Add an explicit voxel-space AABB bone region override for splitting",
+                            )
+                            .clicked()
+                        {
+                            if let Some(first_bone) = bones.first() {
+                                let (min, max) = scene
+                                    .voxel_volumes
+                                    .get(&selected_id)
+                                    .and_then(|v| v.bounds())
+                                    .unwrap_or((
+                                        tessel_core::VoxelCoord::new(0, 0, 0),
+                                        tessel_core::VoxelCoord::new(4, 4, 4),
+                                    ));
+                                regions.push(tessel_core::VoxelBoneRegion {
+                                    bone_id: first_bone.id,
+                                    min,
+                                    max,
+                                });
+                            }
+                        }
                         ui.checkbox(&mut hide_source, "Hide original");
                     });
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(hide_src_id, hide_source));
+                    if !regions.is_empty() {
+                        let mut remove_idx: Option<usize> = None;
+                        for (idx, reg) in regions.iter_mut().enumerate() {
+                            ui.push_id(("voxel_bone_region_row", selected_id, idx), |ui| {
+                                let bone_lbl = bones
+                                    .iter()
+                                    .find(|b| b.id == reg.bone_id)
+                                    .map(|b| b.name.as_str())
+                                    .unwrap_or("Bone");
+                                ui.horizontal_wrapped(|ui| {
+                                    egui::ComboBox::from_id_salt((
+                                        "voxel_bone_region_combo",
+                                        selected_id,
+                                        idx,
+                                    ))
+                                    .width(96.0)
+                                    .selected_text(bone_lbl)
+                                    .show_ui(ui, |ui| {
+                                        for bone in &bones {
+                                            ui.selectable_value(
+                                                &mut reg.bone_id,
+                                                bone.id,
+                                                &bone.name,
+                                            );
+                                        }
+                                    });
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("Remove bone region override")
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Min")
+                                            .size(9.5)
+                                            .color(tokens::ON_SURFACE_VARIANT),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut reg.min.x)
+                                            .range(
+                                                -tessel_core::MAX_VOXEL_COORD_ABS
+                                                    ..=tessel_core::MAX_VOXEL_COORD_ABS,
+                                            )
+                                            .prefix("X "),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut reg.min.y)
+                                            .range(
+                                                -tessel_core::MAX_VOXEL_COORD_ABS
+                                                    ..=tessel_core::MAX_VOXEL_COORD_ABS,
+                                            )
+                                            .prefix("Y "),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut reg.min.z)
+                                            .range(
+                                                -tessel_core::MAX_VOXEL_COORD_ABS
+                                                    ..=tessel_core::MAX_VOXEL_COORD_ABS,
+                                            )
+                                            .prefix("Z "),
+                                    );
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Max")
+                                            .size(9.5)
+                                            .color(tokens::ON_SURFACE_VARIANT),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut reg.max.x)
+                                            .range(
+                                                -tessel_core::MAX_VOXEL_COORD_ABS
+                                                    ..=tessel_core::MAX_VOXEL_COORD_ABS,
+                                            )
+                                            .prefix("X "),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut reg.max.y)
+                                            .range(
+                                                -tessel_core::MAX_VOXEL_COORD_ABS
+                                                    ..=tessel_core::MAX_VOXEL_COORD_ABS,
+                                            )
+                                            .prefix("Y "),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut reg.max.z)
+                                            .range(
+                                                -tessel_core::MAX_VOXEL_COORD_ABS
+                                                    ..=tessel_core::MAX_VOXEL_COORD_ABS,
+                                            )
+                                            .prefix("Z "),
+                                    );
+                                });
+                            });
+                        }
+                        if let Some(idx) = remove_idx {
+                            if idx < regions.len() {
+                                regions.remove(idx);
+                            }
+                        }
+                    }
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(hide_src_id, hide_source);
+                        d.insert_temp(regions_id, regions);
+                    });
                 }
                 ui.add_space(4.0);
                 if ui
@@ -4724,6 +4926,11 @@ fn show_transform_section(
                 });
             let allows_morphs =
                 explicit_morph_tier.is_none_or(|t| !t.is_poly() || t.allows_morph_targets());
+            let is_lowpoly_mesh = scene.lowpoly_meshes.contains_key(&node_id);
+            let mesh_vertex_count = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .map_or(0, |m| m.vertices.len());
             let morph_entries: Vec<(String, f32)> = scene
                 .lowpoly_meshes
                 .get(&node_id)
@@ -4734,7 +4941,7 @@ fn show_transform_section(
                         .collect()
                 })
                 .unwrap_or_default();
-            if !morph_entries.is_empty() || !allows_morphs {
+            if is_lowpoly_mesh {
                 ui.label(
                     RichText::new("Morph Targets / Blend Shapes")
                         .strong()
@@ -4755,9 +4962,11 @@ fn show_transform_section(
                         .character_rig
                         .as_ref()
                         .is_some_and(|r| !r.animations.is_empty());
+                let has_any_morph = !morph_entries.is_empty();
                 ui.add_enabled_ui(allows_morphs, |ui| {
-                    for (m_name, cur_w) in morph_entries {
-                        ui.push_id(&m_name, |ui| {
+                    for (m_name, cur_w) in &morph_entries {
+                        let cur_w = *cur_w;
+                        ui.push_id(m_name, |ui| {
                             let mut w = cur_w;
                             let has_key_at_playhead =
                                 scene.character_rig.as_ref().is_some_and(|rig| {
@@ -4767,7 +4976,7 @@ fn show_transform_section(
                                         .is_some_and(|clip| {
                                             clip.morph_tracks.iter().any(|tr| {
                                                 tr.node == node_id
-                                                    && tr.target == m_name
+                                                    && tr.target == *m_name
                                                     && tr.keys.iter().any(|k| {
                                                         (k.time_secs - play_t).abs() <= 1e-3
                                                     })
@@ -4776,12 +4985,12 @@ fn show_transform_section(
                                 });
                             ui.horizontal(|ui| {
                                 let resp =
-                                    ui.add(egui::Slider::new(&mut w, 0.0..=1.0).text(&m_name));
+                                    ui.add(egui::Slider::new(&mut w, 0.0..=1.0).text(m_name));
                                 if resp.changed() || resp.drag_stopped() {
                                     let target_name = m_name.clone();
                                     super::commit_debounced_command(
                                         ui.ctx(),
-                                        egui::Id::new(("morph_weight_debounce", node_id, &m_name)),
+                                        egui::Id::new(("morph_weight_debounce", node_id, m_name)),
                                         history,
                                         scene,
                                         resp.changed(),
@@ -4850,6 +5059,90 @@ fn show_transform_section(
                             });
                         });
                     }
+
+                    // Morph Target Authoring (`PL-07`)
+                    let author_id = egui::Id::new(("morph_author_ui", scene.scene_uid(), node_id));
+                    let mut author = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<MorphAuthorUiState>(author_id))
+                        .unwrap_or_default();
+                    let max_vert = mesh_vertex_count.saturating_sub(1);
+                    if author.vertex_index > max_vert {
+                        author.vertex_index = max_vert;
+                    }
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut author.target_name)
+                                .desired_width(96.0)
+                                .hint_text("Morph name"),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut author.vertex_index)
+                                .range(0..=max_vert)
+                                .prefix("Vert #"),
+                        )
+                        .on_hover_text("Target vertex index on this mesh");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut author.delta[0])
+                                .speed(0.01)
+                                .range(-10.0..=10.0)
+                                .prefix("dX "),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut author.delta[1])
+                                .speed(0.01)
+                                .range(-10.0..=10.0)
+                                .prefix("dY "),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut author.delta[2])
+                                .speed(0.01)
+                                .range(-10.0..=10.0)
+                                .prefix("dZ "),
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let target_trimmed = author.target_name.trim();
+                        let can_add = !target_trimmed.is_empty() && mesh_vertex_count > 0;
+                        if ui
+                            .add_enabled(can_add, egui::Button::new("Add Morph Delta").small())
+                            .on_hover_text(
+                                "Add/accumulate a vertex delta onto the named morph target",
+                            )
+                            .clicked()
+                        {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::AddMorphDelta {
+                                    node_id,
+                                    name: target_trimmed.to_string(),
+                                    vertex_ids: vec![author.vertex_index],
+                                    delta: glam::Vec3::from_array(author.delta),
+                                },
+                            );
+                        }
+                        if ui
+                            .add_enabled(has_any_morph, egui::Button::new("Clear Morphs").small())
+                            .on_hover_text("Clear all morph targets on this mesh")
+                            .clicked()
+                        {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::ClearMorphs {
+                                    node_id,
+                                    name: None,
+                                },
+                            );
+                        }
+                    });
+                    ui.ctx().data_mut(|d| d.insert_temp(author_id, author));
                 });
                 ui.add_space(6.0);
             }
@@ -5252,8 +5545,7 @@ fn show_scene_budget_section(ui: &mut egui::Ui, scene: &SceneState) {
         }
         return;
     }
-    let active_tier = scene.active_type_file();
-    let max_triangles = active_tier.preflight_default_max_triangles();
+    let max_triangles = scene.active_preflight_max_triangles();
     let report = tessel_core::preflight_check_scene(scene, max_triangles);
     let b = &report.budget;
     ui.label(
@@ -6893,6 +7185,337 @@ fn show_environment_and_grid_section(
     }
 }
 
+#[derive(Clone)]
+struct ReferencePlaneUiState {
+    name: String,
+    path: String,
+    position: [f32; 3],
+    size: [f32; 2],
+    opacity: f32,
+}
+
+impl Default for ReferencePlaneUiState {
+    fn default() -> Self {
+        Self {
+            name: "Reference".to_string(),
+            path: String::new(),
+            position: [0.0, 1.0, -2.0],
+            size: [2.0, 2.0],
+            opacity: 0.6,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MorphAuthorUiState {
+    target_name: String,
+    vertex_index: usize,
+    delta: [f32; 3],
+}
+
+impl Default for MorphAuthorUiState {
+    fn default() -> Self {
+        Self {
+            target_name: "BlendShape".to_string(),
+            vertex_index: 0,
+            delta: [0.0, 0.1, 0.0],
+        }
+    }
+}
+
+fn truncate_path_display(path: &str, max_chars: usize) -> String {
+    let char_count = path.chars().count();
+    if char_count <= max_chars {
+        return path.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let tail: String = path
+        .chars()
+        .rev()
+        .take(keep)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("…{tail}")
+}
+
+fn show_reference_planes_section(
+    ui: &mut egui::Ui,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    allowed_export_dir: &Path,
+) {
+    if scene.active_mode == AppMode::Pixel {
+        return;
+    }
+    let locked = scene.is_view_renderer_locked();
+    let active_root = get_active_reference_plane_root(ui.ctx()).or_else(|| {
+        (!allowed_export_dir.as_os_str().is_empty()).then(|| allowed_export_dir.to_path_buf())
+    });
+    let at_plane_limit = scene.reference_planes.len() >= tessel_core::MAX_REFERENCE_IMAGE_PLANES;
+    let state_id = egui::Id::new(("tessel_ref_plane_ui", scene.scene_uid()));
+    let mut st = ui
+        .ctx()
+        .data(|d| d.get_temp::<ReferencePlaneUiState>(state_id))
+        .unwrap_or_default();
+
+    ui.add_enabled_ui(!locked, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Name")
+                    .size(10.5)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut st.name)
+                    .desired_width(130.0)
+                    .hint_text("Front Ref"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut st.path)
+                    .desired_width(130.0)
+                    .hint_text("Relative image path…"),
+            );
+            if ui
+                .small_button("Browse...")
+                .on_hover_text("Choose a reference image inside the active project or export folder")
+                .clicked()
+            {
+                let mut dialog = rfd::FileDialog::new().add_filter(
+                    "Images",
+                    &["png", "jpg", "jpeg", "webp", "tga", "tif", "tiff", "exr"],
+                );
+                if let Some(root_dir) = active_root.as_deref() {
+                    if root_dir.is_dir() {
+                        dialog = dialog.set_directory(root_dir);
+                    }
+                }
+                if let Some(picked) = dialog.pick_file() {
+                    if let Some(root_dir) = active_root.as_deref() {
+                        match (
+                            std::fs::canonicalize(root_dir),
+                            std::fs::canonicalize(&picked),
+                        ) {
+                            (Ok(canon_root), Ok(canon_picked)) => {
+                                match canon_picked.strip_prefix(&canon_root) {
+                                    Ok(rel) => {
+                                        let rel_str = rel
+                                            .components()
+                                            .map(|c| c.as_os_str().to_string_lossy())
+                                            .collect::<Vec<_>>()
+                                            .join("/");
+                                        if rel_str.is_empty() {
+                                            super::push_ui_error(
+                                                ui.ctx(),
+                                                "Reference image path must be a file inside the active project or export folder.",
+                                            );
+                                        } else {
+                                            if st.name.trim().is_empty() || st.name == "Reference" {
+                                                if let Some(stem) =
+                                                    picked.file_stem().and_then(|s| s.to_str())
+                                                {
+                                                    let trimmed = stem.trim();
+                                                    if !trimmed.is_empty() {
+                                                        st.name = trimmed.to_string();
+                                                    }
+                                                }
+                                            }
+                                            st.path = rel_str;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        super::push_ui_error(
+                                            ui.ctx(),
+                                            format!(
+                                                "Reference image must be inside '{}'. Copy it into the project or export folder first.",
+                                                canon_root.display()
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            (Err(err), _) => {
+                                super::push_ui_error(
+                                    ui.ctx(),
+                                    format!(
+                                        "Reference image folder '{}' is not accessible: {err}",
+                                        root_dir.display()
+                                    ),
+                                );
+                            }
+                            (_, Err(err)) => {
+                                super::push_ui_error(
+                                    ui.ctx(),
+                                    format!("Selected reference image is not accessible: {err}"),
+                                );
+                            }
+                        }
+                    } else {
+                        super::push_ui_error(
+                            ui.ctx(),
+                            "No active project or export directory is available for reference images.",
+                        );
+                    }
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Pos")
+                    .size(10.5)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+            ui.add(
+                egui::DragValue::new(&mut st.position[0])
+                    .speed(0.05)
+                    .prefix("X "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut st.position[1])
+                    .speed(0.05)
+                    .prefix("Y "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut st.position[2])
+                    .speed(0.05)
+                    .prefix("Z "),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Size")
+                    .size(10.5)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+            ui.add(
+                egui::DragValue::new(&mut st.size[0])
+                    .speed(0.05)
+                    .range(0.05..=200.0)
+                    .prefix("W "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut st.size[1])
+                    .speed(0.05)
+                    .range(0.05..=200.0)
+                    .prefix("H "),
+            );
+        });
+        ui.add(egui::Slider::new(&mut st.opacity, 0.0..=1.0).text("Opacity"));
+        let can_add =
+            !at_plane_limit && !st.name.trim().is_empty() && !st.path.trim().is_empty();
+        let add_tooltip = if at_plane_limit {
+            format!(
+                "Maximum {} reference planes reached. Remove a plane to add another.",
+                tessel_core::MAX_REFERENCE_IMAGE_PLANES
+            )
+        } else {
+            "Add a 3D viewport reference image plane".to_string()
+        };
+        if ui
+            .add_enabled(can_add, egui::Button::new("Add Plane").small())
+            .on_hover_text(add_tooltip)
+            .clicked()
+        {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::AddReferenceImagePlane {
+                    plane: tessel_core::ReferenceImagePlane {
+                        name: st.name.trim().to_string(),
+                        path: st.path.trim().to_string(),
+                        position: st.position,
+                        size: st.size,
+                        opacity: st.opacity.clamp(0.0, 1.0),
+                    },
+                },
+            );
+        }
+        if at_plane_limit {
+            ui.label(
+                RichText::new(format!(
+                    "Limit reached ({}/{}).",
+                    scene.reference_planes.len(),
+                    tessel_core::MAX_REFERENCE_IMAGE_PLANES
+                ))
+                .size(9.5)
+                .color(tokens::ON_SURFACE_VARIANT),
+            );
+        }
+    });
+
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
+
+    ui.add_space(4.0);
+    if scene.reference_planes.is_empty() {
+        ui.label(
+            RichText::new(format!(
+                "No reference planes loaded (0/{}).",
+                tessel_core::MAX_REFERENCE_IMAGE_PLANES
+            ))
+            .size(10.0)
+            .color(tokens::ON_SURFACE_VARIANT),
+        );
+    } else {
+        ui.label(
+            RichText::new(format!(
+                "Loaded Planes ({}/{})",
+                scene.reference_planes.len(),
+                tessel_core::MAX_REFERENCE_IMAGE_PLANES
+            ))
+            .strong()
+            .size(10.5)
+            .color(tokens::ON_SURFACE),
+        );
+        let mut remove_idx: Option<usize> = None;
+        for (idx, plane) in scene.reference_planes.iter().enumerate() {
+            ui.push_id(("ref_plane_item", idx), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({:.2}×{:.2}, {:.0}%)",
+                            plane.name,
+                            plane.size[0],
+                            plane.size[1],
+                            plane.opacity * 100.0
+                        ))
+                        .size(10.5)
+                        .color(tokens::ON_SURFACE),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!locked, egui::Button::new("×").small())
+                            .on_hover_text("Remove reference plane")
+                            .clicked()
+                        {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                });
+                let short_path = truncate_path_display(&plane.path, 32);
+                ui.label(
+                    RichText::new(short_path)
+                        .monospace()
+                        .size(9.5)
+                        .color(tokens::ON_SURFACE_VARIANT),
+                )
+                .on_hover_text(&plane.path);
+            });
+        }
+        if let Some(index) = remove_idx {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::RemoveReferenceImagePlane { index },
+            );
+        }
+    }
+}
+
 fn apply_provider_selection(
     ai_state: &mut DirectAiUiState,
     settings: &crate::settings::AppSettings,
@@ -7075,6 +7698,13 @@ struct VoxelVolumeOpsUiState {
     hollow_thickness: u32,
     mirror_copy: bool,
     replace_from: u8,
+    flood_seed: [i32; 3],
+    region_min: [i32; 3],
+    region_max: [i32; 3],
+    extrude_axis: tessel_core::VoxelAxis,
+    extrude_distance: i32,
+    move_offset: [i32; 3],
+    move_copy: bool,
 }
 
 impl Default for VoxelVolumeOpsUiState {
@@ -7083,6 +7713,13 @@ impl Default for VoxelVolumeOpsUiState {
             hollow_thickness: 1,
             mirror_copy: false,
             replace_from: 1,
+            flood_seed: [0, 0, 0],
+            region_min: [0, 0, 0],
+            region_max: [3, 3, 3],
+            extrude_axis: tessel_core::VoxelAxis::Y,
+            extrude_distance: 2,
+            move_offset: [2, 0, 0],
+            move_copy: false,
         }
     }
 }
@@ -7226,7 +7863,7 @@ fn show_voxel_volume_section(
     );
     ui.add_space(3.0);
 
-    let state_id = egui::Id::new("tessel_dp3_voxel_ops_ui");
+    let state_id = egui::Id::new(("tessel_dp3_voxel_ops_ui", scene.scene_uid(), node_id));
     let mut ops_ui = ui
         .ctx()
         .data(|d| d.get_temp::<VoxelVolumeOpsUiState>(state_id))
@@ -7396,6 +8033,317 @@ fn show_voxel_volume_section(
                             scene,
                             Command::SetVoxels { node_id, edits },
                         );
+                    }
+                }
+            }
+        }
+    });
+
+    ui.add_space(4.0);
+    // 5. Flood Fill 3D (`VX-05`)
+    ui.label(
+        RichText::new("Flood Fill 3D")
+            .size(11.0)
+            .strong()
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut ops_ui.flood_seed[0])
+                .range(-tessel_core::MAX_VOXEL_COORD_ABS..=tessel_core::MAX_VOXEL_COORD_ABS)
+                .prefix("X "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut ops_ui.flood_seed[1])
+                .range(-tessel_core::MAX_VOXEL_COORD_ABS..=tessel_core::MAX_VOXEL_COORD_ABS)
+                .prefix("Y "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut ops_ui.flood_seed[2])
+                .range(-tessel_core::MAX_VOXEL_COORD_ABS..=tessel_core::MAX_VOXEL_COORD_ABS)
+                .prefix("Z "),
+        );
+        if ui
+            .add_enabled(voxel_count > 0, egui::Button::new("Fill Active").small())
+            .on_hover_text("6-connected 3D flood fill from seed with active palette color")
+            .clicked()
+        {
+            let seed = tessel_core::VoxelCoord::new(
+                ops_ui.flood_seed[0],
+                ops_ui.flood_seed[1],
+                ops_ui.flood_seed[2],
+            );
+            if let Some(v) = scene.voxel_volumes.get(&node_id) {
+                let edits = tessel_core::voxel::ops::flood_fill_3d_edits(
+                    v,
+                    seed,
+                    Some(scene.active_color),
+                    tessel_core::MAX_VOXEL_OP_EDITS,
+                );
+                if edits.is_empty() {
+                    super::push_ui_error(
+                        ui.ctx(),
+                        "Flood Fill 3D produced no edits (seed already matches color or is outside volume bounds).",
+                    );
+                } else {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetVoxels { node_id, edits },
+                    );
+                }
+            }
+        }
+        if ui
+            .add_enabled(voxel_count > 0, egui::Button::new("Erase").small())
+            .on_hover_text("6-connected 3D flood erase starting at seed")
+            .clicked()
+        {
+            let seed = tessel_core::VoxelCoord::new(
+                ops_ui.flood_seed[0],
+                ops_ui.flood_seed[1],
+                ops_ui.flood_seed[2],
+            );
+            if let Some(v) = scene.voxel_volumes.get(&node_id) {
+                let edits = tessel_core::voxel::ops::flood_fill_3d_edits(
+                    v,
+                    seed,
+                    None,
+                    tessel_core::MAX_VOXEL_OP_EDITS,
+                );
+                if edits.is_empty() {
+                    super::push_ui_error(
+                        ui.ctx(),
+                        "Flood Fill 3D erase produced no edits (seed voxel is already empty).",
+                    );
+                } else {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetVoxels { node_id, edits },
+                    );
+                }
+            }
+        }
+    });
+
+    ui.add_space(4.0);
+    // 6. Region AABB (shared by Extrude Region & Move / Copy Region, `VX-05`)
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Region Bounds")
+                .size(11.0)
+                .strong()
+                .color(tokens::ON_SURFACE),
+        );
+        if ui
+            .add_enabled(voxel_count > 0, egui::Button::new("Fit Bounds").small())
+            .on_hover_text("Populate Region Min/Max from occupied volume bounds")
+            .clicked()
+        {
+            if let Some((mn, mx)) = scene.voxel_volumes.get(&node_id).and_then(|v| v.bounds()) {
+                ops_ui.region_min = [mn.x, mn.y, mn.z];
+                ops_ui.region_max = [mx.x, mx.y, mx.z];
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Min")
+                .size(10.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        ui.add(
+            egui::DragValue::new(&mut ops_ui.region_min[0])
+                .range(-tessel_core::MAX_VOXEL_COORD_ABS..=tessel_core::MAX_VOXEL_COORD_ABS)
+                .prefix("X "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut ops_ui.region_min[1])
+                .range(-tessel_core::MAX_VOXEL_COORD_ABS..=tessel_core::MAX_VOXEL_COORD_ABS)
+                .prefix("Y "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut ops_ui.region_min[2])
+                .range(-tessel_core::MAX_VOXEL_COORD_ABS..=tessel_core::MAX_VOXEL_COORD_ABS)
+                .prefix("Z "),
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Max")
+                .size(10.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        ui.add(
+            egui::DragValue::new(&mut ops_ui.region_max[0])
+                .range(-tessel_core::MAX_VOXEL_COORD_ABS..=tessel_core::MAX_VOXEL_COORD_ABS)
+                .prefix("X "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut ops_ui.region_max[1])
+                .range(-tessel_core::MAX_VOXEL_COORD_ABS..=tessel_core::MAX_VOXEL_COORD_ABS)
+                .prefix("Y "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut ops_ui.region_max[2])
+                .range(-tessel_core::MAX_VOXEL_COORD_ABS..=tessel_core::MAX_VOXEL_COORD_ABS)
+                .prefix("Z "),
+        );
+    });
+
+    // 6a. Extrude Region (`VX-05`)
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Extrude")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        for (lbl, axis) in [
+            ("X", tessel_core::VoxelAxis::X),
+            ("Y", tessel_core::VoxelAxis::Y),
+            ("Z", tessel_core::VoxelAxis::Z),
+        ] {
+            if ui
+                .selectable_label(ops_ui.extrude_axis == axis, lbl)
+                .clicked()
+            {
+                ops_ui.extrude_axis = axis;
+            }
+        }
+        let prev_dist = ops_ui.extrude_distance;
+        if ui
+            .add(
+                egui::DragValue::new(&mut ops_ui.extrude_distance)
+                    .range(-64..=64)
+                    .prefix("Dist "),
+            )
+            .on_hover_text("Extrude distance in voxels (-64..=64, non-zero)")
+            .changed()
+            && ops_ui.extrude_distance == 0
+        {
+            ops_ui.extrude_distance = if prev_dist > 0 { -1 } else { 1 };
+        }
+        if ops_ui.extrude_distance == 0 {
+            ops_ui.extrude_distance = 1;
+        }
+        if ui
+            .add_enabled(voxel_count > 0, egui::Button::new("Extrude").small())
+            .on_hover_text("Extrude the leading face of occupied voxels inside Region Bounds")
+            .clicked()
+        {
+            let min = tessel_core::VoxelCoord::new(
+                ops_ui.region_min[0],
+                ops_ui.region_min[1],
+                ops_ui.region_min[2],
+            );
+            let max = tessel_core::VoxelCoord::new(
+                ops_ui.region_max[0],
+                ops_ui.region_max[1],
+                ops_ui.region_max[2],
+            );
+            if let Some(v) = scene.voxel_volumes.get(&node_id) {
+                match tessel_core::extrude_region_edits(
+                    v,
+                    min,
+                    max,
+                    ops_ui.extrude_axis,
+                    ops_ui.extrude_distance,
+                    tessel_core::MAX_VOXEL_OP_EDITS,
+                ) {
+                    Ok(edits) if !edits.is_empty() => {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::SetVoxels { node_id, edits },
+                        );
+                    }
+                    Ok(_) => {
+                        super::push_ui_error(
+                            ui.ctx(),
+                            "Extrude Region produced no edits (no occupied voxels inside region).",
+                        );
+                    }
+                    Err(err) => {
+                        super::push_ui_error(ui.ctx(), format!("Extrude Region failed: {err}"));
+                    }
+                }
+            }
+        }
+    });
+
+    // 6b. Move / Copy Region (`VX-05`)
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Move/Copy")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        ui.add(
+            egui::DragValue::new(&mut ops_ui.move_offset[0])
+                .range(-tessel_core::MAX_VOXEL_COORD_ABS..=tessel_core::MAX_VOXEL_COORD_ABS)
+                .prefix("dX "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut ops_ui.move_offset[1])
+                .range(-tessel_core::MAX_VOXEL_COORD_ABS..=tessel_core::MAX_VOXEL_COORD_ABS)
+                .prefix("dY "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut ops_ui.move_offset[2])
+                .range(-tessel_core::MAX_VOXEL_COORD_ABS..=tessel_core::MAX_VOXEL_COORD_ABS)
+                .prefix("dZ "),
+        );
+        ui.checkbox(&mut ops_ui.move_copy, "Copy")
+            .on_hover_text("Keep original voxels (unchecked = move region)");
+        if ui
+            .add_enabled(voxel_count > 0, egui::Button::new("Apply").small())
+            .on_hover_text("Move or copy occupied voxels inside Region Bounds by offset")
+            .clicked()
+        {
+            let min = tessel_core::VoxelCoord::new(
+                ops_ui.region_min[0],
+                ops_ui.region_min[1],
+                ops_ui.region_min[2],
+            );
+            let max = tessel_core::VoxelCoord::new(
+                ops_ui.region_max[0],
+                ops_ui.region_max[1],
+                ops_ui.region_max[2],
+            );
+            let offset = tessel_core::VoxelCoord::new(
+                ops_ui.move_offset[0],
+                ops_ui.move_offset[1],
+                ops_ui.move_offset[2],
+            );
+            if let Some(v) = scene.voxel_volumes.get(&node_id) {
+                match tessel_core::move_or_copy_region_edits(
+                    v,
+                    min,
+                    max,
+                    offset,
+                    ops_ui.move_copy,
+                    tessel_core::MAX_VOXEL_OP_EDITS,
+                ) {
+                    Ok(edits) if !edits.is_empty() => {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::SetVoxels { node_id, edits },
+                        );
+                    }
+                    Ok(_) => {
+                        super::push_ui_error(
+                            ui.ctx(),
+                            "Move/Copy Region produced no edits (empty region or zero offset).",
+                        );
+                    }
+                    Err(err) => {
+                        super::push_ui_error(ui.ctx(), format!("Move/Copy Region failed: {err}"));
                     }
                 }
             }
@@ -11001,5 +11949,77 @@ mod tests {
         assert!(tick_voxel_flipbook_preview(&mut scene, node_id, 0.12).is_some());
         assert_eq!(scene.voxel_flipbooks[&node_id].active_frame, 0);
         assert!(scene.revision > rev_before);
+    }
+
+    #[test]
+    fn direct_ai_records_project_save_and_open_for_legacy_and_grouped_tools() {
+        let mut st = DirectAiUiState::default();
+
+        // Legacy names
+        st.record_project_tool_paths(
+            &PlannedToolCall {
+                name: "project_save".into(),
+                arguments: serde_json::json!({}),
+            },
+            &serde_json::json!({ "output_path": "/tmp/legacy_save.tessel" }),
+        );
+        assert_eq!(
+            st.last_saved_path.as_deref(),
+            Some(std::path::Path::new("/tmp/legacy_save.tessel"))
+        );
+        st.record_project_tool_paths(
+            &PlannedToolCall {
+                name: "project_open".into(),
+                arguments: serde_json::json!({}),
+            },
+            &serde_json::json!({ "path": "/tmp/legacy_open.tessel" }),
+        );
+        assert_eq!(
+            st.last_opened_path.as_deref(),
+            Some(std::path::Path::new("/tmp/legacy_open.tessel"))
+        );
+
+        // Grouped `project` with top-level `action`
+        st.record_project_tool_paths(
+            &PlannedToolCall {
+                name: "project".into(),
+                arguments: serde_json::json!({ "action": "save" }),
+            },
+            &serde_json::json!({ "output_path": "/tmp/grouped_save.tessel" }),
+        );
+        assert_eq!(
+            st.last_saved_path.as_deref(),
+            Some(std::path::Path::new("/tmp/grouped_save.tessel"))
+        );
+
+        // Grouped `project` with nested `args.action`
+        st.record_project_tool_paths(
+            &PlannedToolCall {
+                name: "project".into(),
+                arguments: serde_json::json!({ "args": { "action": "open" } }),
+            },
+            &serde_json::json!({ "path": "/tmp/grouped_open.tessel" }),
+        );
+        assert_eq!(
+            st.last_opened_path.as_deref(),
+            Some(std::path::Path::new("/tmp/grouped_open.tessel"))
+        );
+
+        // Non-save/open action must not overwrite recorded paths
+        st.record_project_tool_paths(
+            &PlannedToolCall {
+                name: "project".into(),
+                arguments: serde_json::json!({ "action": "new" }),
+            },
+            &serde_json::json!({ "output_path": "/tmp/ignored.tessel", "path": "/tmp/ignored.tessel" }),
+        );
+        assert_eq!(
+            st.last_saved_path.as_deref(),
+            Some(std::path::Path::new("/tmp/grouped_save.tessel"))
+        );
+        assert_eq!(
+            st.last_opened_path.as_deref(),
+            Some(std::path::Path::new("/tmp/grouped_open.tessel"))
+        );
     }
 }

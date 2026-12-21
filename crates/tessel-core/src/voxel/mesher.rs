@@ -1,3 +1,4 @@
+use crate::error::CoreError;
 use crate::palette::{Palette, PaletteIndex};
 
 use super::chunk::CHUNK_SIZE;
@@ -38,20 +39,28 @@ struct MaskCell {
 /// and CCW front-face winding (Right-Handed Y-Up).
 /// `unit_scale` maps 1 voxel to world meters (e.g. `0.1` or `1.0`).
 ///
-/// # Limitations
-/// Volumes whose bounding-box span exceeds `513` voxels along any axis return an empty
-/// `VoxelMeshOutput` as a memory-safety cap on the 2D greedy-meshing slice mask.
-pub fn greedy_mesh_volume(volume: &VoxelVolume, unit_scale: f32) -> VoxelMeshOutput {
+/// # Errors
+/// Returns [`CoreError::OutOfBounds`] when `unit_scale` is non-finite or `<= 0.0`, or when the
+/// volume's bounding-box span exceeds [`super::ops::GREEDY_MESH_MAX_SPAN`] (`513`) voxels along
+/// any axis.
+pub fn try_greedy_mesh_volume(
+    volume: &VoxelVolume,
+    unit_scale: f32,
+) -> Result<VoxelMeshOutput, CoreError> {
+    if !unit_scale.is_finite() || unit_scale <= 0.0 {
+        return Err(CoreError::OutOfBounds);
+    }
     let mut output = VoxelMeshOutput::default();
     let Some((min_b, max_b)) = volume.bounds() else {
-        return output;
+        return Ok(output);
     };
 
+    let max_span = i64::from(super::ops::GREEDY_MESH_MAX_SPAN);
     let dx = i64::from(max_b.x) - i64::from(min_b.x) + 1;
     let dy = i64::from(max_b.y) - i64::from(min_b.y) + 1;
     let dz = i64::from(max_b.z) - i64::from(min_b.z) + 1;
-    if dx <= 0 || dy <= 0 || dz <= 0 || dx > 513 || dy > 513 || dz > 513 {
-        return output;
+    if dx <= 0 || dy <= 0 || dz <= 0 || dx > max_span || dy > max_span || dz > max_span {
+        return Err(CoreError::OutOfBounds);
     }
     let dims = [dx as usize, dy as usize, dz as usize];
     let origin = [min_b.x, min_b.y, min_b.z];
@@ -228,7 +237,20 @@ pub fn greedy_mesh_volume(volume: &VoxelVolume, unit_scale: f32) -> VoxelMeshOut
         }
     }
 
-    output
+    Ok(output)
+}
+
+/// Runs deterministic Greedy Meshing across the entire `VoxelVolume` with per-vertex AO
+/// and CCW front-face winding (Right-Handed Y-Up).
+/// `unit_scale` maps 1 voxel to world meters (e.g. `0.1` or `1.0`).
+///
+/// # Limitations
+/// Volumes whose bounding-box span exceeds [`super::ops::GREEDY_MESH_MAX_SPAN`] (`513`) voxels
+/// along any axis (or non-finite `unit_scale`) return an empty `VoxelMeshOutput` as a
+/// memory-safety cap on the 2D greedy-meshing slice mask. Prefer [`try_greedy_mesh_volume`]
+/// when callers need an explicit [`CoreError::OutOfBounds`] instead of a silent empty fallback.
+pub fn greedy_mesh_volume(volume: &VoxelVolume, unit_scale: f32) -> VoxelMeshOutput {
+    try_greedy_mesh_volume(volume, unit_scale).unwrap_or_default()
 }
 
 /// Runs split Greedy Meshing across `volume` using `palette` transmission hints (`H3`):
@@ -241,6 +263,9 @@ pub fn greedy_mesh_volume_split(
     palette: &Palette,
     unit_scale: f32,
 ) -> SplitVoxelMeshOutput {
+    if !unit_scale.is_finite() || unit_scale <= 0.0 {
+        return SplitVoxelMeshOutput::default();
+    }
     let mut is_translucent_slot = [false; 256];
     let mut any_translucent_palette = false;
     for raw in 1u8..=255 {
@@ -1171,5 +1196,83 @@ mod tests {
             c000.opaque.vertices.iter().any(|v| v.ao < 0.99),
             "expected cross-chunk corner/edge AO occlusion in chunk (0,0,0)"
         );
+    }
+
+    #[test]
+    fn vx08_try_greedy_mesh_volume_enforces_span_limit_and_matches_wrapper() {
+        let color = PaletteIndex::new(3).unwrap();
+
+        // Empty volume succeeds with an empty mesh.
+        let empty = VoxelVolume::new();
+        assert_eq!(
+            try_greedy_mesh_volume(&empty, 0.1),
+            Ok(VoxelMeshOutput::default())
+        );
+
+        // Non-finite or non-positive unit_scale is rejected explicitly (`DP-18`).
+        assert_eq!(
+            try_greedy_mesh_volume(&empty, f32::NAN),
+            Err(CoreError::OutOfBounds)
+        );
+        assert_eq!(
+            try_greedy_mesh_volume(&empty, f32::INFINITY),
+            Err(CoreError::OutOfBounds)
+        );
+        assert_eq!(
+            try_greedy_mesh_volume(&empty, 0.0),
+            Err(CoreError::OutOfBounds)
+        );
+        assert_eq!(
+            try_greedy_mesh_volume(&empty, -0.5),
+            Err(CoreError::OutOfBounds)
+        );
+        let mut pal = Palette::default();
+        if let Some(mut entry) = pal.get(color).cloned() {
+            entry.transmission = 0.5;
+            pal.set(color, entry);
+        }
+        let mut glass_vol = VoxelVolume::new();
+        glass_vol.set(VoxelCoord::new(0, 0, 0), Some(color));
+        assert_eq!(
+            greedy_mesh_volume_split(&glass_vol, &pal, 0.0),
+            SplitVoxelMeshOutput::default()
+        );
+        assert_eq!(
+            greedy_mesh_volume_split(&glass_vol, &pal, -1.0),
+            SplitVoxelMeshOutput::default()
+        );
+        assert_eq!(
+            greedy_mesh_volume_split(&glass_vol, &pal, f32::NAN),
+            SplitVoxelMeshOutput::default()
+        );
+
+        // Valid volume matches greedy_mesh_volume 1:1.
+        let mut valid = VoxelVolume::new();
+        for x in 0..4 {
+            for y in 0..3 {
+                valid.set(VoxelCoord::new(x, y, 0), Some(color));
+            }
+        }
+        let fallible = try_greedy_mesh_volume(&valid, 0.1).unwrap();
+        let wrapper = greedy_mesh_volume(&valid, 0.1);
+        assert_eq!(fallible, wrapper);
+        assert_eq!(fallible.indices.len(), 36);
+
+        // Exact max span (513: -256..=256) succeeds.
+        let mut max_ok = VoxelVolume::new();
+        max_ok.set(VoxelCoord::new(-256, 0, 0), Some(color));
+        max_ok.set(VoxelCoord::new(256, 0, 0), Some(color));
+        let ok_mesh = try_greedy_mesh_volume(&max_ok, 0.1).unwrap();
+        assert_eq!(ok_mesh.indices.len(), 72);
+
+        // Span 514 (-257..=256) exceeds GREEDY_MESH_MAX_SPAN and returns Err(CoreError::OutOfBounds).
+        let mut too_wide = VoxelVolume::new();
+        too_wide.set(VoxelCoord::new(-257, 0, 0), Some(color));
+        too_wide.set(VoxelCoord::new(256, 0, 0), Some(color));
+        assert_eq!(
+            try_greedy_mesh_volume(&too_wide, 0.1),
+            Err(CoreError::OutOfBounds)
+        );
+        assert!(greedy_mesh_volume(&too_wide, 0.1).indices.is_empty());
     }
 }

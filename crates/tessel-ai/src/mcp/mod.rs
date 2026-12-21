@@ -30,13 +30,13 @@ pub use workspace::{
 const MCP_SERVER_INSTRUCTIONS: &str = "\
 Tessel is a 3D & 2D asset creation studio (Pixel, Voxel, Poly, Character) using a Right-Handed +Y Up, +Z Front coordinate system (1 voxel = 0.1m; Left = +X, Right = -X).
 Recommended workflow:
-0. Progressive Disclosure: `tools/list` exposes 17 compact domain routers. For exact parameter schemas of any action, call `<group>(action=\"describe\", target_action=\"<action>\")` (or batch `actions: [...]`) or read `tessel://tools/{group}/{action}` (all 294 legacy tool names also work directly).
+0. Progressive Disclosure: `tools/list` exposes 17 compact domain routers. For exact parameter schemas of any action, call `<group>(action=\"describe\", target_action=\"<action>\")` (or batch `actions: [...]`) or read `tessel://tools/{group}/{action}` (all 299 legacy tool names also work directly).
 1. Call `scene_inspect` (supports `group_path`, `limit`/`offset` pagination, `include_bounds: false` to read O(1) `studio/ref` `world_aabb`, `summary_only`, and `include_palette: false`) or read `tessel://scene/summary`, `tessel://palette/current`, and `tessel://recipes/scene_batch` before editing, or call `scene_clear` to start fresh. Add custom colors to slots 1..=255 with `palette_set_color` (`rgb` or `hex` `#RRGGBB`/`#RRGGBBAA`, optional `alpha`/`roughness`/`metallic`/`emissive`). Use `tessel_change` (paginated `max_targets` 250–500, `execution_deadline_ms` 2500ms, `gpu_rebuild_budget <= 32`, `cursor`/`next_cursor`, `dry_run`, zero-clone Delta-Journal rollback) or `scene_batch` (up to 512 calls, `\"$N.field\"` chaining) for fast multi-step builds, `project_import_module` (contextual `.tessel`/`.glb`/`.obj` import rejecting nested `.tesselstudio`), `project_convert_legacy` (legacy v1/v2 `.tessel` converter with `.bak`), `viewport_set_view_renderer` (strict read-only walkthrough lock + `camera_walk_noclip`/`spawn_character_helper`), `scene_select_node` to focus a node, `scene_rename_node` to label parts, `scene_set_node_transform` to pose nodes, `scene_set_parent` to group, `scene_set_lighting` for studio key light, and `scene_add_light` / `scene_update_light` / `scene_list_lights` for multi-light `point` / `spot` / `rim` nodes, and `scene_add_decal` for screen-space depth-projected surface decals (`crack`/`moss`/`stain`/`custom`).
 2. Pixel & Voxel modes: in Pixel mode use `pixel_create_canvas` (default 32×32, up to 4096×4096, Top-Left origin), `pixel_resize_canvas`, `pixel_add_layer`, `pixel_set_layer` (`visible`/`opacity`), `pixel_delete_layer`, `pixel_rename_layer`, `pixel_reorder_layer`, `pixel_merge_layer_down`, `pixel_set_onion_skin`, `pixel_draw` (`mirror_x`/`mirror_y`, `palette_index: null` to erase), `pixel_draw_line`, `pixel_draw_rect`, `pixel_draw_circle`, `pixel_draw_ellipse`, `pixel_flood_fill` (contiguous or `global: true`), `pixel_add_frame`, `pixel_set_active_frame`, `pixel_delete_frame`, `pixel_duplicate_frame`, `pixel_reorder_frame`, `pixel_set_fps`, `pixel_inspect`, `pixel_export_sprite_sheet`, and `pixel_convert_to_voxel`. In Voxel mode use `voxel_create_volume`, `voxel_set_voxels`, `voxel_fill_box`, `voxel_fill_ellipsoid` (bounds ±256, `palette_index: null` to carve, `mirror_x`/`mirror_y`/`mirror_z`), `voxel_inspect`, `voxel_import` (`.vox`), and `voxel_convert_to_lowpoly` (blocky `greedy` or organic `dual_contouring`/`laplacian` smooth remesh).
 3. Poly mode (low-poly through mid-high-poly): build rotational shapes (helmets, visors, boots, domes) with `mesh_create_lathe` (`profile`, `segments`, `angle_deg`, `cap_ends`), build flat/extruded silhouettes (neckties, armor plates, buckles, weapons) with `mesh_create_extruded_polygon` (`points`, `depth`), build tapered organic shapes (torsos, limbs, backpacks, stocks) with `mesh_create_loft` (`sections`, `cap_ends`), generate low-poly heightmap/fBm terrains with `mesh_create_terrain` (`width`, `depth`, `subdiv_x`, `subdiv_z`, `height_scale`, `heights`, `palette_bands`), create bespoke geometry via `mesh_create_raw` (`vertices`, `faces` with per-face `palette_index` & optional `uvs`), compose primitives via `mesh_create_primitive` (`cube`, `plane`, `cylinder`, `cone`, `sphere`, `torus`, `capsule`; `size` accepts scalar >= 0.0005 or `[sx, sy, sz]`; optional `segments`, `smooth_shading`, `auto_smooth_angle_deg`; `anchor`: `\"bottom\"` default, `\"center\"`, or `\"top\"`), generate curved straps/cables with `mesh_create_curve_tube`, create alpha-textured crossed-plane or camera-facing cards (steam, foliage, flame, glow) with `mesh_create_billboard`, join parts with `mesh_join`, run manifold-safe CSG Booleans (`union`/`difference`/`intersection`) with `mesh_boolean`, bridge edge loops or run local SDF smooth-min voxel-remesh unions (`edge_loop`/`voxel_remesh`) with `mesh_bridge`, bake transforms before mirroring/bending via `mesh_apply_transform`, mirror symmetrically with `mesh_mirror`, collapse center seams with `mesh_weld_vertices`, fix inside-out faces with `mesh_flip_normals`, deform with `mesh_taper` / `mesh_bend`, shift pivots with `mesh_set_origin`, subdivide locally with `mesh_subdivide_face`, paint per-face colors with `mesh_set_face_material`, batch-update vertices with `mesh_set_vertices`, inspect with `mesh_inspect`, bevel/inset/extrude (`mesh_inset_face` & `mesh_extrude_face` with `mirror_x: true`, `mesh_bevel`), sculpt (`mesh_sculpt_stroke` with `smooth`/`inflate`/`grab`/`crease`/`flatten`/`pinch`/`draw_sharp`, `mesh_translate_face`, `mesh_move_vertices` with `mirror_x: true` & proportional falloff, `mesh_set_vertex`), author blend shapes (`mesh_morph_delta` with `vertex_ids` or spatial `bounds_min`/`bounds_max`), project UVs (`mesh_project_uvs`), auto-unwrap organic meshes into overlap-free packed islands (`mesh_unwrap_auto` with `angle_limit_deg`, LSCM `conformal`, `island_margin`, `normalize_texel_density`, `write_seams`), bake CPU AO/Curvature/Thickness/Normal & Single-Bounce GI Lightmap / Vertex Bounce maps (`mesh_bake_maps` with `maps: [\"lightmap\"|\"vertex_gi\"]`, `direct_intensity`, `bounce_intensity`, `sky_intensity`, `include_scene_occluders`, auto-attaches glTF `occlusionTexture`/`COLOR_0`/lightmap preview, Polycount Guard protected), generate procedural wear/dirt textures (`mesh_fill_smart_material`), manage non-destructive paint layers (`mesh_layer_add`, `mesh_layer_set`, `mesh_layer_delete`, `mesh_layer_list`), paint 3D textures (`mesh_fill_texture`, `mesh_paint_spot` with soft `falloff`/`hardness`/`opacity`, `mirror_x: true`, `across_seams: true`, `radius_world`, and `camera_pos` visibility culling, `mesh_paint_line`, `mesh_paint_rect`, `mesh_load_texture` & `mesh_load_normal_map` supporting `.png`/`.jpg`/`.tga`/`.tiff`/`.exr`), author NPR data (`mesh_set_vertex_colors` for `COLOR_0`, `mesh_set_crease_edges`, `mesh_validate_topology`), tune PBR/NPR (`mesh_set_material` with `cast_shadow`, `receive_shadow`, `alpha_mode`, `alpha_cutoff`, `unlit`), and smooth (`mesh_smooth_subdivide` with Polycount Guard & structured warnings, `mesh_set_shading`).
 4. Character & Prop Rigging mode: call `character_apply_biped_rig` (`preset: \"starter\"` 7-bone or `preset: \"humanoid\"` 19-bone with built-in Idle & Walk; Left=+X, Right=-X; pass `append: true`, `prefix`, `offset`, `yaw_deg`, `include_default_clips: true` for multi-character scenes), edit bones (`character_add_bone`, `character_rename_bone`, `character_reparent_bone`, `character_set_bone_rest_position`), isolate limbs (`character_set_node_bone_mask`), bind rigid gear (`character_bind_node`), inspect weights (`character_inspect_weights`), pose (`character_set_bone_pose` with `rotation_deg` and/or `translation`, `character_clamp_to_floor` with `surface_node_ids`, `solve_foot_ik`, `align_foot_normal`, `pelvis_tilt`, `step_up_clearance`, `contact_chains`, `character_solve_ik` (`pole_target`, `end_world_rotation_deg`) for 2-bone analytic IK, `character_solve_chain_ik` for 2..=32 multi-bone CCD chains), bake live/IK poses into keyframes (`character_snapshot_pose_to_keyframe` with `interpolation` including `cubic_bezier`), configure stepped playback FPS (`character_set_clip_stepped_fps`), clamp in-between clip frames to floor or terrain (`character_clamp_clip_to_floor`), layer per-character clips (`character_set_clip_layer`) and bake them into one exportable clip (`character_bake_clip_layers`), dynamically switch/detach props or drop weapons mid-clip (`character_set_parent_switch_keyframe`), toggle prop/muzzle visibility over time (`character_set_visibility_keyframe`), scrub live animations (`character_set_playback_time`, `character_reset_pose`), author keyframes (`character_set_keyframe`), and animate blend shapes (`character_set_morph_weight`). Both live viewport rendering and `viewport_screenshot` deform meshes in real time.
 5. Spatial layout, checkpoints & visual verification: use `node_name` (exact or glob like `\"Tree_*\"`) across scene/transform/spatial tools; use `space: \"local\"` + `delta_*` on `scene_set_node_transform`; create linked shared-mesh instances with `scene_instance_node` (`mode: \"instance\"` GPU/glTF instancing or `\"linked_node\"`); ground, snap, align, raycast, and check overlaps with `scene_raycast`, `scene_snap_to_surface`, `scene_ground_node`, `scene_align_to_node`, and `scene_check_overlaps`; bookmark states and diff changes with `project_checkpoint`, `project_restore`, and `scene_diff`; inspect polycount, unique draw calls, texture memory, and top heavy nodes with `mesh_preflight`. Verify visually with `viewport_set_shading_mode` (`pbr` | `npr_sumie` | `silhouette_check` | `luminance_value_check`, plus optional `draft_mode`), `viewport_set_background` (`solid` | `gradient` | `checkerboard` | `sky` + studio/time-of-day sky presets), `scene_set_lookdev` / `scene_set_environment` (Sky/HDRI IBL reflections & Hemisphere sky-ground bounce light), `scene_set_sumie_settings`, `viewport_screenshot` (`format`: `png|jpeg|webp`, `quality`, `render_scale`, `draft_mode`, `bookmark_name`, `chunked: true` + `viewport_screenshot_read_chunk`), `viewport_screenshot_grid` (2×2 multi-angle contact sheet), `viewport_render_bookmarks`, or `viewport_render_turntable_gif`. Filter tool schemas with `tessel mcp --modes <scene,poly,...>` or `tools/list` `modes`. Manage projects with `project_new` / `project_save` / `project_open` (`.tessel`) and export with `project_export` (`.glb` with `generate_lods`, `merge_texture_atlas`, `preserve_instances`, `split_palette_materials`; `.obj`/`.stl` for 3D; `.vox` for active `VoxelVolume`; `.png`/`.gif` for active `PixelCanvas` ONLY).
-6. Live GUI viewport only: frame subjects smoothly with `camera_get`, `camera_set_pose`, `camera_list_bookmarks`, `camera_apply_bookmark`, `camera_focus`, `camera_look_at`, `camera_zoom`, `camera_orbit`, `camera_pan`, `camera_preset`, `camera_reset` (pass `camera: \"viewport\" | \"scene\"`), and `viewport_set_preview`.
+6. Live GUI viewport only: frame subjects smoothly with `camera_get`, `camera_set_pose`, `camera_list_bookmarks`, `camera_apply_bookmark`, `camera_focus`, `camera_look_at`, `camera_zoom`, `camera_orbit`, `camera_pan`, `camera_preset`, `camera_snap`, `camera_reset` (pass `camera: \"viewport\" | \"scene\"`), and `viewport_set_preview`.
 7. Sandboxed MCP Workspaces (optional): when the user provides an opaque `workspace_id`, pass it via the `X-Tessel-Workspace-Id` HTTP header (making body `workspace_id` optional) or in tool arguments. Valid workspaces redirect `project_save`/`project_export` into the workspace root and unlock `workspace_verify`, `workspace_mkdir`, `workspace_move_file`, `workspace_list_files`, and `workspace_load_to_gui` (GUI tab scoped exclusively to that workspace). Without a `workspace_id`, default `exports/` mode applies and workspace organize/load tools return `WORKSPACE_REQUIRED`.";
 
 /// Optional dispatch configuration for MCP message handling (preview PNG, mode-scoped toolsets,
@@ -298,7 +298,10 @@ pub fn dispatch_mcp_message_with_options(
                     }));
                 }
             };
-            if let Err(err) = check_tool_mode_allowed(tool_name, options.tool_modes) {
+            let grouped_ctx =
+                crate::translator::dispatch::extract_normalized_grouped_ctx(&params, tool_name);
+            let mode_check_name = grouped_ctx.as_ref().map(|(g, _)| *g).unwrap_or(tool_name);
+            if let Err(err) = check_tool_mode_allowed(mode_check_name, options.tool_modes) {
                 return Some(json!({
                     "jsonrpc": "2.0",
                     "id": id.unwrap_or(Value::Null),
@@ -333,6 +336,7 @@ pub fn dispatch_mcp_message_with_options(
                 TranslatorRuntime {
                     change_sessions: options.change_sessions,
                     progress_tx: options.progress_tx,
+                    grouped_call_ctx: grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
                 },
             ) {
                 Ok(val) => {
@@ -872,7 +876,14 @@ impl McpServer {
                         | "viewport_screenshot_read_chunk"
                         | "viewport_render_turntable_gif"
                 ) {
-                    if let Err(err) = check_tool_mode_allowed(name, &self.tool_modes) {
+                    let mode_check_name = request
+                        .get("params")
+                        .and_then(|p| {
+                            crate::translator::dispatch::extract_normalized_grouped_ctx(p, name)
+                        })
+                        .map(|(g, _)| g)
+                        .unwrap_or(name);
+                    if let Err(err) = check_tool_mode_allowed(mode_check_name, &self.tool_modes) {
                         return Some(json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -1201,31 +1212,116 @@ impl McpServer {
         }
     }
 
-    /// Runs the line-delimited JSON-RPC stdio transport loop until EOF.
+    /// Runs the line-delimited JSON-RPC stdio transport loop until EOF, enforcing
+    /// [`MAX_STDIO_LINE_BYTES`] per request line (`MG-07`).
     pub fn run_stdio(&mut self) -> io::Result<()> {
         let stdin = io::stdin();
+        let mut reader = stdin.lock();
         let mut stdout = io::stdout().lock();
-        for line in stdin.lock().lines() {
-            let line = line?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let response = match serde_json::from_str::<Value>(trimmed) {
-                Ok(req) => self.handle_message(&req),
-                Err(err) => Some(json!({
+        self.run_stdio_with_io(&mut reader, &mut stdout)
+    }
+
+    fn run_stdio_with_io<R: BufRead, W: Write>(
+        &mut self,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        loop {
+            let response = match read_bounded_line(reader, MAX_STDIO_LINE_BYTES)? {
+                BoundedLine::Eof => break,
+                BoundedLine::Oversized => Some(json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("parse error: {err}") }
+                    "error": {
+                        "code": -32600,
+                        "message": format!(
+                            "request line exceeds maximum size of {} bytes",
+                            MAX_STDIO_LINE_BYTES
+                        )
+                    }
                 })),
+                BoundedLine::Line(line) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(req) => self.handle_message(&req),
+                        Err(err) => Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32700, "message": format!("parse error: {err}") }
+                        })),
+                    }
+                }
             };
             if let Some(resp) = response {
-                writeln!(stdout, "{resp}")?;
-                stdout.flush()?;
+                writeln!(writer, "{resp}")?;
+                writer.flush()?;
             }
         }
         Ok(())
     }
+}
+
+/// Hard cap per JSON-RPC stdio request line (2 MiB, matching HTTP `/mcp` `Content-Length` cap).
+const MAX_STDIO_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+enum BoundedLine {
+    Eof,
+    Line(String),
+    Oversized,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    let mut saw_any = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        saw_any = true;
+        let (to_consume, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !oversized {
+            let chunk = if found_newline {
+                &available[..to_consume - 1]
+            } else {
+                &available[..to_consume]
+            };
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                oversized = true;
+                buf.clear();
+                buf.shrink_to_fit();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        reader.consume(to_consume);
+        if found_newline {
+            break;
+        }
+    }
+    if oversized {
+        return Ok(BoundedLine::Oversized);
+    }
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    String::from_utf8(buf)
+        .map(BoundedLine::Line)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Curated `scene_batch` recipes exposed via `tessel://recipes/scene_batch`.
@@ -2187,6 +2283,42 @@ mod tests {
         assert_eq!(conv_events.first().unwrap().progress, 0.0);
         let last_conv = conv_events.last().unwrap();
         assert_eq!(Some(last_conv.progress), last_conv.total);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_mg07_stdio_rejects_oversized_line_and_continues() {
+        let dir = std::env::temp_dir().join("tessel_wave2_mg07_stdio");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut server = McpServer::new(dir.clone());
+        let mut input = vec![b'x'; MAX_STDIO_LINE_BYTES + 64];
+        input.push(b'\n');
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#);
+        input.push(b'\n');
+
+        let mut reader = io::Cursor::new(input);
+        let mut output = Vec::new();
+        server
+            .run_stdio_with_io(&mut reader, &mut output)
+            .expect("run_stdio_with_io");
+
+        let out_str = String::from_utf8(output).expect("utf8 output");
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 responses, got: {out_str}");
+
+        let err_resp: Value = serde_json::from_str(lines[0]).expect("parse error json");
+        assert_eq!(err_resp["error"]["code"], json!(-32600));
+        assert!(err_resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("exceeds maximum size"));
+
+        let ok_resp: Value = serde_json::from_str(lines[1]).expect("parse ping json");
+        assert_eq!(ok_resp["id"], json!(7));
+        assert!(ok_resp.get("result").is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

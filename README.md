@@ -7,7 +7,7 @@ Create **Pixel**, **Voxel**, **Low-Poly**, and **Rigged Character Animations** �
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-orange.svg)](./LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Pure%20Rust-wgpu%20%7C%20egui%20%7C%20winit-DEA584.svg)](https://www.rust-lang.org/)
-[![MCP Tools](https://img.shields.io/badge/MCP%20Tools-17%20grouped%20%2F%20294%20legacy-4C8BF5.svg)](#quick-start)
+[![MCP Tools](https://img.shields.io/badge/MCP%20Tools-17%20grouped%20%2F%20299%20legacy-4C8BF5.svg)](#quick-start)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20macOS-2EA043.svg)](#download--install)
 
 [**Download Latest Release**](https://github.com/five-zombie/tessel/releases/latest) • [**Showcase Gallery**](#showcase-gallery-included-examples) • [**Available Features**](#available-features) • [**Quick Start**](#quick-start)
@@ -104,7 +104,7 @@ Every release includes `SHA256SUMS.txt` checksums.
 
 ## Available Features
 
-- **MCP Studio Engine (17 grouped / 294 legacy tools)**:
+- **MCP Studio Engine (17 grouped / 299 legacy tools)**:
   - Deterministic Command Bus exposed via `stdio`, live GUI HTTP (`127.0.0.1` with bearer-token auth, `Origin` validation, bounded worker pool, & `/health` latency telemetry), and headless `tessel batch` CLI runner with atomic batching, full Undo/Redo, and rotating file logs (`tracing-appender`).
 - **4 Integrated Creative Modes**:
   - **Pixel**: Up to `4096×4096` (4K) multi-layer 2D sprite & texture studio with frame-by-frame animation, onion skinning, flood fill, X/Y symmetry, `.png` / `.gif` / sprite sheet export, and Pixel → Voxel conversion.
@@ -171,7 +171,7 @@ tessel/
     ├── tessel-core/        # Headless domain engine, meshing, baking, rigging, IK, grounding & Command/Undo Bus
     ├── tessel-io/          # .glb, .obj, .stl, .vox, .png, .gif & atomic .tessel project I/O
     ├── tessel-render/      # wgpu 2D/3D PBR + NPR Sumi-e viewport, real shadow maps & overlay pipeline
-    ├── tessel-ai/          # Direct AI client, 17-group / 294-legacy-tool MCP Server (stdio + local HTTP) & headless renderer
+    ├── tessel-ai/          # Direct AI client, 17-group / 299-legacy-tool MCP Server (stdio + local HTTP) & headless renderer
     └── tessel-app/         # Desktop GUI (winit + egui), Welcome showcase & CLI entrypoint
 ```
 

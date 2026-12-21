@@ -96,6 +96,7 @@ struct CharacterDp5UiState {
     action_fps: u32,
     action_activate: bool,
     action_apex_m: f32,
+    action_duration_secs: f32,
     action_horiz_mps: f32,
     action_side_left: bool,
     action_lateral_m: f32,
@@ -140,6 +141,7 @@ impl Default for CharacterDp5UiState {
             action_fps: 24,
             action_activate: true,
             action_apex_m: 0.55,
+            action_duration_secs: 0.75,
             action_horiz_mps: 3.5,
             action_side_left: false,
             action_lateral_m: 1.4,
@@ -499,7 +501,7 @@ pub(crate) fn show_dp5_character_parity_sections(
                 ui.add(egui::Slider::new(&mut st.action_slope_deg, -30.0..=30.0).text("Slope°"));
             }
             ActionKindChoice::KineticStrike => {
-                ui.add(egui::Slider::new(&mut st.action_apex_m, 0.3..=2.5).text("Dur (s)"));
+                ui.add(egui::Slider::new(&mut st.action_duration_secs, 0.3..=2.5).text("Dur (s)"));
             }
             ActionKindChoice::LandingRoll => {
                 ui.add(egui::Slider::new(&mut st.action_fall_m, 0.5..=8.0).text("Fall (m)"));
@@ -547,7 +549,7 @@ pub(crate) fn show_dp5_character_parity_sections(
                     }
                     ActionKindChoice::KineticStrike => {
                         DynamicActionBakeKind::KineticStrike(KineticChainParams {
-                            duration_secs: st.action_apex_m.clamp(0.25, 3.0),
+                            duration_secs: st.action_duration_secs.clamp(0.25, 3.0),
                             segment_delay_secs: 0.055,
                             peak_omega_rad_s: 14.0,
                             lever_length_m: 1.15,

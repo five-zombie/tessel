@@ -83,7 +83,7 @@ pub fn euler_deg_to_quat(deg: Vec3, order: EulerRot) -> Result<Quat, CoreError> 
         EulerRot::YZX | EulerRot::YZXEx => (ry, rz, rx),
         EulerRot::ZXY | EulerRot::ZXYEx => (rz, rx, ry),
         EulerRot::ZYX | EulerRot::ZYXEx => (rz, ry, rx),
-        _ => (rx, ry, rz),
+        _ => return Err(CoreError::OutOfBounds),
     };
     let q = Quat::from_euler(order, a, b, c);
     if !q.is_finite() || q.length_squared() <= DET_EPSILON {
@@ -106,7 +106,7 @@ pub fn quat_to_euler_deg(q: Quat, order: EulerRot) -> Result<Vec3, CoreError> {
         EulerRot::YZX | EulerRot::YZXEx => (c, a, b),
         EulerRot::ZXY | EulerRot::ZXYEx => (b, c, a),
         EulerRot::ZYX | EulerRot::ZYXEx => (c, b, a),
-        _ => (a, b, c),
+        _ => return Err(CoreError::OutOfBounds),
     };
     let deg = Vec3::new(rx.to_degrees(), ry.to_degrees(), rz.to_degrees());
     ensure_finite_vec3(deg)

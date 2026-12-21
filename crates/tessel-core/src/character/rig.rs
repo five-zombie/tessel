@@ -751,11 +751,6 @@ impl CharacterRig {
         &self,
         clip: &mut AnimationClip,
     ) -> Result<(), crate::CoreError> {
-        const MAX_KEYFRAMES_PER_CHANNEL: usize = 16_384;
-        const MAX_TRACKS_PER_CLIP: usize = 512;
-        const MAX_EVENTS_PER_CLIP: usize = 1024;
-        const MAX_EVENT_PAYLOAD_LEN: usize = 1024;
-
         let valid_bones: BTreeSet<BoneId> = self.bones.iter().map(|b| b.id).collect();
         clip.name = crate::scene::validate_node_name(&clip.name)?;
         if !clip.duration_secs.is_finite() || !(0.05..=600.0).contains(&clip.duration_secs) {
@@ -910,12 +905,7 @@ impl CharacterRig {
     /// sockets, bone groups, pose library, animations, keyframes, and clip layers).
     /// Shared single source of truth for `Command::SetCharacterRig`, `.tessel` load, and `tessel-io::rig_io`.
     pub fn validate_and_sanitize(&mut self) -> Result<(), crate::CoreError> {
-        const MAX_RIG_CLIPS: usize = 256;
-        const MAX_CONSTRAINTS: usize = 256;
-        const MAX_SOCKETS: usize = 256;
-        const MAX_BONE_GROUPS: usize = 256;
         const MAX_POSE_LIBRARY: usize = 256;
-        const MAX_CLIP_LAYERS: usize = 64;
 
         self.validate_and_sort_bones()?;
         if self.animations.len() > MAX_RIG_CLIPS

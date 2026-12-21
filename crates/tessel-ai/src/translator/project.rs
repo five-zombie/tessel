@@ -4,11 +4,12 @@ use std::sync::mpsc;
 use serde_json::{json, Value};
 use tessel_core::{AppMode, Command, GroupPath, GroupTypeFile, HistoryStack, SceneState};
 use tessel_io::{
-    convert_legacy_tessel, encode_tessel_project, export_scene_to_dir_in_sandbox_with_glb_options,
+    convert_legacy_tessel, export_scene_to_dir_in_sandbox_with_glb_options,
     import_module_into_scene, load_modular_bundle, load_tessel_project, resolve_sandbox_file_path,
-    resolve_workspace_path, write_sandbox_bytes_atomic, ContextualGroupPlacement, ExportFormat,
-    ExportPreset, GlbExportOptions, LegacyConversionOptions, ModuleImportOptions,
-    ModuleImportTarget, WorkspaceEntry,
+    resolve_workspace_path, save_modular_bundle, write_sandbox_bytes_atomic, BundleKind,
+    ContextualGroupPlacement, ExportFormat, ExportPreset, GlbExportOptions,
+    LegacyConversionOptions, ModuleImportOptions, ModuleImportTarget, SaveBundleOptions,
+    WorkspaceEntry,
 };
 
 use super::helpers::{
@@ -201,17 +202,31 @@ pub(super) fn execute(
         "project_save" => {
             let filename = parse_required_filename(args)?;
             let target = resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
-            let bytes = encode_tessel_project(scene)?;
-            write_sandbox_bytes_atomic(allowed_export_dir, &target, &bytes, is_ws)?;
+            let kind = if scene.is_studio_workspace()
+                || target
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tesselstudio"))
+            {
+                BundleKind::Studio
+            } else {
+                BundleKind::Asset
+            };
+            let report = save_modular_bundle(&target, kind, scene, &SaveBundleOptions::default())?;
             Ok(json!({
                 "ok": true,
                 "output_path": display_sandbox_path(&target, active_workspace),
-                "file_size_bytes": bytes.len()
+                "file_size_bytes": report.total_bytes_written,
+                "format": "modular_v3",
+                "bundle_kind": match report.kind {
+                    BundleKind::Asset => "asset",
+                    BundleKind::Studio => "studio",
+                }
             }))
         }
         "project_open" => {
             let filename = parse_required_filename(args)?;
             let target = resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
+            let is_legacy_file = !target.is_dir();
             let mut loaded = if target.is_dir() {
                 load_modular_bundle(&target)?.scene
             } else {
@@ -224,8 +239,29 @@ pub(super) fn execute(
             *scene = loaded;
             *history = HistoryStack::new();
             history.record_diff_snapshot(scene);
-            let active_tf = scene.active_type_file();
-            Ok(json!({
+            let active_tf = if is_legacy_file
+                && scene.render_refs.is_empty()
+                && !scene.lowpoly_meshes.is_empty()
+            {
+                let max_mesh_tris = scene
+                    .lowpoly_meshes
+                    .values()
+                    .map(|m| m.triangle_count())
+                    .max()
+                    .unwrap_or(0);
+                if max_mesh_tris <= GroupTypeFile::LowPoly.max_triangles_per_mesh() {
+                    GroupTypeFile::LowPoly
+                } else if max_mesh_tris <= GroupTypeFile::LowMidPoly.max_triangles_per_mesh() {
+                    GroupTypeFile::LowMidPoly
+                } else if max_mesh_tris <= GroupTypeFile::MidPoly.max_triangles_per_mesh() {
+                    GroupTypeFile::MidPoly
+                } else {
+                    GroupTypeFile::MidHighPoly
+                }
+            } else {
+                scene.active_type_file()
+            };
+            let mut resp = json!({
                 "ok": true,
                 "path": display_sandbox_path(&target, active_workspace),
                 "active_mode": scene.active_mode_label(),
@@ -234,7 +270,12 @@ pub(super) fn execute(
                 "node_count": node_count,
                 "group_count": group_count,
                 "has_character_rig": has_rig
-            }))
+            });
+            if is_legacy_file {
+                resp["legacy_format"] = json!(true);
+                resp["recommended_action"] = json!("project_convert_legacy");
+            }
+            Ok(resp)
         }
         "project_import_module" => {
             let filename = parse_required_filename(args)?;

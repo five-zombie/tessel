@@ -91,7 +91,7 @@ pub const GROUPED_TOOL_NAMES: [&str; 17] = [
     "character_anim",
 ];
 
-/// Complete 1:1 canonical dispatch table covering all 294 legacy tools across the 17 domain tools.
+/// Complete 1:1 canonical dispatch table covering all 299 legacy tools across the 17 domain tools.
 pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     // -------------------------------------------------------------------------
     // 1. project (13) — ToolMode::Project
@@ -208,7 +208,7 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
-    // 3. camera (11) — ToolMode::Camera
+    // 3. camera (12) — ToolMode::Camera
     // -------------------------------------------------------------------------
     GroupedActionEntry {
         group: "camera",
@@ -274,6 +274,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "camera",
         action: "preset",
         legacy_name: "camera_preset",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "camera",
+        action: "snap",
+        legacy_name: "camera_snap",
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
@@ -373,7 +379,7 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
-    // 6. scene_node (18) — ToolMode::Scene
+    // 6. scene_node (19) — ToolMode::Scene
     // -------------------------------------------------------------------------
     GroupedActionEntry {
         group: "scene_node",
@@ -481,6 +487,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "scene_node",
         action: "set_group_type_file",
         legacy_name: "scene_set_group_type_file",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_node",
+        action: "add_reference_plane",
+        legacy_name: "scene_add_reference_plane",
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
@@ -778,7 +790,7 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
-    // 11. voxel (22) — ToolMode::Voxel
+    // 11. voxel (25) — ToolMode::Voxel
     // -------------------------------------------------------------------------
     GroupedActionEntry {
         group: "voxel",
@@ -838,6 +850,24 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "voxel",
         action: "fill_cylinder",
         legacy_name: "voxel_fill_cylinder",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "fill_cone",
+        legacy_name: "voxel_fill_cone",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "crop",
+        legacy_name: "voxel_crop",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "boolean",
+        legacy_name: "voxel_boolean",
         inner_action_key: None,
     },
     GroupedActionEntry {
@@ -1962,7 +1992,23 @@ pub fn is_describe_action_call(name: &str, args: &Value) -> bool {
 
 /// Flattens optional `args` (JSON object) and `args_json` (stringified JSON object for strict
 /// providers such as Gemini) into the top-level argument map without overwriting explicit
-/// top-level keys (`GS3`, `GS4`).
+/// Merges nested `args` (object) and `args_json` (JSON-encoded object string) into the top-level
+/// argument map so Gemini/OpenAI/Anthropic/MCP clients can pass action parameters either flat or
+/// nested (`GS3`, `GS4`). Explicit non-null top-level keys always win over `args` / `args_json`,
+/// while non-null values from `args` / `args_json` overwrite `Value::Null` placeholders (`MG-03`).
+fn merge_fallback_arg(merged: &mut Map<String, Value>, key: String, val: Value) {
+    if !val.is_null() {
+        match merged.get(&key) {
+            None | Some(Value::Null) => {
+                merged.insert(key, val);
+            }
+            Some(_) => {}
+        }
+    } else {
+        merged.entry(key).or_insert(val);
+    }
+}
+
 pub(crate) fn flatten_grouped_args(
     obj: &Map<String, Value>,
 ) -> Result<Map<String, Value>, AiError> {
@@ -1973,7 +2019,7 @@ pub(crate) fn flatten_grouped_args(
             Value::Null => {}
             Value::Object(inner) => {
                 for (k, v) in inner {
-                    merged.entry(k).or_insert(v);
+                    merge_fallback_arg(&mut merged, k, v);
                 }
             }
             _ => {
@@ -1984,11 +2030,17 @@ pub(crate) fn flatten_grouped_args(
         }
     }
 
+    const MAX_ARGS_JSON_BYTES: usize = 2 * 1024 * 1024;
     if let Some(raw_args_json) = merged.remove("args_json") {
         match raw_args_json {
             Value::Null => {}
             Value::String(s) => {
                 let trimmed = s.trim();
+                if trimmed.len() > MAX_ARGS_JSON_BYTES {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'args_json' exceeds maximum size of {MAX_ARGS_JSON_BYTES} bytes"
+                    )));
+                }
                 if !trimmed.is_empty() {
                     let parsed: Value = serde_json::from_str(trimmed).map_err(|e| {
                         AiError::InvalidArguments(format!("'args_json' is not valid JSON: {e}"))
@@ -1999,7 +2051,7 @@ pub(crate) fn flatten_grouped_args(
                         ));
                     };
                     for (k, v) in inner {
-                        merged.entry(k.clone()).or_insert_with(|| v.clone());
+                        merge_fallback_arg(&mut merged, k.clone(), v.clone());
                     }
                 }
             }
@@ -2071,6 +2123,12 @@ pub fn resolve_grouped_tool_call(
         }
     };
 
+    if action == "describe" {
+        return Err(AiError::InvalidArguments(format!(
+            "action 'describe' on tool '{name}' is a top-level read-only schema introspection call and cannot be nested inside 'scene_batch' or 'tessel_change'; invoke '{name}' with action='describe' directly at top level or read 'tessel://tools/{name}/<action>'"
+        )));
+    }
+
     // Backward-compatible hidden aliases for domain-rehomed actions (`PL-06`, `CH-01`).
     let entry_opt = GROUPED_TOOL_DISPATCH
         .iter()
@@ -2126,10 +2184,69 @@ pub fn resolve_grouped_tool_call(
     Ok(Some((entry.legacy_name, Value::Object(patched))))
 }
 
+/// Internal `params` key populated by [`normalize_mcp_tools_call_request`] so downstream MCP
+/// mode checks (`MG-02`) and `GS4` self-healing validation hints (`MG-01`) retain the original
+/// grouped `(group, action)` identity across both stdio and HTTP transports.
+const NORMALIZED_GROUPED_CTX_KEY: &str = "_tessel_grouped";
+
+/// Looks up the canonical `&'static str` grouped tool name for `name`, if it is a grouped tool.
+pub(crate) fn grouped_tool_static_name(name: &str) -> Option<&'static str> {
+    GROUPED_TOOL_NAMES.iter().copied().find(|&g| g == name)
+}
+
+fn find_grouped_dispatch_legacy_name(group: &str, action: &str) -> Option<&'static str> {
+    if group == "tessel_change" && action == "apply" {
+        return Some("tessel_change");
+    }
+    GROUPED_TOOL_DISPATCH
+        .iter()
+        .find(|e| e.group == group && e.action == action)
+        .or_else(|| match (group, action) {
+            ("mesh_edit", "sdf_cutout") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "mesh_sdf_cutout"),
+            ("mesh_create", "simulate_rope_whip") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "mesh_simulate_rope_whip"),
+            ("character_anim", "scene_create_clip") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "scene_create_clip"),
+            ("character_anim", "set_node_keyframe") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "scene_set_node_keyframe"),
+            ("character_anim", "remove_node_keyframe") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "scene_remove_node_keyframe"),
+            _ => None,
+        })
+        .map(|e| e.legacy_name)
+}
+
+/// Extracts and verifies the preserved `(group_name, action_name)` context attached by
+/// [`normalize_mcp_tools_call_request`]. Verifies that `(group, action)` actually maps to
+/// `legacy_name` so spoofed metadata cannot bypass `ToolMode` checks (`MG-01`, `MG-02`).
+pub(crate) fn extract_normalized_grouped_ctx(
+    params: &Value,
+    legacy_name: &str,
+) -> Option<(&'static str, String)> {
+    let ctx = params.get(NORMALIZED_GROUPED_CTX_KEY)?.as_object()?;
+    let raw_group = ctx.get("group")?.as_str()?;
+    let group = grouped_tool_static_name(raw_group)?;
+    let action = ctx.get("action")?.as_str()?.trim();
+    if action.is_empty() {
+        return None;
+    }
+    if find_grouped_dispatch_legacy_name(group, action) != Some(legacy_name) {
+        return None;
+    }
+    Some((group, action.to_string()))
+}
+
 /// Rewrites an incoming JSON-RPC `tools/call` request whose `params.name` is a grouped domain tool
 /// into its resolved legacy `(name, arguments)` form so transport-level routers (HTTP timeouts,
 /// live GUI camera/viewport bridge, and headless GPU screenshot dispatch) automatically support
-/// both grouped and legacy tool calls through one path.
+/// both grouped and legacy tool calls through one path while preserving original grouped context
+/// in `params._tessel_grouped` (`MG-01`, `MG-02`).
 ///
 /// Returns `None` when the request is not a resolvable grouped `tools/call` (leaving invalid
 /// actions to be surfaced as structured tool errors by the normal MCP dispatch path).
@@ -2146,12 +2263,20 @@ pub(crate) fn normalize_mcp_tools_call_request(request: &Value) -> Option<Value>
     if is_describe_action_call(name, raw_args) {
         return None;
     }
+    let grouped_action = extract_grouped_action(raw_args)
+        .or_else(|| (name == "tessel_change").then(|| "apply".to_string()));
     let (legacy_name, legacy_args) = resolve_grouped_tool_call(name, raw_args).ok()??;
 
     let mut cloned = request.clone();
     if let Some(p) = cloned.get_mut("params").and_then(Value::as_object_mut) {
         p.insert("name".to_string(), Value::String(legacy_name.to_string()));
         p.insert("arguments".to_string(), legacy_args);
+        if let Some(action) = grouped_action {
+            p.insert(
+                NORMALIZED_GROUPED_CTX_KEY.to_string(),
+                serde_json::json!({ "group": name, "action": action }),
+            );
+        }
     }
     Some(cloned)
 }

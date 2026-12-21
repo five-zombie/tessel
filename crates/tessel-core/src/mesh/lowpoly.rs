@@ -501,7 +501,7 @@ impl LowPolyMesh {
                             continue;
                         };
                         let cross = (p1 - p0).cross(p2 - p0);
-                        if cross.is_finite() && cross.length_squared() >= 1e-10 {
+                        if cross.is_finite() && cross.length_squared() >= 1e-20 {
                             sum_cross += cross;
                         }
                     }

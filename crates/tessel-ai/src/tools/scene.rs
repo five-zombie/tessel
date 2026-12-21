@@ -360,6 +360,21 @@ pub(super) fn scene_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "scene_add_reference_plane",
+            "description": "Add a 3D viewport reference image plane from a PNG/JPEG/WebP/TGA/TIFF/EXR image file inside exports/ or the active authorized workspace (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "minLength": 1, "description": "Non-empty display name for the reference plane" },
+                    "path": { "type": "string", "minLength": 1, "description": "Relative path to a PNG/JPEG/WebP/TGA/TIFF/EXR image file inside exports/ or active workspace root" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World position [x, y, z] in meters (default [0, 0, 0])" },
+                    "size": { "type": "array", "items": { "type": "number", "exclusiveMinimum": 0.0 }, "minItems": 2, "maxItems": 2, "description": "Plane dimensions [width, height] in meters (both > 0)" },
+                    "opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Plane opacity in 0.0..=1.0 (default 0.5)" }
+                },
+                "required": ["name", "path", "size"]
+            }
+        }),
+        json!({
             "name": "scene_set_node_keyframe",
             "description": "Animate any scene node's local TRS (position/rotation/scale delta relative to its base transform) directly in an animation clip WITHOUT needing any CharacterRig bones (prevents auto-skinning static props). Supports single keyframe OR bulk 'keyframes': [{ node_id, time_secs, translation?, rotation_deg?, scale?, interpolation? }, ...] in 1 atomic transaction. Works on meshes, voxels, and Group folders; exports as standard glTF 2.0 TRS channels.",
             "inputSchema": {

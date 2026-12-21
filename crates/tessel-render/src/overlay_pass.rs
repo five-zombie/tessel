@@ -938,18 +938,8 @@ fn push_transformed_wire_box(
 }
 
 fn transform_aabb_world(mat: glam::Mat4, min: Vec3, max: Vec3) -> (Vec3, Vec3) {
-    let mut wmin = Vec3::splat(f32::INFINITY);
-    let mut wmax = Vec3::splat(f32::NEG_INFINITY);
-    for dx in [min.x, max.x] {
-        for dy in [min.y, max.y] {
-            for dz in [min.z, max.z] {
-                let p = mat.transform_point3(Vec3::new(dx, dy, dz));
-                wmin = wmin.min(p);
-                wmax = wmax.max(p);
-            }
-        }
-    }
-    (wmin, wmax)
+    tessel_core::math::transform_aabb_finite(mat, min, max)
+        .unwrap_or((Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)))
 }
 
 fn node_subtree_world_bounds(

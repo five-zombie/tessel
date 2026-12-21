@@ -964,6 +964,9 @@ pub enum Command {
     AddReferenceImagePlane {
         plane: crate::scene::ReferenceImagePlane,
     },
+    RemoveReferenceImagePlane {
+        index: usize,
+    },
     SetNprLookParams {
         params: crate::scene::NprLookParams,
     },
@@ -1420,6 +1423,8 @@ pub enum UndoDelta {
         created_nodes: Vec<NodeId>,
         previous_selection: Option<NodeId>,
         previous_bindings: Vec<SkinBinding>,
+        previous_render_ref_members:
+            Option<(crate::scene::GroupPath, std::collections::BTreeSet<NodeId>)>,
     },
     RestoreVoxelFlipbook {
         node_id: NodeId,
@@ -1714,6 +1719,7 @@ impl Command {
             | Self::SaveCameraBookmark { .. }
             | Self::DeleteCameraBookmark { .. }
             | Self::AddReferenceImagePlane { .. }
+            | Self::RemoveReferenceImagePlane { .. }
             | Self::SetNprLookParams { .. }
             | Self::SetPostProcess(..)
             | Self::SetSumieSettings(..)

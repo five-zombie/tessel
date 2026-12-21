@@ -684,7 +684,8 @@ mod tests {
         .unwrap();
         let (is_err, val) = parse_tool_payload(&listed);
         assert!(!is_err);
-        assert_eq!(val["count"], 4);
+        assert!(ws_a_dir.join("props/crates/crate.tessel").is_dir());
+        assert_eq!(val["count"], 8);
 
         // 7. scene_batch propagates active workspace and rejects conflicting sub-call workspace_id
         let bad_batch = dispatch_mcp_message_with_options(

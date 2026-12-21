@@ -685,7 +685,7 @@ pub fn create_curve_tube_with_radii(
     if points.len() < 2
         || points.len() > 128
         || !radius.is_finite()
-        || radius <= 0.001
+        || radius < MIN_PRIMITIVE_SIZE
         || !flatness.is_finite()
         || points.iter().any(|p| !p.is_finite())
     {
@@ -693,7 +693,9 @@ pub fn create_curve_tube_with_radii(
     }
     let base_radii: Vec<f32> = match radii {
         Some(rs) => {
-            if rs.len() != points.len() || rs.iter().any(|r| !r.is_finite() || *r <= 0.001) {
+            if rs.len() != points.len()
+                || rs.iter().any(|r| !r.is_finite() || *r < MIN_PRIMITIVE_SIZE)
+            {
                 return Err(CoreError::OutOfBounds);
             }
             rs.to_vec()
@@ -715,7 +717,7 @@ pub fn create_curve_tube_with_radii(
         let up = t.cross(right).normalize_or_zero();
         prev_right = right;
 
-        let rx = path_radii[i].max(0.005);
+        let rx = path_radii[i].max(MIN_PRIMITIVE_SIZE);
         let ry = rx * clamped_flat;
         for s in 0..sectors {
             let ang = std::f32::consts::TAU * (s as f32 / sectors as f32);
