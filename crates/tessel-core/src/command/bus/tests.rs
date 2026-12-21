@@ -1,5 +1,6 @@
 use super::*;
 use crate::scene::MAX_NODE_NAME_LEN;
+use crate::GroupTypeFile;
 
 #[test]
 fn rename_and_duplicate_enforce_node_name_bounds() {
@@ -3713,4 +3714,344 @@ fn d04_grouptype_runtime_enforcement_morph_cloth_and_weights() {
             },
         )
         .unwrap();
+}
+
+fn make_triangle_strip_mesh(tri_count: usize) -> crate::mesh::LowPolyMesh {
+    let mut vertices = Vec::with_capacity(tri_count * 3);
+    let mut faces = Vec::with_capacity(tri_count);
+    for i in 0..tri_count {
+        let base = i * 3;
+        let x = i as f32 * 0.01;
+        vertices.push(glam::Vec3::new(x, 0.0, 0.0));
+        vertices.push(glam::Vec3::new(x + 0.005, 0.0, 0.0));
+        vertices.push(glam::Vec3::new(x, 0.005, 0.0));
+        faces.push(crate::mesh::Face::new(
+            vec![base, base + 1, base + 2],
+            PaletteIndex::DEFAULT_ACTIVE,
+        ));
+    }
+    let mut mesh = crate::mesh::LowPolyMesh::new();
+    mesh.vertices = vertices;
+    mesh.faces = faces;
+    mesh
+}
+
+#[test]
+fn pt01_set_group_type_file_and_upsert_render_ref_enforce_standalone_poly_limits() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+
+    // Start as standalone MidPoly asset (100k limit) with an empty member_node_ids root entry.
+    let root_gp = crate::scene::GroupPath::single_asset_root();
+    history
+        .execute(
+            &mut scene,
+            Command::UpsertRenderRef(crate::scene::RenderRefEntry::new(
+                root_gp.clone(),
+                GroupTypeFile::MidPoly,
+            )),
+        )
+        .unwrap();
+
+    // Import a 12,000-triangle mesh (valid in MidPoly, exceeds LowPoly 10,000 limit).
+    history
+        .execute(
+            &mut scene,
+            Command::ImportLowPolyMesh {
+                name: "DenseProp".into(),
+                mesh: Box::new(make_triangle_strip_mesh(12_000)),
+            },
+        )
+        .unwrap();
+
+    // Downgrading via SetGroupTypeFile must scan scene.nodes and reject with PolycountGuardExceeded.
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::SetGroupTypeFile {
+                group_path: root_gp.clone(),
+                type_file: GroupTypeFile::LowPoly,
+            },
+        ),
+        Err(CoreError::PolycountGuardExceeded { .. })
+    ));
+
+    // UpsertRenderRef attempting to relabel group-scene to LowPoly or Pixel must also be rejected.
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::UpsertRenderRef(crate::scene::RenderRefEntry::new(
+                root_gp.clone(),
+                GroupTypeFile::LowPoly,
+            )),
+        ),
+        Err(CoreError::PolycountGuardExceeded { .. })
+    ));
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::UpsertRenderRef(crate::scene::RenderRefEntry::new(
+                root_gp,
+                GroupTypeFile::Pixel,
+            )),
+        ),
+        Err(CoreError::GroupTypeMismatch { .. })
+    ));
+}
+
+#[test]
+fn dp01_reference_image_plane_validation_remove_and_clear_scene_undo() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+
+    let mk_plane = |name: &str, path: &str| crate::scene::ReferenceImagePlane {
+        name: name.to_string(),
+        path: path.to_string(),
+        position: [0.0, 0.0, 0.0],
+        size: [1.0, 1.0],
+        opacity: 0.5,
+    };
+
+    // Reject empty path, NUL bytes, and `..` traversal components (POSIX and Windows).
+    for bad_path in ["", "   ", "ref\0.png", "../secret.png", "a\\..\\b.png"] {
+        assert_eq!(
+            history.execute(
+                &mut scene,
+                Command::AddReferenceImagePlane {
+                    plane: mk_plane("Ref", bad_path),
+                },
+            ),
+            Err(CoreError::OutOfBounds)
+        );
+    }
+
+    // Fill up to MAX_REFERENCE_IMAGE_PLANES and reject the next one.
+    for i in 0..crate::scene::MAX_REFERENCE_IMAGE_PLANES {
+        history
+            .execute(
+                &mut scene,
+                Command::AddReferenceImagePlane {
+                    plane: mk_plane(&format!("Ref{i}"), &format!("refs/img_{i}.png")),
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        history.execute(
+            &mut scene,
+            Command::AddReferenceImagePlane {
+                plane: mk_plane("Overflow", "refs/overflow.png"),
+            },
+        ),
+        Err(CoreError::OutOfBounds)
+    );
+
+    // RemoveReferenceImagePlane bounds check + remove + undo/redo.
+    assert_eq!(
+        history.execute(
+            &mut scene,
+            Command::RemoveReferenceImagePlane {
+                index: crate::scene::MAX_REFERENCE_IMAGE_PLANES,
+            },
+        ),
+        Err(CoreError::OutOfBounds)
+    );
+    history
+        .execute(&mut scene, Command::RemoveReferenceImagePlane { index: 0 })
+        .unwrap();
+    assert_eq!(
+        scene.reference_planes.len(),
+        crate::scene::MAX_REFERENCE_IMAGE_PLANES - 1
+    );
+    history.undo(&mut scene).unwrap();
+    assert_eq!(
+        scene.reference_planes.len(),
+        crate::scene::MAX_REFERENCE_IMAGE_PLANES
+    );
+
+    // ClearScene clears reference_planes and Undo restores them.
+    history.execute(&mut scene, Command::ClearScene).unwrap();
+    assert!(scene.reference_planes.is_empty());
+    history.undo(&mut scene).unwrap();
+    assert_eq!(
+        scene.reference_planes.len(),
+        crate::scene::MAX_REFERENCE_IMAGE_PLANES
+    );
+}
+
+#[test]
+fn dp03_poly_tier_cap_enforced_across_import_mirror_join_and_modifiers() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+
+    let root_gp = crate::scene::GroupPath::single_asset_root();
+    history
+        .execute(
+            &mut scene,
+            Command::UpsertRenderRef(crate::scene::RenderRefEntry::new(
+                root_gp,
+                GroupTypeFile::LowPoly,
+            )),
+        )
+        .unwrap();
+
+    // 1. ImportLowPolyMesh exceeding 10,000 triangles is rejected in standalone LowPoly lock.
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::ImportLowPolyMesh {
+                name: "TooDense".into(),
+                mesh: Box::new(make_triangle_strip_mesh(10_001)),
+            },
+        ),
+        Err(CoreError::PolycountGuardExceeded { .. })
+    ));
+
+    // 2. Import two 6,000-triangle meshes (each valid on its own in LowPoly).
+    history
+        .execute(
+            &mut scene,
+            Command::ImportLowPolyMesh {
+                name: "HalfA".into(),
+                mesh: Box::new(make_triangle_strip_mesh(6_000)),
+            },
+        )
+        .unwrap();
+    let id_a = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::ImportLowPolyMesh {
+                name: "HalfB".into(),
+                mesh: Box::new(make_triangle_strip_mesh(6_000)),
+            },
+        )
+        .unwrap();
+    let id_b = scene.selected_node.unwrap();
+
+    // 3. MirrorLowPolyMesh with merge_original=true (12,000 tris) is rejected.
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::MirrorLowPolyMesh {
+                node_id: id_a,
+                axis: 0,
+                merge_original: true,
+            },
+        ),
+        Err(CoreError::PolycountGuardExceeded { .. })
+    ));
+
+    // 4. JoinLowPolyMeshes (12,000 tris) is rejected and keeps both nodes intact.
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::JoinLowPolyMeshes {
+                target_node_id: id_a,
+                source_node_ids: vec![id_b],
+            },
+        ),
+        Err(CoreError::PolycountGuardExceeded { .. })
+    ));
+    assert!(scene.nodes.contains_key(&id_b));
+
+    // 5. ApplyMeshModifiers with Mirror modifier (12,000 tris) is rejected.
+    history
+        .execute(
+            &mut scene,
+            Command::AddMeshModifier {
+                node_id: id_a,
+                modifier: crate::mesh::MeshModifier::Mirror {
+                    axis: 0,
+                    enabled: true,
+                },
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        history.execute(&mut scene, Command::ApplyMeshModifiers { node_id: id_a }),
+        Err(CoreError::PolycountGuardExceeded { .. })
+    ));
+}
+
+#[test]
+fn dp07_proxy_cage_bake_as_morph_blocked_on_low_poly_allowed_on_low_mid_poly() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+
+    let root_gp = crate::scene::GroupPath::single_asset_root();
+    history
+        .execute(
+            &mut scene,
+            Command::UpsertRenderRef(crate::scene::RenderRefEntry::new(
+                root_gp.clone(),
+                GroupTypeFile::LowPoly,
+            )),
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "CageCube".into(),
+                kind: crate::PrimitiveKind::Cube,
+                size: 1.0,
+                material: PaletteIndex::DEFAULT_ACTIVE,
+            },
+        )
+        .unwrap();
+    let node_id = scene.selected_node.unwrap();
+
+    // Baking a morph target via proxy cage deform must be rejected on pure LowPoly.
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::ApplyProxyCageDeform {
+                node_id,
+                divisions: [2, 2, 2],
+                control_deltas: vec![(0, glam::Vec3::new(0.0, 0.1, 0.0))],
+                floor_y: None,
+                bake_as_morph: Some("Squash".into()),
+            },
+        ),
+        Err(CoreError::GroupTypeMismatch { .. })
+    ));
+
+    // Direct vertex deformation (bake_as_morph = None) remains allowed on LowPoly.
+    history
+        .execute(
+            &mut scene,
+            Command::ApplyProxyCageDeform {
+                node_id,
+                divisions: [2, 2, 2],
+                control_deltas: vec![(0, glam::Vec3::new(0.0, 0.1, 0.0))],
+                floor_y: None,
+                bake_as_morph: None,
+            },
+        )
+        .unwrap();
+
+    // Upgrading to LowMidPoly unlocks bake_as_morph.
+    history
+        .execute(
+            &mut scene,
+            Command::SetGroupTypeFile {
+                group_path: root_gp,
+                type_file: GroupTypeFile::LowMidPoly,
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::ApplyProxyCageDeform {
+                node_id,
+                divisions: [2, 2, 2],
+                control_deltas: vec![(0, glam::Vec3::new(0.0, 0.1, 0.0))],
+                floor_y: None,
+                bake_as_morph: Some("Squash".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.lowpoly_meshes[&node_id].morphs.len(), 1);
 }

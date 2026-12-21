@@ -567,6 +567,10 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if prev_selected_bone.is_some() {
                 deltas.push(UndoDelta::RestoreSelectedBone(prev_selected_bone));
             }
+            if !scene.reference_planes.is_empty() {
+                let prev_planes = std::mem::take(&mut scene.reference_planes);
+                deltas.push(UndoDelta::RestoreReferencePlanes(prev_planes));
+            }
             scene.selected_node = None;
             scene.selected_face = None;
             scene.mesh_selection.clear();
@@ -738,6 +742,10 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
         }
         Command::AddReferenceImagePlane { plane } => {
             if plane.name.trim().is_empty()
+                || plane.path.trim().is_empty()
+                || plane.path.contains('\0')
+                || plane.path.split(['/', '\\']).any(|seg| seg == "..")
+                || scene.reference_planes.len() >= crate::scene::MAX_REFERENCE_IMAGE_PLANES
                 || !plane.position.iter().all(|v| v.is_finite())
                 || !plane.size.iter().all(|v| v.is_finite() && *v > 0.0)
                 || !plane.opacity.is_finite()
@@ -747,6 +755,14 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
             let prev = scene.reference_planes.clone();
             scene.reference_planes.push(plane.clone());
+            UndoDelta::RestoreReferencePlanes(prev)
+        }
+        Command::RemoveReferenceImagePlane { index } => {
+            if *index >= scene.reference_planes.len() {
+                return Err(CoreError::OutOfBounds);
+            }
+            let prev = scene.reference_planes.clone();
+            scene.reference_planes.remove(*index);
             UndoDelta::RestoreReferencePlanes(prev)
         }
         Command::SetNprLookParams { params } => {
@@ -1263,17 +1279,13 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     }
                 }
             }
-            for &nid in &entry.member_node_ids {
-                if let Some(node) = scene.nodes.get(&nid) {
-                    if !entry.type_file.allows_node_kind(node.kind) {
-                        return Err(CoreError::GroupTypeMismatch {
-                            group_path: entry.group_path.to_string(),
-                            expected: entry.type_file.to_string(),
-                            kind: node.kind,
-                        });
-                    }
-                }
-            }
+            let op = format!("upsert_render_ref({})", entry.type_file.as_str());
+            crate::scene::studio::validate_render_ref_members_for_type_file(
+                scene,
+                entry,
+                entry.type_file,
+                &op,
+            )?;
             let group_path = entry.group_path.clone();
             let previous = scene.render_refs.insert(group_path.clone(), entry.clone());
             UndoDelta::RestoreRenderRef {
@@ -1295,21 +1307,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             group_path,
             type_file,
         } => {
-            let entry = scene
-                .render_refs
-                .get(group_path)
-                .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
-            for &nid in &entry.member_node_ids {
-                if let Some(node) = scene.nodes.get(&nid) {
-                    if !type_file.allows_node_kind(node.kind) {
-                        return Err(CoreError::GroupTypeMismatch {
-                            group_path: group_path.to_string(),
-                            expected: type_file.to_string(),
-                            kind: node.kind,
-                        });
-                    }
-                }
-            }
+            crate::scene::validate_group_type_file_transition(scene, group_path, *type_file)?;
             let entry_mut = scene
                 .render_refs
                 .get_mut(group_path)
@@ -1870,6 +1868,26 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     expected: child_type_file.to_string(),
                     kind: expected_kind,
                 });
+            }
+            if child_type_file.is_poly() {
+                if let Command::ImportLowPolyMesh { mesh, .. } = command.as_ref() {
+                    let limit = child_type_file.max_triangles_per_mesh();
+                    let tri_count = mesh.triangle_count();
+                    if limit > 0 && tri_count > limit {
+                        return Err(CoreError::PolycountGuardExceeded {
+                            operation: "import_lowpoly_mesh".to_string(),
+                            estimated: tri_count as u64,
+                            limit: limit as u64,
+                            reason: format!(
+                                "imported mesh has {} triangles, exceeding '{}' child group '{}' limit of {} triangles",
+                                tri_count,
+                                child_type_file.as_str(),
+                                child_group_path.as_str(),
+                                limit
+                            ),
+                        });
+                    }
+                }
             }
 
             let prev_bypass = scene.bypass_studio_create_guard;

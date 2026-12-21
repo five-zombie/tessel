@@ -622,6 +622,7 @@ pub fn extrude_region_edits(
     let dir = distance.signum();
     let steps = distance.abs();
     let mut delta: BTreeMap<VoxelCoord, Option<PaletteIndex>> = BTreeMap::new();
+    let mut claimed: BTreeSet<VoxelCoord> = BTreeSet::new();
 
     for step in 1..=steps {
         let delta_axis = step * dir;
@@ -635,7 +636,7 @@ pub fn extrude_region_edits(
             if !is_edit_coord_in_bounds(dst) {
                 return Err(CoreError::OutOfBounds);
             }
-            if source.contains_key(&dst) || delta.contains_key(&dst) {
+            if source.contains_key(&dst) || !claimed.insert(dst) {
                 continue;
             }
             if volume.get(dst) == Some(color) {
@@ -2309,5 +2310,35 @@ mod tests {
             ),
             Err(CoreError::OutOfBounds)
         );
+    }
+
+    #[test]
+    fn dp06_extrude_region_claims_same_color_dst_against_deeper_steps() {
+        let mut vol = VoxelVolume::new();
+        let red = PaletteIndex::new(1).unwrap();
+        let blue = PaletteIndex::new(2).unwrap();
+        // Column [Red(1), Blue(2), Blue(2)] along +Y.
+        vol.set(VoxelCoord::new(0, 0, 0), Some(red));
+        vol.set(VoxelCoord::new(0, 1, 0), Some(blue));
+        vol.set(VoxelCoord::new(0, 2, 0), Some(blue));
+
+        let edits = extrude_region_edits(
+            &vol,
+            VoxelCoord::new(0, 0, 0),
+            VoxelCoord::new(0, 1, 0),
+            VoxelAxis::Y,
+            2,
+            MAX_VOXEL_OP_EDITS,
+        )
+        .unwrap();
+        for e in edits {
+            vol.set(e.coord, e.color);
+        }
+
+        // Expected column: [Red, Blue, Blue, Blue] (y=2 must remain Blue, not be overwritten by Red).
+        assert_eq!(vol.get(VoxelCoord::new(0, 0, 0)), Some(red));
+        assert_eq!(vol.get(VoxelCoord::new(0, 1, 0)), Some(blue));
+        assert_eq!(vol.get(VoxelCoord::new(0, 2, 0)), Some(blue));
+        assert_eq!(vol.get(VoxelCoord::new(0, 3, 0)), Some(blue));
     }
 }

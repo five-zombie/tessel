@@ -187,7 +187,7 @@ pub fn cleanup_mesh(mesh: &mut LowPolyMesh, weld_epsilon: f32) -> (usize, usize)
         ) else {
             return false;
         };
-        (p1 - p0).cross(p2 - p0).length_squared() > 1e-12
+        (p1 - p0).cross(p2 - p0).length_squared() > 1e-20
     });
     (
         before_verts.saturating_sub(mesh.vertices.len()),
@@ -921,5 +921,51 @@ mod tests {
             Some(PreflightVramPreset::Godot.max_texture_vram_bytes()),
         );
         assert!(!ok.issues.iter().any(|i| i.code == "TEXTURE_VRAM_BUDGET"));
+    }
+
+    #[test]
+    fn te06_half_mm_cube_survives_cleanup_and_1mm_midpoly_cylinder_preserves_auto_smooth() {
+        let mat = PaletteIndex::new(1).unwrap();
+
+        // 0.5 mm cube must keep 100% of faces through cleanup_mesh (cross^2 = 6.25e-14 > 1e-20).
+        let mut tiny_cube = crate::mesh::ops::create_primitive(PrimitiveKind::Cube, 0.0005, mat);
+        let original_faces = tiny_cube.faces.len();
+        assert_eq!(original_faces, 6);
+        let (_welded, dropped) = cleanup_mesh(&mut tiny_cube, 1e-5);
+        assert_eq!(dropped, 0);
+        assert_eq!(tiny_cube.faces.len(), original_faces);
+
+        // 1 mm MidPoly cylinder must preserve auto-smooth blended side normals (not flat-shaded).
+        let tiny_cyl = crate::mesh::ops::create_primitive_with_options(
+            PrimitiveKind::Cylinder,
+            0.001,
+            mat,
+            crate::scene::GroupTypeFile::MidPoly,
+            crate::mesh::ops::PrimitiveOptions::default(),
+        );
+        assert!(tiny_cyl.smooth_shading);
+        assert!(tiny_cyl.auto_smooth_angle_deg.is_some());
+        let tri = tiny_cyl.to_triangulated_flat();
+        assert!(!tri.vertices.is_empty());
+        // Side quad vertices should have smoothly interpolated horizontal normals that differ
+        // between the two endpoints of a side triangle (flat shading would make them identical).
+        let mut found_smooth_side_tri = false;
+        for chunk in tri.indices.as_chunks::<3>().0 {
+            let n0 = glam::Vec3::from_array(tri.vertices[chunk[0] as usize].normal);
+            let n1 = glam::Vec3::from_array(tri.vertices[chunk[1] as usize].normal);
+            let n2 = glam::Vec3::from_array(tri.vertices[chunk[2] as usize].normal);
+            if n0.y.abs() < 0.2
+                && n1.y.abs() < 0.2
+                && n2.y.abs() < 0.2
+                && (n0.dot(n1) < 0.999 || n1.dot(n2) < 0.999 || n0.dot(n2) < 0.999)
+            {
+                found_smooth_side_tri = true;
+                break;
+            }
+        }
+        assert!(
+            found_smooth_side_tri,
+            "1 mm MidPoly cylinder lost auto-smooth normals"
+        );
     }
 }

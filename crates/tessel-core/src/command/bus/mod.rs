@@ -964,6 +964,9 @@ pub enum Command {
     AddReferenceImagePlane {
         plane: crate::scene::ReferenceImagePlane,
     },
+    RemoveReferenceImagePlane {
+        index: usize,
+    },
     SetNprLookParams {
         params: crate::scene::NprLookParams,
     },
@@ -1714,6 +1717,7 @@ impl Command {
             | Self::SaveCameraBookmark { .. }
             | Self::DeleteCameraBookmark { .. }
             | Self::AddReferenceImagePlane { .. }
+            | Self::RemoveReferenceImagePlane { .. }
             | Self::SetNprLookParams { .. }
             | Self::SetPostProcess(..)
             | Self::SetSumieSettings(..)

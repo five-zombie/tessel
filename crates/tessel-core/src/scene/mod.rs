@@ -56,6 +56,7 @@ pub use state::{
     LightingSettings, LookDevPreset, NodeMaterialOverride, NprLookParams, PostProcessSettings,
     PrefabSubtreeNode, ReferenceImagePlane, SceneNode, SceneState, SkyPreset, SumieSettings,
     ViewportBackgroundMode, ViewportShadingMode, MAX_NODE_HIERARCHY_DEPTH, MAX_NODE_NAME_LEN,
+    MAX_REFERENCE_IMAGE_PLANES,
 };
 pub use studio::{
     default_type_file_for_mode, validate_group_type_file_transition, validate_type_file_for_mode,
