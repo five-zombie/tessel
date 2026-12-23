@@ -485,6 +485,178 @@ impl TesselChangeHistory {
         self.total_bytes = 0;
     }
 
+    /// Truncates undone redo blocks and undone tails of partially-undone `SceneBurst`s (`#31`).
+    pub fn truncate_redo(&mut self) -> bool {
+        self.truncate_undone_future()
+    }
+
+    /// Marks the turn identified by `cid` as undone without reverting `scene` (used when
+    /// `HistoryStack::undo` already reverted `scene` on the unified timeline, `#31`).
+    pub(crate) fn mark_undone_by_id(&mut self, cid: ChangeId) -> bool {
+        self.trim_empty_active_tip();
+        if self.active_blocks > 0 {
+            let tip_idx = self.active_blocks - 1;
+            match self.blocks.get_mut(tip_idx) {
+                Some(GlobalChangeNode::StudioGlobal { change_id, .. }) if *change_id == cid => {
+                    self.active_blocks -= 1;
+                    return true;
+                }
+                Some(GlobalChangeNode::SceneBurst {
+                    change_ids,
+                    active_len,
+                    ..
+                }) if *active_len > 0 && change_ids[*active_len - 1] == cid => {
+                    *active_len -= 1;
+                    self.trim_empty_active_tip();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        // Fallback when per-group undo/redo reordered bursts relative to the global tip.
+        for idx in (0..self.active_blocks).rev() {
+            if let Some(GlobalChangeNode::SceneBurst {
+                change_ids,
+                active_len,
+                ..
+            }) = self.blocks.get_mut(idx)
+            {
+                if *active_len > 0 && change_ids[*active_len - 1] == cid {
+                    *active_len -= 1;
+                    self.trim_empty_active_tip();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Marks the turn identified by `cid` as redone with its freshly computed `delta` without
+    /// re-applying to `scene` (used when `HistoryStack::redo` already applied `scene`, `#31`).
+    pub(crate) fn mark_redone_by_id(&mut self, cid: ChangeId, fresh_delta: UndoDelta) -> bool {
+        // Case A: Partially undone SceneBurst at the active tip.
+        if self.active_blocks > 0 {
+            let tip_idx = self.active_blocks - 1;
+            let matched_group = match self.blocks.get(tip_idx) {
+                Some(GlobalChangeNode::SceneBurst {
+                    group_path,
+                    change_ids,
+                    active_len,
+                    ..
+                }) if *active_len < change_ids.len() && change_ids[*active_len] == cid => {
+                    Some(group_path.clone())
+                }
+                _ => None,
+            };
+            if let Some(gp) = matched_group {
+                self.replace_scene_record_delta(&gp, cid, fresh_delta);
+                if let Some(GlobalChangeNode::SceneBurst { active_len, .. }) =
+                    self.blocks.get_mut(tip_idx)
+                {
+                    *active_len += 1;
+                }
+                return true;
+            }
+        }
+
+        // Case B: Next fully-undone block at `active_blocks`, or scan for per-group reordered block.
+        for idx in 0..self.blocks.len() {
+            match self.blocks.get_mut(idx) {
+                Some(GlobalChangeNode::StudioGlobal {
+                    change_id,
+                    command,
+                    delta,
+                    ..
+                }) if idx >= self.active_blocks && *change_id == cid => {
+                    let old_bytes = estimate_command_bytes(command)
+                        .saturating_add(estimate_undo_delta_bytes(delta));
+                    **delta = fresh_delta;
+                    let new_bytes = estimate_command_bytes(command)
+                        .saturating_add(estimate_undo_delta_bytes(delta));
+                    self.total_bytes = self
+                        .total_bytes
+                        .saturating_sub(old_bytes)
+                        .saturating_add(new_bytes);
+                    self.active_blocks = self.active_blocks.max(idx + 1);
+                    return true;
+                }
+                Some(GlobalChangeNode::SceneBurst {
+                    group_path,
+                    change_ids,
+                    active_len,
+                    ..
+                }) if *active_len < change_ids.len() && change_ids[*active_len] == cid => {
+                    let gp = group_path.clone();
+                    *active_len += 1;
+                    self.replace_scene_record_delta(&gp, cid, fresh_delta);
+                    self.active_blocks = self.active_blocks.max(idx + 1);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Returns a cloned `(Command, UndoDelta)` for `cid` if present in global blocks or local logs.
+    pub(crate) fn get_turn_command_and_delta(&self, cid: ChangeId) -> Option<(Command, UndoDelta)> {
+        for block in &self.blocks {
+            if let GlobalChangeNode::StudioGlobal {
+                change_id,
+                command,
+                delta,
+                ..
+            } = block
+            {
+                if *change_id == cid {
+                    return Some(((**command).clone(), (**delta).clone()));
+                }
+            }
+        }
+        for log in self.scene_changes.values() {
+            if let Some(rec) = log.get(cid) {
+                return Some((rec.command.clone(), rec.delta.clone()));
+            }
+        }
+        None
+    }
+
+    fn trim_empty_active_tip(&mut self) {
+        while self.active_blocks > 0 {
+            let top_empty = matches!(
+                self.blocks.get(self.active_blocks - 1),
+                Some(GlobalChangeNode::SceneBurst { active_len: 0, .. })
+            );
+            if top_empty {
+                self.active_blocks -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn replace_scene_record_delta(
+        &mut self,
+        group_path: &GroupPath,
+        cid: ChangeId,
+        fresh_delta: UndoDelta,
+    ) {
+        if let Some(log) = self.scene_changes.get_mut(group_path) {
+            if let Some(rec) = log.get_mut(cid) {
+                rec.delta = fresh_delta;
+                let (old_bytes, new_bytes) = rec.refresh_bytes();
+                log.total_bytes = log
+                    .total_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
+            }
+        }
+    }
+
     /// Records an already-applied command & undo delta into `TesselChangeHistory` without
     /// re-executing the command on `scene` (`AR5`).
     pub fn record_committed_turn(

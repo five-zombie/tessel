@@ -745,6 +745,10 @@ pub(super) fn execute_tessel_change(
                     .clone()
                     .or_else(|| target_group.clone())
                     .or_else(|| synced_groups.first().cloned());
+                // Coalesce multi-command targets (e.g. CreateInStudioChildGroup + SetNodeTransform)
+                // into 1 atomic undo step so both project(undo) and tessel_change(history, undo)
+                // revert the entire target in steps=1 (#31).
+                history.coalesce_undo_range(undo_len_before);
                 let undo_len_after = history.undo_len();
                 if undo_len_after > undo_len_before {
                     pending_history_turns.push((undo_len_before, undo_len_after, history_group));
@@ -806,16 +810,23 @@ pub(super) fn execute_tessel_change(
         return Err(err);
     }
 
+    let pre_commit_undo_len = history.undo_len();
     if using_delta_journal {
         history.commit_rollback_batch(scene)?;
     } else {
         history.end_diff_batch(scene);
     }
+    let evicted_prefix = pre_commit_undo_len.saturating_sub(history.undo_len());
 
-    // Mirror committed page entries into per-group `TesselChangeHistory` (`AR5`).
+    // Mirror committed page entries into per-group `TesselChangeHistory` (`AR5`, `#31`).
     let ts_ms = now_epoch_ms();
     for (start_idx, end_idx, gp) in pending_history_turns {
-        history.record_undo_range_to_tessel_change(start_idx, end_idx, gp, ts_ms);
+        if end_idx <= evicted_prefix {
+            continue;
+        }
+        let adj_start = start_idx.saturating_sub(evicted_prefix);
+        let adj_end = end_idx.saturating_sub(evicted_prefix);
+        history.record_undo_range_to_tessel_change(adj_start, adj_end, gp, ts_ms);
     }
 
     let next_cursor_opt = (next_idx < total_targets).then_some(next_idx);
@@ -993,11 +1004,10 @@ pub(super) fn execute_tessel_change_history(
             let is_undo = action == "undo";
             let mut applied_ids: Vec<u64> = Vec::with_capacity(steps);
             for _ in 0..steps {
-                let res = match (is_undo, group_path.as_ref()) {
-                    (true, Some(gp)) => history.tessel_change_history_mut().undo_group(scene, gp),
-                    (true, None) => history.tessel_change_history_mut().undo(scene),
-                    (false, Some(gp)) => history.tessel_change_history_mut().redo_group(scene, gp),
-                    (false, None) => history.tessel_change_history_mut().redo(scene),
+                let res = if is_undo {
+                    history.undo_tessel_change(scene, group_path.as_ref())
+                } else {
+                    history.redo_tessel_change(scene, group_path.as_ref())
                 };
                 match res {
                     Ok(cid) => applied_ids.push(cid.0),

@@ -42,8 +42,9 @@ pub use gltf::{
 pub use mesh_io::{
     export_obj_string, export_obj_string_with_options, export_stl_bytes,
     export_stl_bytes_with_options, import_glb_bytes, import_glb_module_bytes, import_glb_rig_bytes,
-    import_mesh_from_path, import_mesh_texture_from_path, import_obj_parts_str, import_obj_str,
-    ImportedGlbModule, ImportedGlbPart,
+    import_mesh_from_path, import_mesh_from_path_with_options, import_mesh_texture_from_path,
+    import_obj_parts_str, import_obj_str, import_obj_str_with_options, import_stl_bytes,
+    import_stl_bytes_with_options, ImportedGlbModule, ImportedGlbPart, MeshImportInfo,
 };
 pub use prefab::{
     decode_prefab_json, encode_prefab_json, extract_prefab_from_scene, list_prefabs_in_dir,

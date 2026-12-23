@@ -19,24 +19,40 @@ struct HistoryRecord {
     command: Command,
     delta: UndoDelta,
     estimated_bytes: usize,
+    tessel_change_id: Option<ChangeId>,
 }
 
 impl HistoryRecord {
     fn new(command: Command, delta: UndoDelta) -> Self {
+        Self::with_change_id(command, delta, None)
+    }
+
+    fn with_change_id(
+        command: Command,
+        delta: UndoDelta,
+        tessel_change_id: Option<ChangeId>,
+    ) -> Self {
         let estimated_bytes =
             estimate_command_bytes(&command).saturating_add(estimate_undo_delta_bytes(&delta));
         Self {
             command,
             delta,
             estimated_bytes,
+            tessel_change_id,
         }
     }
 }
 
 #[derive(Debug, Clone)]
+struct RedoRecord {
+    command: Command,
+    tessel_change_id: Option<ChangeId>,
+}
+
+#[derive(Debug, Clone)]
 enum RollbackBatchOp {
     Execute {
-        cleared_redo: Vec<Command>,
+        cleared_redo: Vec<RedoRecord>,
     },
     Undo,
     Redo,
@@ -55,6 +71,7 @@ enum RollbackBatchOp {
 #[derive(Debug, Clone, Default)]
 struct HistoryRollbackBatch {
     ops: Vec<RollbackBatchOp>,
+    previous_tessel_change_history: Option<TesselChangeHistory>,
 }
 
 /// Deterministic Undo/Redo stack bound to the single Command Bus, with bounded memory byte cap
@@ -68,7 +85,7 @@ struct HistoryRollbackBatch {
 #[derive(Debug, Clone)]
 pub struct HistoryStack {
     undo_stack: Vec<HistoryRecord>,
-    redo_stack: Vec<Command>,
+    redo_stack: Vec<RedoRecord>,
     max_depth: usize,
     max_bytes: usize,
     undo_bytes: usize,
@@ -177,17 +194,25 @@ impl HistoryStack {
                     self.redo_stack = cleared_redo;
                 }
                 RollbackBatchOp::Undo => {
-                    if let Some(cmd) = self.redo_stack.pop() {
-                        match cmd.apply(scene) {
+                    if let Some(redo_rec) = self.redo_stack.pop() {
+                        match redo_rec.command.apply(scene) {
                             Ok(delta) => {
-                                let rec = HistoryRecord::new(cmd, delta);
+                                if let Some(cid) = redo_rec.tessel_change_id {
+                                    self.tessel_change_history
+                                        .mark_redone_by_id(cid, delta.clone());
+                                }
+                                let rec = HistoryRecord::with_change_id(
+                                    redo_rec.command,
+                                    delta,
+                                    redo_rec.tessel_change_id,
+                                );
                                 self.undo_bytes =
                                     self.undo_bytes.saturating_add(rec.estimated_bytes);
                                 self.undo_stack.push(rec);
                                 reverted += 1;
                             }
                             Err(err) => {
-                                self.redo_stack.push(cmd);
+                                self.redo_stack.push(redo_rec);
                                 if first_err.is_none() {
                                     first_err = Some(err);
                                 }
@@ -203,9 +228,15 @@ impl HistoryStack {
                                 first_err = Some(err);
                             }
                         } else {
+                            if let Some(cid) = record.tessel_change_id {
+                                self.tessel_change_history.mark_undone_by_id(cid);
+                            }
                             reverted += 1;
                         }
-                        self.redo_stack.push(record.command);
+                        self.redo_stack.push(RedoRecord {
+                            command: record.command,
+                            tessel_change_id: record.tessel_change_id,
+                        });
                     }
                 }
                 RollbackBatchOp::SaveCheckpoint {
@@ -233,6 +264,10 @@ impl HistoryStack {
                     reverted += 1;
                 }
             }
+        }
+
+        if let Some(prev_tc) = batch.previous_tessel_change_history {
+            self.tessel_change_history = prev_tc;
         }
 
         self.diff_batch_depth = self.diff_batch_depth.saturating_sub(1);
@@ -278,6 +313,7 @@ impl HistoryStack {
         if self.diff_batch_depth == 0 && self.diff_snapshots.is_empty() {
             self.record_diff_snapshot(scene);
         }
+        let replaces_whole_scene = matches!(command, Command::ReplaceSceneState(_));
         let delta = command.apply(scene)?;
         let cleared_redo = if self.rollback_batch.is_some() {
             std::mem::take(&mut self.redo_stack)
@@ -285,6 +321,21 @@ impl HistoryStack {
             self.redo_stack.clear();
             Vec::new()
         };
+        if replaces_whole_scene {
+            if let Some(batch) = self.rollback_batch.as_mut() {
+                if batch.previous_tessel_change_history.is_none() {
+                    batch.previous_tessel_change_history = Some(self.tessel_change_history.clone());
+                }
+            }
+            self.tessel_change_history.clear();
+        } else if self.tessel_change_history.can_redo() {
+            if let Some(batch) = self.rollback_batch.as_mut() {
+                if batch.previous_tessel_change_history.is_none() {
+                    batch.previous_tessel_change_history = Some(self.tessel_change_history.clone());
+                }
+            }
+            self.tessel_change_history.truncate_redo();
+        }
         let record = HistoryRecord::new(command, delta);
         self.undo_bytes = self.undo_bytes.saturating_add(record.estimated_bytes);
         self.undo_stack.push(record);
@@ -299,6 +350,48 @@ impl HistoryStack {
         Ok(())
     }
 
+    /// Coalesces `undo_stack[start_idx..]` (when 2+ commands were pushed by a single logical tool
+    /// call, e.g. `CreateInStudioChildGroup` + `SetNodeTransform`) into 1 atomic `Transaction`
+    /// entry so both `project(undo)` and `tessel_change(history, undo)` revert it in 1 step (`#31`).
+    pub fn coalesce_undo_range(&mut self, start_idx: usize) -> usize {
+        if start_idx >= self.undo_stack.len() {
+            return 0;
+        }
+        let count = self.undo_stack.len() - start_idx;
+        if count <= 1 {
+            return count;
+        }
+        let drained: Vec<HistoryRecord> = self.undo_stack.drain(start_idx..).collect();
+        let mut cmds = Vec::with_capacity(count);
+        let mut deltas = Vec::with_capacity(count);
+        for rec in drained {
+            self.undo_bytes = self.undo_bytes.saturating_sub(rec.estimated_bytes);
+            cmds.push(rec.command);
+            deltas.push(rec.delta);
+        }
+        let merged = HistoryRecord::new(Command::Transaction(cmds), UndoDelta::Transaction(deltas));
+        self.undo_bytes = self.undo_bytes.saturating_add(merged.estimated_bytes);
+        self.undo_stack.push(merged);
+
+        if let Some(batch) = self.rollback_batch.as_mut() {
+            let can_coalesce_ops = batch.ops.len() >= count
+                && batch.ops[batch.ops.len() - count..]
+                    .iter()
+                    .all(|op| matches!(op, RollbackBatchOp::Execute { .. }));
+            if can_coalesce_ops {
+                let first_idx = batch.ops.len() - count;
+                let first_cleared_redo = match batch.ops.drain(first_idx..).next() {
+                    Some(RollbackBatchOp::Execute { cleared_redo }) => cleared_redo,
+                    _ => Vec::new(),
+                };
+                batch.ops.push(RollbackBatchOp::Execute {
+                    cleared_redo: first_cleared_redo,
+                });
+            }
+        }
+        1
+    }
+
     pub fn undo(&mut self, scene: &mut SceneState) -> Result<(), CoreError> {
         let record = self.undo_stack.pop().ok_or(CoreError::EmptyHistory)?;
         if let Err(err) = record.delta.revert(scene) {
@@ -306,7 +399,13 @@ impl HistoryStack {
             return Err(err);
         }
         self.undo_bytes = self.undo_bytes.saturating_sub(record.estimated_bytes);
-        self.redo_stack.push(record.command);
+        if let Some(cid) = record.tessel_change_id {
+            self.tessel_change_history.mark_undone_by_id(cid);
+        }
+        self.redo_stack.push(RedoRecord {
+            command: record.command,
+            tessel_change_id: record.tessel_change_id,
+        });
         if let Some(batch) = self.rollback_batch.as_mut() {
             batch.ops.push(RollbackBatchOp::Undo);
         }
@@ -317,15 +416,20 @@ impl HistoryStack {
     }
 
     pub fn redo(&mut self, scene: &mut SceneState) -> Result<(), CoreError> {
-        let command = self.redo_stack.pop().ok_or(CoreError::EmptyHistory)?;
-        let delta = match command.apply(scene) {
+        let redo_rec = self.redo_stack.pop().ok_or(CoreError::EmptyHistory)?;
+        let delta = match redo_rec.command.apply(scene) {
             Ok(d) => d,
             Err(err) => {
-                self.redo_stack.push(command);
+                self.redo_stack.push(redo_rec);
                 return Err(err);
             }
         };
-        let record = HistoryRecord::new(command, delta);
+        if let Some(cid) = redo_rec.tessel_change_id {
+            self.tessel_change_history
+                .mark_redone_by_id(cid, delta.clone());
+        }
+        let record =
+            HistoryRecord::with_change_id(redo_rec.command, delta, redo_rec.tessel_change_id);
         self.undo_bytes = self.undo_bytes.saturating_add(record.estimated_bytes);
         self.undo_stack.push(record);
         if let Some(batch) = self.rollback_batch.as_mut() {
@@ -390,7 +494,9 @@ impl HistoryStack {
     }
 
     /// Mirrors committed `undo_stack[start_idx..end_idx]` entries into `tessel_change_history`
-    /// under `group_path` (or `StudioGlobal` when `None`) without re-executing commands (`AR5`).
+    /// under `group_path` (or `StudioGlobal` when `None`) without re-executing commands (`AR5`),
+    /// linking each entry's `ChangeId` for unified `project(undo/redo)` <-> `tessel_change(history)`
+    /// synchronization (`#31`).
     pub fn record_undo_range_to_tessel_change(
         &mut self,
         start_idx: usize,
@@ -407,16 +513,112 @@ impl HistoryStack {
             .map(|r| (r.command.clone(), r.delta.clone()))
             .collect();
         let mut ids = Vec::with_capacity(entries.len());
-        for (cmd, delta) in entries {
+        for (offset, (cmd, delta)) in entries.into_iter().enumerate() {
             let cid = self.tessel_change_history.record_committed_turn(
                 group_path.clone(),
                 cmd,
                 delta,
                 timestamp_ms,
             );
+            if let Some(rec) = self.undo_stack.get_mut(start_idx + offset) {
+                rec.tessel_change_id = Some(cid);
+            }
             ids.push(cid);
         }
         ids
+    }
+
+    /// Unified undo for `tessel_change(action="history", history_action="undo")` (`#31`).
+    ///
+    /// - When `group_path` is `None`: undoes the chronologically latest entry on the unified stack
+    ///   (falling back to standalone `tessel_change_history` if `undo_stack` is empty), keeping
+    ///   `undo_stack`, `redo_stack`, and `tessel_change_history` in lockstep.
+    /// - When `group_path` is `Some(gp)`: performs isolated per-group undo on `tessel_change_history`
+    ///   and reconciles the matching `ChangeId` out of `undo_stack` into `redo_stack`.
+    pub fn undo_tessel_change(
+        &mut self,
+        scene: &mut SceneState,
+        group_path: Option<&GroupPath>,
+    ) -> Result<ChangeId, CoreError> {
+        match group_path {
+            Some(gp) => {
+                let cid = self.tessel_change_history.undo_group(scene, gp)?;
+                if let Some(pos) = self
+                    .undo_stack
+                    .iter()
+                    .rposition(|r| r.tessel_change_id == Some(cid))
+                {
+                    let removed = self.undo_stack.remove(pos);
+                    self.undo_bytes = self.undo_bytes.saturating_sub(removed.estimated_bytes);
+                    self.redo_stack.push(RedoRecord {
+                        command: removed.command,
+                        tessel_change_id: removed.tessel_change_id,
+                    });
+                }
+                if self.diff_batch_depth == 0 {
+                    self.record_diff_snapshot(scene);
+                }
+                Ok(cid)
+            }
+            None => {
+                if !self.tessel_change_history.can_undo() {
+                    return Err(CoreError::EmptyHistory);
+                }
+                if let Some(top) = self.undo_stack.last() {
+                    let cid = top.tessel_change_id;
+                    self.undo(scene)?;
+                    Ok(cid.unwrap_or(ChangeId(0)))
+                } else {
+                    self.tessel_change_history.undo(scene)
+                }
+            }
+        }
+    }
+
+    /// Unified redo for `tessel_change(action="history", history_action="redo")` (`#31`).
+    ///
+    /// - When `group_path` is `None`: redoes the chronologically next undone entry on the unified
+    ///   stack (keeping `undo_stack`, `redo_stack`, and `tessel_change_history` in lockstep).
+    /// - When `group_path` is `Some(gp)`: performs isolated per-group redo on `tessel_change_history`
+    ///   and restores the re-applied record onto `undo_stack`.
+    pub fn redo_tessel_change(
+        &mut self,
+        scene: &mut SceneState,
+        group_path: Option<&GroupPath>,
+    ) -> Result<ChangeId, CoreError> {
+        match group_path {
+            Some(gp) => {
+                let cid = self.tessel_change_history.redo_group(scene, gp)?;
+                if let Some(pos) = self
+                    .redo_stack
+                    .iter()
+                    .rposition(|r| r.tessel_change_id == Some(cid))
+                {
+                    self.redo_stack.remove(pos);
+                }
+                if let Some((cmd, fresh_delta)) =
+                    self.tessel_change_history.get_turn_command_and_delta(cid)
+                {
+                    let rec = HistoryRecord::with_change_id(cmd, fresh_delta, Some(cid));
+                    self.undo_bytes = self.undo_bytes.saturating_add(rec.estimated_bytes);
+                    self.undo_stack.push(rec);
+                    self.enforce_limits();
+                }
+                if self.diff_batch_depth == 0 {
+                    self.record_diff_snapshot(scene);
+                }
+                Ok(cid)
+            }
+            None => {
+                if let Some(top) = self.redo_stack.last() {
+                    let cid = top.tessel_change_id;
+                    self.redo(scene)?;
+                    Ok(cid.unwrap_or(ChangeId(0)))
+                } else {
+                    self.tessel_change_history.redo(scene)
+                }
+            }
+        }
     }
 
     /// Saves (or overwrites) a named in-memory checkpoint of `scene`.

@@ -39,6 +39,7 @@ pub(super) fn execute(
     let active_workspace = *active_workspace;
     let target_group = *target_group;
     let is_ws = active_workspace.is_some();
+    let prim_undo_start = history.undo_len();
     match name {
         "mesh_create_primitive" => {
             let kind_str = args.get("kind").and_then(Value::as_str).unwrap_or("cube");
@@ -266,6 +267,7 @@ pub(super) fn execute(
                     transform.scale = s;
                 }
                 history.execute(scene, Command::SetNodeTransform { node_id, transform })?;
+                history.coalesce_undo_range(prim_undo_start);
             }
             let (bounds, out_segments, out_smooth, out_auto_smooth) = created_id
                 .and_then(|id| scene.lowpoly_meshes.get(&id))
@@ -527,6 +529,7 @@ pub(super) fn execute(
                     transform.scale = s;
                 }
                 history.execute(scene, Command::SetNodeTransform { node_id, transform })?;
+                history.coalesce_undo_range(prim_undo_start);
             }
             Ok(json!({
                 "ok": true,
@@ -610,6 +613,7 @@ pub(super) fn execute(
                     transform.scale = s;
                 }
                 history.execute(scene, Command::SetNodeTransform { node_id, transform })?;
+                history.coalesce_undo_range(prim_undo_start);
             }
             Ok(json!({
                 "ok": true,
@@ -702,6 +706,7 @@ pub(super) fn execute(
                     transform.scale = s;
                 }
                 history.execute(scene, Command::SetNodeTransform { node_id, transform })?;
+                history.coalesce_undo_range(prim_undo_start);
             }
             Ok(json!({
                 "ok": true,

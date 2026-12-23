@@ -12197,3 +12197,233 @@ fn issue_36_mcp_cylinder_cone_validate_topology_preflight_and_recalculate_normal
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue_31_restore_unified_undo_atomic_apply_and_mesh_import_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("tessel_issue31_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // Create a studio workspace with a child group and baseline node, then save checkpoint `rt_cp`.
+    execute_tool_call(
+        "project",
+        &json!({
+            "action": "new",
+            "workspace_kind": "tesselstudio",
+            "mode": "poly",
+            "type_file": "low-poly",
+            "group_name": "main",
+            "child_group_name": "props"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "primitive",
+            "kind": "cube",
+            "name": "PreBox",
+            "position": [0.0, 0.0, 0.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "project",
+        &json!({ "action": "checkpoint", "checkpoint_action": "save", "name": "rt_cp" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 1. Apply 4 positioned cubes via tessel_change(action="apply") -> must record 4 atomic turns (not 8).
+    let apply_res = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "apply",
+            "targets": [
+                { "group_path": "group-scenes/main/props", "name": "mesh_create_primitive", "arguments": { "name": "RT_Page1", "kind": "cube", "position": [1.0, 0.0, 0.0] } },
+                { "group_path": "group-scenes/main/props", "name": "mesh_create_primitive", "arguments": { "name": "RT_Page2", "kind": "cube", "position": [2.0, 0.0, 0.0] } },
+                { "group_path": "group-scenes/main/props", "name": "mesh_create_primitive", "arguments": { "name": "RT_Page3", "kind": "cube", "position": [3.0, 0.0, 0.0] } },
+                { "group_path": "group-scenes/main/props", "name": "mesh_create_primitive", "arguments": { "name": "RT_Page4", "kind": "cube", "position": [4.0, 0.0, 0.0] } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(apply_res["ok"], json!(true));
+    assert_eq!(apply_res["applied_count"], json!(4));
+
+    let insp = execute_tool_call(
+        "tessel_change",
+        &json!({ "action": "history", "history_action": "inspect" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(
+        insp["active_turns"],
+        json!(4),
+        "each positioned primitive target must be 1 atomic turn, not 2: {insp}"
+    );
+
+    // 2. Single-step history undo removes RT_Page4 atomically (not half-undone at [0,0,0]).
+    execute_tool_call(
+        "tessel_change",
+        &json!({ "action": "history", "history_action": "undo", "steps": 1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert!(
+        scene.nodes.values().all(|n| n.name != "RT_Page4"),
+        "steps=1 undo must remove RT_Page4 completely"
+    );
+    assert!(scene.nodes.values().any(|n| n.name == "RT_Page3"));
+
+    // 3. project(undo) operates on the unified chronological timeline: removes RT_Page3 (NOT PreBox!).
+    execute_tool_call(
+        "project",
+        &json!({ "action": "undo" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert!(scene.nodes.values().all(|n| n.name != "RT_Page3"));
+    assert!(scene.nodes.values().any(|n| n.name == "RT_Page2"));
+    assert!(scene.nodes.values().any(|n| n.name == "PreBox"));
+
+    // 4. tessel_change(history, redo, steps=1) restores RT_Page3 cleanly.
+    execute_tool_call(
+        "tessel_change",
+        &json!({ "action": "history", "history_action": "redo", "steps": 1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert!(scene.nodes.values().any(|n| n.name == "RT_Page3"));
+
+    // 5. project(restore, name="rt_cp") invalidates zombie TesselChangeHistory turns.
+    execute_tool_call(
+        "project",
+        &json!({ "action": "restore", "name": "rt_cp" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert!(scene.nodes.values().all(|n| !n.name.starts_with("RT_Page")));
+    let post_restore = execute_tool_call(
+        "tessel_change",
+        &json!({ "action": "history", "history_action": "inspect" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(post_restore["active_turns"], json!(0));
+    assert_eq!(post_restore["can_undo"], json!(false));
+    assert_eq!(post_restore["can_redo"], json!(false));
+
+    let redo_err = execute_tool_call(
+        "tessel_change",
+        &json!({ "action": "history", "history_action": "redo", "steps": 1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            redo_err,
+            crate::error::AiError::Core(tessel_core::CoreError::EmptyHistory)
+        ),
+        "expected clean EmptyHistory after project_restore, never NODE_NOT_FOUND; got {redo_err:?}"
+    );
+
+    // 6. Export .obj, .stl, and textured .glb, then round-trip via mesh_create(action="import").
+    let pre_id = scene
+        .nodes
+        .values()
+        .find(|n| n.name == "PreBox")
+        .unwrap()
+        .id;
+    execute_tool_call(
+        "mesh_material",
+        &json!({ "action": "fill_texture", "node_id": pre_id.0, "palette_index": 5 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    for (fname, fmt) in [
+        ("qa_out.obj", "obj"),
+        ("qa_out.stl", "stl"),
+        ("qa_out.glb", "glb"),
+    ] {
+        execute_tool_call(
+            "project",
+            &json!({ "action": "export", "filename": fname, "format": fmt }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+    }
+
+    let imp_obj = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "import", "filename": "qa_out.obj", "name": "ImpObj" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(imp_obj["format"], json!("obj"));
+    assert_eq!(imp_obj["welded_vertices"], json!(true));
+    assert_eq!(imp_obj["vertices"], json!(8));
+    assert_eq!(imp_obj["faces"], json!(12));
+
+    let imp_stl = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "import", "filename": "qa_out.stl", "name": "ImpStl" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(imp_stl["format"], json!("stl"));
+    assert_eq!(imp_stl["welded_vertices"], json!(true));
+    assert_eq!(imp_stl["vertices"], json!(8));
+    assert_eq!(imp_stl["faces"], json!(12));
+
+    let imp_glb = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "import", "filename": "qa_out.glb", "name": "ImpGlb" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(imp_glb["format"], json!("glb"));
+    assert_eq!(imp_glb["has_texture"], json!(true));
+    assert_eq!(imp_glb["faces"], json!(12));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

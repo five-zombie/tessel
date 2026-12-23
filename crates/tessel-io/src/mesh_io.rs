@@ -32,7 +32,25 @@ pub fn export_obj_string_with_options(
     let mesh = CollectedMesh::from_scene(prepared.scene.as_ref(), scale)?;
     let mut out = String::from("# Exported by Tessel\no TesselAsset\n");
 
+    // Deduplicate coincident vertex positions (matching 6-decimal OBJ precision) so exported
+    // `.obj` files share manifold vertices while preserving per-corner `vt` and `vn` indices (#31).
+    let mut pos_map: BTreeMap<[i64; 3], u32> = BTreeMap::new();
+    let mut unique_positions: Vec<[f32; 3]> = Vec::new();
+    let mut corner_to_pos: Vec<u32> = Vec::with_capacity(mesh.positions.len());
     for p in &mesh.positions {
+        let key = [
+            (p[0] * 1_000_000.0).round() as i64,
+            (p[1] * 1_000_000.0).round() as i64,
+            (p[2] * 1_000_000.0).round() as i64,
+        ];
+        let v_idx = *pos_map.entry(key).or_insert_with(|| {
+            unique_positions.push(*p);
+            unique_positions.len() as u32
+        });
+        corner_to_pos.push(v_idx);
+    }
+
+    for p in &unique_positions {
         let _ = writeln!(out, "v {:.6} {:.6} {:.6}", p[0], p[1], p[2]);
     }
     for n in &mesh.normals {
@@ -42,10 +60,16 @@ pub fn export_obj_string_with_options(
         let _ = writeln!(out, "vt {:.6} {:.6}", uv[0], uv[1]);
     }
     for tri in mesh.indices.as_chunks::<3>().0 {
-        let a = tri[0] + 1;
-        let b = tri[1] + 1;
-        let c = tri[2] + 1;
-        let _ = writeln!(out, "f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}");
+        let c0 = tri[0] as usize;
+        let c1 = tri[1] as usize;
+        let c2 = tri[2] as usize;
+        let va = corner_to_pos[c0];
+        let vb = corner_to_pos[c1];
+        let vc = corner_to_pos[c2];
+        let ta = tri[0] + 1;
+        let tb = tri[1] + 1;
+        let tc = tri[2] + 1;
+        let _ = writeln!(out, "f {va}/{ta}/{ta} {vb}/{tb}/{tb} {vc}/{tc}/{tc}");
     }
 
     Ok((out, mesh.indices.len() / 3))
@@ -103,8 +127,75 @@ const MAX_IMPORT_RIG_BONES: usize = tessel_core::MAX_RIG_BONES;
 const MAX_IMPORT_RIG_CLIPS: usize = tessel_core::MAX_RIG_CLIPS;
 const MAX_IMPORT_KEYFRAMES_PER_CHANNEL: usize = tessel_core::MAX_KEYFRAMES_PER_CHANNEL;
 
-/// Imports a Wavefront `.obj` text document into a `PolyMesh`, preserving `vt` UVs when present.
+/// Welds coincident imported vertex positions (1e-5 m quantization) while preserving per-face
+/// corner UVs and dropping faces that collapse below 3 distinct vertices (`#31`).
+fn weld_imported_geometry(vertices: Vec<Vec3>, faces: Vec<Face>) -> (Vec<Vec3>, Vec<Face>) {
+    const QUANT_SCALE: f64 = 100_000.0;
+    let mut bucket_map: BTreeMap<[i64; 3], usize> = BTreeMap::new();
+    let mut remap: Vec<usize> = Vec::with_capacity(vertices.len());
+    let mut welded_verts: Vec<Vec3> = Vec::with_capacity(vertices.len());
+    for v in &vertices {
+        let key = [
+            (f64::from(v.x) * QUANT_SCALE).round() as i64,
+            (f64::from(v.y) * QUANT_SCALE).round() as i64,
+            (f64::from(v.z) * QUANT_SCALE).round() as i64,
+        ];
+        let new_idx = *bucket_map.entry(key).or_insert_with(|| {
+            let idx = welded_verts.len();
+            welded_verts.push(*v);
+            idx
+        });
+        remap.push(new_idx);
+    }
+
+    let mut welded_faces = Vec::with_capacity(faces.len());
+    for face in faces {
+        let has_uvs = face.uvs.len() == face.vertices.len();
+        let mut new_verts = Vec::with_capacity(face.vertices.len());
+        let mut new_uvs = Vec::with_capacity(if has_uvs { face.uvs.len() } else { 0 });
+        for (i, &vi) in face.vertices.iter().enumerate() {
+            let mapped = remap[vi];
+            if new_verts.last().copied() == Some(mapped) {
+                continue;
+            }
+            new_verts.push(mapped);
+            if has_uvs {
+                new_uvs.push(face.uvs[i]);
+            }
+        }
+        while new_verts.len() > 1 && new_verts.first() == new_verts.last() {
+            new_verts.pop();
+            if has_uvs {
+                new_uvs.pop();
+            }
+        }
+        if new_verts.len() >= 3 {
+            let distinct: BTreeSet<usize> = new_verts.iter().copied().collect();
+            if distinct.len() >= 3 {
+                if has_uvs && new_uvs.len() == new_verts.len() {
+                    welded_faces.push(Face::with_uvs(new_verts, face.material, new_uvs));
+                } else {
+                    welded_faces.push(Face::new(new_verts, face.material));
+                }
+            }
+        }
+    }
+    (welded_verts, welded_faces)
+}
+
+/// Imports a Wavefront `.obj` text document into a `PolyMesh`, preserving `vt` UVs when present
+/// and welding coincident vertices so triangle-soup exports round-trip as watertight topology (`#31`).
 pub fn import_obj_str(obj_text: &str, material: PaletteIndex) -> Result<PolyMesh, IoError> {
+    import_obj_str_with_options(obj_text, material, true)
+}
+
+/// Imports a Wavefront `.obj` text document into a `PolyMesh` with configurable coincident-vertex
+/// welding (`weld_vertices: true` recommended for clean manifold topology, `#31`).
+pub fn import_obj_str_with_options(
+    obj_text: &str,
+    material: PaletteIndex,
+    weld_vertices: bool,
+) -> Result<PolyMesh, IoError> {
     if obj_text.len() > MAX_IMPORT_BYTES {
         return Err(IoError::PayloadTooLarge(
             "OBJ text exceeds 64 MiB safety limit".into(),
@@ -231,6 +322,16 @@ pub fn import_obj_str(obj_text: &str, material: PaletteIndex) -> Result<PolyMesh
     if vertices.is_empty() || faces.is_empty() {
         return Err(IoError::InvalidFormat(
             "OBJ file contains no valid mesh faces".into(),
+        ));
+    }
+    let (vertices, faces) = if weld_vertices {
+        weld_imported_geometry(vertices, faces)
+    } else {
+        (vertices, faces)
+    };
+    if vertices.is_empty() || faces.is_empty() {
+        return Err(IoError::InvalidFormat(
+            "OBJ file contains no valid non-degenerate mesh faces".into(),
         ));
     }
     Ok(PolyMesh::from_geometry(vertices, faces))
@@ -418,9 +519,17 @@ pub fn import_obj_parts_str(
             }
             remapped_faces.push(face);
         }
-        out.push((
-            part_name,
-            PolyMesh::from_geometry(local_verts, remapped_faces),
+        let (welded_verts, welded_faces) = weld_imported_geometry(local_verts, remapped_faces);
+        if !welded_verts.is_empty() && !welded_faces.is_empty() {
+            out.push((
+                part_name,
+                PolyMesh::from_geometry(welded_verts, welded_faces),
+            ));
+        }
+    }
+    if out.is_empty() {
+        return Err(IoError::InvalidFormat(
+            "OBJ file contains no valid non-degenerate mesh faces".into(),
         ));
     }
     Ok(out)
@@ -1232,6 +1341,7 @@ pub fn import_glb_module_bytes(
                 Some(iter) => iter.into_u32().map(|i| i as usize).collect(),
                 None => (0..added).collect(),
             };
+            let flip_winding = bake_mat.is_some_and(|bm| bm.determinant() < 0.0);
             let mut faces = Vec::with_capacity(indices.len() / 3);
             for tri in indices.as_chunks::<3>().0 {
                 if total_triangles >= MAX_IMPORT_FACES {
@@ -1240,15 +1350,19 @@ pub fn import_glb_module_bytes(
                     )));
                 }
                 if tri[0] < added && tri[1] < added && tri[2] < added {
-                    if tri[0] < prim_uvs.len() && tri[1] < prim_uvs.len() && tri[2] < prim_uvs.len()
-                    {
+                    let (a, b, c) = if flip_winding {
+                        (tri[0], tri[2], tri[1])
+                    } else {
+                        (tri[0], tri[1], tri[2])
+                    };
+                    if a < prim_uvs.len() && b < prim_uvs.len() && c < prim_uvs.len() {
                         faces.push(Face::with_uvs(
-                            vec![tri[0], tri[1], tri[2]],
+                            vec![a, b, c],
                             default_material,
-                            vec![prim_uvs[tri[0]], prim_uvs[tri[1]], prim_uvs[tri[2]]],
+                            vec![prim_uvs[a], prim_uvs[b], prim_uvs[c]],
                         ));
                     } else {
-                        faces.push(Face::new(vec![tri[0], tri[1], tri[2]], default_material));
+                        faces.push(Face::new(vec![a, b, c], default_material));
                     }
                     total_triangles += 1;
                 }
@@ -1341,207 +1455,365 @@ pub fn import_glb_module_bytes(
     })
 }
 
-/// Imports a binary glTF 2.0 (`.glb`) buffer into a `PolyMesh`, preserving `TEXCOORD_0` UVs.
-pub fn import_glb_bytes(bytes: &[u8], material: PaletteIndex) -> Result<PolyMesh, IoError> {
-    if bytes.len() > MAX_IMPORT_BYTES {
-        return Err(IoError::PayloadTooLarge(
-            "GLB buffer exceeds 64 MiB safety limit".into(),
+fn bake_part_transform(part: &mut ImportedGlbPart) {
+    if part.transform == Transform::default() {
+        return;
+    }
+    let mat = Mat4::from_scale_rotation_translation(
+        part.transform.scale,
+        part.transform.rotation,
+        part.transform.translation,
+    );
+    let flip = mat.determinant() < 0.0;
+    for v in &mut part.mesh.vertices {
+        *v = mat.transform_point3(*v);
+    }
+    for morph in &mut part.mesh.morphs {
+        for d in morph.deltas.values_mut() {
+            *d = mat.transform_vector3(*d);
+        }
+    }
+    if flip {
+        for face in &mut part.mesh.faces {
+            face.vertices.reverse();
+            face.uvs.reverse();
+        }
+    }
+    part.mesh.invalidate_bounds();
+    part.transform = Transform::default();
+}
+
+fn ensure_mesh_has_face_uvs(mesh: &mut PolyMesh) {
+    let (min_b, max_b) = mesh.bounds();
+    for face in &mut mesh.faces {
+        if face.uvs.len() == face.vertices.len() || face.vertices.len() < 3 {
+            continue;
+        }
+        let (Some(&p0), Some(&p1), Some(&p2)) = (
+            mesh.vertices.get(face.vertices[0]),
+            mesh.vertices.get(face.vertices[1]),
+            mesh.vertices.get(face.vertices[2]),
+        ) else {
+            continue;
+        };
+        let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+        let mut uvs = Vec::with_capacity(face.vertices.len());
+        for &vi in &face.vertices {
+            let p = mesh.vertices.get(vi).copied().unwrap_or(Vec3::ZERO);
+            uvs.push(tessel_core::box_atlas_uv(p, n, min_b, max_b));
+        }
+        face.uvs = uvs;
+    }
+}
+
+/// Flattens an [`ImportedGlbModule`] into a single [`PolyMesh`], preserving world transforms,
+/// negative-scale winding, PBR material, textures (auto-packing distinct textures into a unified
+/// atlas when multiple textured parts are merged), UVs, vertex colors, skin weights, and morphs (`#31`).
+fn flatten_glb_module(mut module: ImportedGlbModule) -> Result<PolyMesh, IoError> {
+    if module.parts.is_empty() {
+        return Err(IoError::InvalidFormat(
+            "GLB file contains no triangle geometry".into(),
         ));
     }
-    let gltf = parse_glb_allowing_quantization(bytes)?;
-    let blob = gltf.blob.as_deref();
+    if module.parts.len() == 1 {
+        let mut part = module.parts.remove(0);
+        bake_part_transform(&mut part);
+        return Ok(part.mesh);
+    }
 
+    for part in &mut module.parts {
+        bake_part_transform(part);
+    }
+
+    // Check texture diversity across parts: if multiple distinct textures exist and all textured
+    // parts have unit-square UVs, pack them into a combined atlas so no textures are lost on flatten.
+    let mut unique_textures: Vec<MeshTexture> = Vec::new();
+    let mut part_tex_indices: Vec<Option<usize>> = Vec::with_capacity(module.parts.len());
+    for part in &module.parts {
+        if let Some(ref tex) = part.mesh.texture {
+            let idx = unique_textures
+                .iter()
+                .position(|u| u.width == tex.width && u.height == tex.height && u.rgba == tex.rgba)
+                .unwrap_or_else(|| {
+                    let i = unique_textures.len();
+                    unique_textures.push(tex.clone());
+                    i
+                });
+            part_tex_indices.push(Some(idx));
+        } else {
+            part_tex_indices.push(None);
+        }
+    }
+
+    let mut merged_texture: Option<MeshTexture> = None;
+    let mut merged_normal_map: Option<MeshTexture> = None;
+    let mut merged_ao_map: Option<MeshTexture> = None;
+    let mut merged_lightmap: Option<MeshTexture> = None;
+
+    if unique_textures.len() == 1 {
+        merged_texture = unique_textures.into_iter().next();
+    } else if unique_textures.len() > 1 {
+        let can_atlas = module
+            .parts
+            .iter()
+            .all(|p| p.mesh.texture.is_none() || tessel_core::mesh_uvs_in_unit_square(&p.mesh));
+        if can_atlas {
+            let has_untextured = part_tex_indices.iter().any(Option::is_none);
+            let fallback_idx = if has_untextured {
+                let idx = unique_textures.len();
+                unique_textures.push(MeshTexture::solid(
+                    4,
+                    4,
+                    tessel_core::Rgba8::rgba(204, 204, 204, 255),
+                ));
+                Some(idx)
+            } else {
+                None
+            };
+            let tex_refs: Vec<&MeshTexture> = unique_textures.iter().collect();
+            if let Ok(packed) =
+                tessel_core::pack_texture_atlas(&tex_refs, tessel_core::AtlasOptions::default())
+            {
+                for (part, tex_idx_opt) in module.parts.iter_mut().zip(part_tex_indices.iter()) {
+                    ensure_mesh_has_face_uvs(&mut part.mesh);
+                    if let Some(tidx) = (*tex_idx_opt).or(fallback_idx) {
+                        if let Some(rect) = packed.placements.get(tidx) {
+                            tessel_core::remap_mesh_uvs_to_atlas(&mut part.mesh, rect);
+                        }
+                    }
+                }
+                merged_texture = Some(packed.texture);
+            } else {
+                merged_texture = unique_textures.into_iter().next();
+            }
+        } else {
+            merged_texture = unique_textures.into_iter().next();
+        }
+    }
+
+    let mut merged_material = MeshMaterial::default();
+    let mut found_custom_mat = false;
     let mut vertices = Vec::new();
     let mut faces = Vec::new();
     let mut skin_weights = BTreeMap::new();
+    let mut vertex_colors = BTreeMap::new();
     let mut morphs: Vec<MorphTarget> = Vec::new();
 
-    for mesh in gltf.meshes() {
-        for prim in mesh.primitives() {
-            if prim.mode() != gltf::mesh::Mode::Triangles {
+    for part in module.parts {
+        if merged_normal_map.is_none() {
+            merged_normal_map = part.mesh.normal_map;
+        }
+        if merged_ao_map.is_none() {
+            merged_ao_map = part.mesh.ao_map;
+        }
+        if merged_lightmap.is_none() {
+            merged_lightmap = part.mesh.lightmap;
+        }
+        if !found_custom_mat && part.mesh.material != MeshMaterial::default() {
+            merged_material = part.mesh.material;
+            found_custom_mat = true;
+        }
+        let base = vertices.len();
+        vertices.extend(part.mesh.vertices);
+        for mut face in part.mesh.faces {
+            for vi in &mut face.vertices {
+                *vi += base;
+            }
+            faces.push(face);
+        }
+        for (vi, sw) in part.mesh.skin_weights {
+            skin_weights.insert(base + vi, sw);
+        }
+        for (vi, vc) in part.mesh.vertex_colors {
+            vertex_colors.insert(base + vi, vc);
+        }
+        for mut morph in part.mesh.morphs {
+            morph.name = format!("Morph{}", morphs.len());
+            morph.deltas = morph
+                .deltas
+                .into_iter()
+                .map(|(k, v)| (base + k, v))
+                .collect();
+            morph.normal_deltas = morph
+                .normal_deltas
+                .into_iter()
+                .map(|(k, v)| (base + k, v))
+                .collect();
+            morphs.push(morph);
+        }
+    }
+
+    let mut out = PolyMesh::from_geometry(vertices, faces);
+    out.texture = merged_texture;
+    out.normal_map = merged_normal_map;
+    out.ao_map = merged_ao_map;
+    out.lightmap = merged_lightmap;
+    out.material = merged_material;
+    out.skin_weights = skin_weights;
+    out.vertex_colors = vertex_colors;
+    out.morphs = morphs;
+    Ok(out)
+}
+
+/// Imports a binary glTF 2.0 (`.glb`) buffer into a `PolyMesh`, preserving `TEXCOORD_0` UVs,
+/// embedded PBR materials/textures, node transforms, vertex colors, skin weights, and morphs (`#31`).
+pub fn import_glb_bytes(bytes: &[u8], material: PaletteIndex) -> Result<PolyMesh, IoError> {
+    let module = import_glb_module_bytes(bytes, material)?;
+    flatten_glb_module(module)
+}
+
+/// Imports a binary or ASCII `.stl` 3D mesh buffer into a watertight welded `PolyMesh` (`#31`).
+pub fn import_stl_bytes(bytes: &[u8], material: PaletteIndex) -> Result<PolyMesh, IoError> {
+    import_stl_bytes_with_options(bytes, material, true)
+}
+
+/// Imports a binary or ASCII `.stl` 3D mesh buffer into a `PolyMesh` with optional coincident-vertex
+/// welding (`weld_vertices: true` recommended since STL stores unindexed triangle soup, `#31`).
+pub fn import_stl_bytes_with_options(
+    bytes: &[u8],
+    material: PaletteIndex,
+    weld_vertices: bool,
+) -> Result<PolyMesh, IoError> {
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return Err(IoError::PayloadTooLarge(
+            "STL buffer exceeds 64 MiB safety limit".into(),
+        ));
+    }
+    if bytes.is_empty() {
+        return Err(IoError::InvalidFormat("STL buffer is empty".into()));
+    }
+
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+
+    // Detect binary STL strictly by exact byte length (`84 + tri_count * 50`) since some binary
+    // STL files begin their 80-byte header with "solid ".
+    let binary_tri_count = if bytes.len() >= 84 {
+        let count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+        let expected_len = count.checked_mul(50).and_then(|n| n.checked_add(84));
+        if count > 0 && expected_len == Some(bytes.len()) {
+            Some(count)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(tri_count) = binary_tri_count {
+        if tri_count > MAX_IMPORT_FACES {
+            return Err(IoError::PayloadTooLarge(format!(
+                "STL triangle count {tri_count} exceeds limit {MAX_IMPORT_FACES}"
+            )));
+        }
+        let read_vec3 = |off: usize| -> Result<Vec3, IoError> {
+            let x =
+                f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+            let y = f32::from_le_bytes([
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]);
+            let z = f32::from_le_bytes([
+                bytes[off + 8],
+                bytes[off + 9],
+                bytes[off + 10],
+                bytes[off + 11],
+            ]);
+            let v = Vec3::new(x, y, z);
+            if !v.is_finite() {
+                return Err(IoError::InvalidFormat(
+                    "non-finite binary STL vertex coordinate".into(),
+                ));
+            }
+            Ok(v)
+        };
+        vertices.reserve(tri_count.saturating_mul(3).min(MAX_IMPORT_VERTICES));
+        faces.reserve(tri_count);
+        for t in 0..tri_count {
+            let rec_off = 84 + t * 50;
+            let p0 = read_vec3(rec_off + 12)?;
+            let p1 = read_vec3(rec_off + 24)?;
+            let p2 = read_vec3(rec_off + 36)?;
+            let base = vertices.len();
+            vertices.push(p0);
+            vertices.push(p1);
+            vertices.push(p2);
+            faces.push(Face::new(vec![base, base + 1, base + 2], material));
+        }
+    } else {
+        // Parse ASCII STL.
+        let text = std::str::from_utf8(bytes).map_err(|_| {
+            IoError::InvalidFormat("STL file is neither valid binary nor UTF-8 ASCII STL".into())
+        })?;
+        let mut loop_verts: Vec<Vec3> = Vec::with_capacity(3);
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
                 continue;
             }
-            if let Some(pos_acc) = prim.get(&gltf::Semantic::Positions) {
-                if pos_acc.count() > MAX_IMPORT_ACCESSOR_ITEMS
-                    || vertices.len().saturating_add(pos_acc.count()) > MAX_IMPORT_VERTICES
-                {
-                    return Err(IoError::PayloadTooLarge(format!(
-                        "GLB vertex count exceeds limit {MAX_IMPORT_VERTICES}"
-                    )));
-                }
-            }
-            if let Some(idx_acc) = prim.indices() {
-                if idx_acc.count() > MAX_IMPORT_ACCESSOR_ITEMS
-                    || faces.len().saturating_add(idx_acc.count() / 3) > MAX_IMPORT_FACES
-                {
-                    return Err(IoError::PayloadTooLarge(format!(
-                        "GLB index/face count exceeds safety limit ({MAX_IMPORT_FACES} faces)"
-                    )));
-                }
-            }
-            for semantic in [
-                gltf::Semantic::Joints(0),
-                gltf::Semantic::Weights(0),
-                gltf::Semantic::TexCoords(0),
-            ] {
-                if let Some(acc) = prim.get(&semantic) {
-                    if acc.count() > MAX_IMPORT_ACCESSOR_ITEMS {
-                        return Err(IoError::PayloadTooLarge(format!(
-                            "GLB accessor count {} exceeds limit {MAX_IMPORT_ACCESSOR_ITEMS}",
-                            acc.count()
-                        )));
-                    }
-                }
-            }
-            if morphs.len().saturating_add(prim.morph_targets().len()) > MAX_IMPORT_MORPH_TARGETS {
-                return Err(IoError::PayloadTooLarge(format!(
-                    "GLB morph target count exceeds limit {MAX_IMPORT_MORPH_TARGETS}"
-                )));
-            }
-            let reader = prim.reader(|_| blob);
-            let Some(pos_acc) = prim.get(&gltf::Semantic::Positions) else {
+            let mut parts = line.split_whitespace();
+            let Some(tag) = parts.next() else {
                 continue;
             };
-            let decoded_positions = read_glb_vec3_accessor(&pos_acc, blob)?;
-            let base = vertices.len();
-            for p in decoded_positions {
-                if vertices.len() >= MAX_IMPORT_VERTICES {
-                    return Err(IoError::PayloadTooLarge(format!(
-                        "GLB vertex count exceeds limit {MAX_IMPORT_VERTICES}"
-                    )));
-                }
-                let v = Vec3::from_array(p);
+            if tag.eq_ignore_ascii_case("vertex") {
+                let x: f32 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| IoError::InvalidFormat("invalid ASCII STL vertex x".into()))?;
+                let y: f32 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| IoError::InvalidFormat("invalid ASCII STL vertex y".into()))?;
+                let z: f32 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| IoError::InvalidFormat("invalid ASCII STL vertex z".into()))?;
+                let v = Vec3::new(x, y, z);
                 if !v.is_finite() {
                     return Err(IoError::InvalidFormat(
-                        "non-finite GLB vertex position".into(),
+                        "non-finite ASCII STL vertex coordinate".into(),
                     ));
                 }
-                vertices.push(v);
-            }
-            let added = vertices.len() - base;
-            if added < 3 {
-                continue;
-            }
-            // Round-trip skinning: JOINTS_0/WEIGHTS_0 become manual overrides.
-            // All-zero rows are skipped so the auto solver still covers them.
-            if let (Some(joints), Some(weights)) = (reader.read_joints(0), reader.read_weights(0)) {
-                let joints: Vec<[u16; 4]> = joints.into_u16().collect();
-                let weights: Vec<[f32; 4]> = weights.into_f32().collect();
-                for (i, (j, w)) in joints.iter().zip(weights.iter()).enumerate() {
-                    if i >= added || !w.iter().all(|x| x.is_finite()) {
-                        continue;
+                loop_verts.push(v);
+                if loop_verts.len() == 3 {
+                    if faces.len() >= MAX_IMPORT_FACES {
+                        return Err(IoError::PayloadTooLarge(format!(
+                            "STL triangle count exceeds limit {MAX_IMPORT_FACES}"
+                        )));
                     }
-                    if w.iter().any(|x| *x > 0.0) {
-                        skin_weights.insert(
-                            base + i,
-                            VertexSkinWeights {
-                                joints: *j,
-                                weights: *w,
-                            },
-                        );
-                    }
+                    let base = vertices.len();
+                    vertices.append(&mut loop_verts);
+                    faces.push(Face::new(vec![base, base + 1, base + 2], material));
                 }
-            }
-            // Round-trip blend shapes: target POSITION + NORMAL deltas and mesh default weights.
-            let mesh_weights = mesh.weights().unwrap_or(&[]);
-            for (t_idx, (positions, normals, _)) in reader.read_morph_targets().enumerate() {
-                let Some(positions) = positions else {
-                    continue;
-                };
-                let name = format!("Morph{}", morphs.len());
-                let mut map = BTreeMap::new();
-                for (i, d) in positions.enumerate() {
-                    if i >= added {
-                        break;
-                    }
-                    let v = Vec3::from_array(d);
-                    if v.is_finite() && v.length_squared() > 1e-12 {
-                        map.insert(base + i, v);
-                    }
-                }
-                let mut normal_map = BTreeMap::new();
-                if let Some(normals) = normals {
-                    for (i, nd) in normals.enumerate() {
-                        if i >= added {
-                            break;
-                        }
-                        let v = Vec3::from_array(nd);
-                        if v.is_finite() && v.length_squared() > 1e-12 {
-                            normal_map.insert(base + i, v);
-                        }
-                    }
-                }
-                let default_weight = mesh_weights
-                    .get(t_idx)
-                    .copied()
-                    .filter(|w| w.is_finite())
-                    .unwrap_or(0.0)
-                    .clamp(0.0, 1.0);
-                if !map.is_empty() || !normal_map.is_empty() {
-                    morphs.push(MorphTarget {
-                        name,
-                        deltas: map,
-                        normal_deltas: normal_map,
-                        default_weight,
-                    });
-                }
-            }
-            let prim_uvs: Vec<[f32; 2]> = reader
-                .read_tex_coords(0)
-                .map(|tc| {
-                    tc.into_f32()
-                        .map(|uv| {
-                            if uv[0].is_finite() && uv[1].is_finite() {
-                                uv
-                            } else {
-                                [0.0, 0.0]
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let indices: Vec<usize> = match reader.read_indices() {
-                Some(iter) => iter
-                    .into_u32()
-                    .map(|i| {
-                        base.checked_add(i as usize).ok_or_else(|| {
-                            IoError::InvalidFormat("GLB vertex index overflow".into())
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-                None => (base..base + added).collect(),
-            };
-            for tri in indices.as_chunks::<3>().0 {
-                if faces.len() >= MAX_IMPORT_FACES {
-                    return Err(IoError::PayloadTooLarge(format!(
-                        "GLB face count exceeds limit {MAX_IMPORT_FACES}"
-                    )));
-                }
-                if tri[0] < vertices.len() && tri[1] < vertices.len() && tri[2] < vertices.len() {
-                    let (l0, l1, l2) = (tri[0] - base, tri[1] - base, tri[2] - base);
-                    if l0 < prim_uvs.len() && l1 < prim_uvs.len() && l2 < prim_uvs.len() {
-                        faces.push(Face::with_uvs(
-                            vec![tri[0], tri[1], tri[2]],
-                            material,
-                            vec![prim_uvs[l0], prim_uvs[l1], prim_uvs[l2]],
-                        ));
-                    } else {
-                        faces.push(Face::new(vec![tri[0], tri[1], tri[2]], material));
-                    }
-                }
+            } else if tag.eq_ignore_ascii_case("endloop") || tag.eq_ignore_ascii_case("endfacet") {
+                loop_verts.clear();
             }
         }
     }
 
     if vertices.is_empty() || faces.is_empty() {
         return Err(IoError::InvalidFormat(
-            "GLB file contains no triangle geometry".into(),
+            "STL file contains no valid triangles".into(),
         ));
     }
-    let mut mesh = PolyMesh::from_geometry(vertices, faces);
-    mesh.skin_weights = skin_weights;
-    mesh.morphs = morphs;
-    Ok(mesh)
+    let (vertices, faces) = if weld_vertices {
+        weld_imported_geometry(vertices, faces)
+    } else {
+        (vertices, faces)
+    };
+    if vertices.len() > MAX_IMPORT_VERTICES {
+        return Err(IoError::PayloadTooLarge(format!(
+            "STL vertex count exceeds limit {MAX_IMPORT_VERTICES}"
+        )));
+    }
+    if vertices.is_empty() || faces.is_empty() {
+        return Err(IoError::InvalidFormat(
+            "STL file contains no valid non-degenerate triangles".into(),
+        ));
+    }
+    Ok(PolyMesh::from_geometry(vertices, faces))
 }
 
 #[derive(Debug, Default)]
@@ -2041,11 +2313,31 @@ pub fn import_glb_rig_bytes(bytes: &[u8]) -> Result<CharacterRig, IoError> {
     Ok(rig)
 }
 
-/// Imports a `.obj` or `.glb` 3D mesh from disk, returning `(asset_name, mesh)`.
+/// Detailed result returned by [`import_mesh_from_path_with_options`] (`#31`).
+#[derive(Debug, Clone)]
+pub struct MeshImportInfo {
+    pub name: String,
+    pub mesh: PolyMesh,
+    pub source_format: String,
+    pub part_count: usize,
+    pub welded_vertices: bool,
+}
+
+/// Imports a `.obj`, `.glb`, or `.stl` 3D mesh from disk, returning `(asset_name, mesh)`.
 pub fn import_mesh_from_path(
     path: &Path,
     material: PaletteIndex,
 ) -> Result<(String, PolyMesh), IoError> {
+    let info = import_mesh_from_path_with_options(path, material, true)?;
+    Ok((info.name, info.mesh))
+}
+
+/// Imports a `.obj`, `.glb`, or `.stl` 3D mesh from disk with configurable vertex welding (`#31`).
+pub fn import_mesh_from_path_with_options(
+    path: &Path,
+    material: PaletteIndex,
+    weld_vertices: bool,
+) -> Result<MeshImportInfo, IoError> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -2058,26 +2350,51 @@ pub fn import_mesh_from_path(
         .unwrap_or("Imported Mesh")
         .to_string();
 
-    let mesh = match ext.as_str() {
+    match ext.as_str() {
         "obj" => {
             let bytes =
                 crate::read_regular_file_bounded_checked(path, 64 * 1024 * 1024, "mesh file")?;
             let text = String::from_utf8(bytes)
                 .map_err(|_| IoError::InvalidFormat("OBJ file is not valid UTF-8".into()))?;
-            import_obj_str(&text, material)?
+            let mesh = import_obj_str_with_options(&text, material, weld_vertices)?;
+            Ok(MeshImportInfo {
+                name,
+                mesh,
+                source_format: "obj".into(),
+                part_count: 1,
+                welded_vertices: weld_vertices,
+            })
         }
         "glb" => {
             let bytes =
                 crate::read_regular_file_bounded_checked(path, 64 * 1024 * 1024, "mesh file")?;
-            import_glb_bytes(&bytes, material)?
+            let module = import_glb_module_bytes(&bytes, material)?;
+            let part_count = module.parts.len();
+            let mesh = flatten_glb_module(module)?;
+            Ok(MeshImportInfo {
+                name,
+                mesh,
+                source_format: "glb".into(),
+                part_count,
+                welded_vertices: false,
+            })
         }
-        other => {
-            return Err(IoError::InvalidFormat(format!(
-                "unsupported mesh format '.{other}' (expected .obj or .glb)"
-            )));
+        "stl" => {
+            let bytes =
+                crate::read_regular_file_bounded_checked(path, 64 * 1024 * 1024, "mesh file")?;
+            let mesh = import_stl_bytes_with_options(&bytes, material, weld_vertices)?;
+            Ok(MeshImportInfo {
+                name,
+                mesh,
+                source_format: "stl".into(),
+                part_count: 1,
+                welded_vertices: weld_vertices,
+            })
         }
-    };
-    Ok((name, mesh))
+        other => Err(IoError::InvalidFormat(format!(
+            "unsupported mesh format '.{other}' (expected .obj, .glb, or .stl)"
+        ))),
+    }
 }
 
 /// Loads a custom `.png` or `.jpg`/`.jpeg` texture image (e.g. from Blender, Poly Haven, AmbientCG)
@@ -2657,5 +2974,128 @@ mod tests {
                 "expected InvalidFormat for oversized {attr_name} accessor count"
             );
         }
+    }
+
+    #[test]
+    fn issue_31_obj_stl_and_textured_glb_roundtrip_welding_and_materials() {
+        use tessel_core::{validate_mesh_topology, Command, PrimitiveKind, Rgba8};
+
+        let mut scene = SceneState::new();
+        let mat = PaletteIndex::new(4).unwrap();
+        Command::CreatePrimitiveMesh {
+            name: "CubeA".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: mat,
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        // 1. OBJ round-trip welds vertices cleanly (8 verts, 12 faces, clean topology).
+        let (obj_text, _) = export_obj_string(&scene, ExportPreset::Godot4).unwrap();
+        let obj_v_lines = obj_text.lines().filter(|l| l.starts_with("v ")).count();
+        assert_eq!(obj_v_lines, 8, "exported OBJ should deduplicate vertices");
+        let imported_obj = import_obj_str(&obj_text, mat).unwrap();
+        assert_eq!(imported_obj.vertices.len(), 8);
+        assert_eq!(imported_obj.faces.len(), 12);
+        let obj_topo = validate_mesh_topology(&imported_obj);
+        assert!(
+            obj_topo.is_clean,
+            "OBJ topology must be clean: {obj_topo:?}"
+        );
+
+        // Also weld an explicitly unwelded triangle-soup OBJ (36 duplicate v lines -> 8 verts).
+        let mut soup_obj = String::new();
+        let tri = scene
+            .lowpoly_meshes
+            .values()
+            .next()
+            .unwrap()
+            .to_triangulated_flat();
+        for v in &tri.vertices {
+            let _ = writeln!(
+                soup_obj,
+                "v {} {} {}",
+                v.position[0], v.position[1], v.position[2]
+            );
+        }
+        for c in tri.indices.as_chunks::<3>().0 {
+            let _ = writeln!(soup_obj, "f {} {} {}", c[0] + 1, c[1] + 1, c[2] + 1);
+        }
+        let welded_soup = import_obj_str(&soup_obj, mat).unwrap();
+        assert_eq!(welded_soup.vertices.len(), 8);
+        assert_eq!(welded_soup.faces.len(), 12);
+        assert!(validate_mesh_topology(&welded_soup).is_clean);
+
+        // 2. Binary & ASCII STL round-trip welds vertices cleanly.
+        let (stl_bin, stl_tris) = export_stl_bytes(&scene, ExportPreset::Godot4).unwrap();
+        assert_eq!(stl_tris, 12);
+        let imported_stl = import_stl_bytes(&stl_bin, mat).unwrap();
+        assert_eq!(imported_stl.vertices.len(), 8);
+        assert_eq!(imported_stl.faces.len(), 12);
+        let stl_topo = validate_mesh_topology(&imported_stl);
+        assert!(
+            stl_topo.is_clean,
+            "STL topology must be clean: {stl_topo:?}"
+        );
+
+        let ascii_stl = "\
+solid tri
+  facet normal 0 0 1
+    outer loop
+      vertex 0 0 0
+      vertex 1 0 0
+      vertex 0 1 0
+    endloop
+  endfacet
+endsolid tri
+";
+        let ascii_mesh = import_stl_bytes(ascii_stl.as_bytes(), mat).unwrap();
+        assert_eq!(ascii_mesh.vertices.len(), 3);
+        assert_eq!(ascii_mesh.faces.len(), 1);
+
+        // 3. Multi-node textured GLB round-trip preserves transforms, textures, and UVs.
+        let id_a = scene.selected_node.unwrap();
+        if let Some(m) = scene.lowpoly_meshes.get_mut(&id_a) {
+            std::sync::Arc::make_mut(m).texture =
+                Some(MeshTexture::solid(8, 8, Rgba8::rgb(220, 40, 40)));
+        }
+        Command::CreatePrimitiveMesh {
+            name: "CubeB".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: mat,
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let id_b = scene.selected_node.unwrap();
+        if let Some(m) = scene.lowpoly_meshes.get_mut(&id_b) {
+            std::sync::Arc::make_mut(m).texture =
+                Some(MeshTexture::solid(8, 8, Rgba8::rgb(40, 80, 220)));
+        }
+        Command::SetNodeTransform {
+            node_id: id_b,
+            transform: Transform {
+                translation: Vec3::new(4.0, 0.0, 0.0),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        let (glb, _) = crate::export_glb_bytes(&scene, ExportPreset::Godot4).unwrap();
+        let imported_glb = import_glb_bytes(&glb, mat).unwrap();
+        assert_eq!(imported_glb.faces.len(), 24);
+        assert!(
+            imported_glb.texture.is_some(),
+            "textured multi-node GLB import must preserve embedded textures via atlas"
+        );
+        assert!(imported_glb.faces.iter().all(|f| f.uvs.len() == 3));
+        let (_, hi) = imported_glb.bounds();
+        assert!(
+            hi.x > 4.0,
+            "multi-node GLB import must preserve node world transforms (hi.x={})",
+            hi.x
+        );
     }
 }

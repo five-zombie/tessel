@@ -214,13 +214,14 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_import",
-            "description": "Import a .obj or .glb 3D mesh from the allowed workspace/export directory into Poly mode (type_file: low-poly | low-mid-poly | mid-poly | mid-high-poly), with optional height/pivot/up-axis normalization.",
+            "description": "Import a .obj, .glb, or .stl 3D mesh from the allowed workspace/export directory into Poly mode (type_file: low-poly | low-mid-poly | mid-poly | mid-high-poly), welding coincident vertices on .obj/.stl, preserving .glb PBR materials/textures/UVs, with optional height/pivot/up-axis normalization. For multi-node .glb scenes preserving full hierarchy, use project(action='import_module').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string" },
                     "name": { "type": "string" },
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "weld_vertices": { "type": "boolean", "description": "Weld coincident vertices on .obj/.stl import while preserving per-face UVs (default true)" },
                     "target_height": { "type": "number", "minimum": 0.001, "description": "Optional target Y height in meters; uniformly scales imported mesh to match" },
                     "center_pivot": { "type": ["string", "boolean"], "description": "Optional pivot alignment: 'bottom' (or true: center XZ, base Y=0), 'center' (center XYZ), or 'top'" },
                     "auto_up_axis": { "type": "boolean", "description": "When true, detects Z-up geometry and rotates -90 deg around +X to Tessel's +Y-up space (default false)" }

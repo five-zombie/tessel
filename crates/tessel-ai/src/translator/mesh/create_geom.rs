@@ -475,7 +475,25 @@ pub(super) fn execute(
                 .get("auto_up_axis")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let (default_name, mut mesh) = import_mesh_from_path(&target, material)?;
+            let weld_vertices = match args.get("weld_vertices").filter(|v| !v.is_null()) {
+                None => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'weld_vertices' must be a boolean".into(),
+                    ));
+                }
+            };
+            let import_info =
+                tessel_io::import_mesh_from_path_with_options(&target, material, weld_vertices)?;
+            let default_name = import_info.name;
+            let source_format = import_info.source_format;
+            let part_count = import_info.part_count;
+            let applied_weld = import_info.welded_vertices;
+            let mut mesh = import_info.mesh;
+            let has_texture = mesh.texture.is_some();
+            let has_normal_map = mesh.normal_map.is_some();
+            let has_ao_map = mesh.ao_map.is_some();
             let norm_report = if target_height.is_some() || center_pivot.is_some() || auto_up_axis {
                 Some(tessel_core::normalize_imported_mesh(
                     &mut mesh,
@@ -690,9 +708,20 @@ pub(super) fn execute(
             let mut out = json!({
                 "ok": true,
                 "node_id": imported_node_id.map(|n| n.0),
+                "format": source_format,
                 "vertices": verts,
-                "faces": faces
+                "faces": faces,
+                "welded_vertices": applied_weld,
+                "has_texture": has_texture,
+                "has_normal_map": has_normal_map,
+                "has_ao_map": has_ao_map,
+                "part_count": part_count
             });
+            if source_format == "glb" && part_count > 1 {
+                out["note"] = json!(
+                    "Multi-node GLB flattened into 1 mesh (with merged textures/UVs where unit-square); use project(action='import_module') to preserve separate scene nodes & hierarchy."
+                );
+            }
             if let Some((main_gp, child_gp, child_root)) = studio_import_meta {
                 out["main_group_path"] = json!(main_gp);
                 out["group_path"] = json!(child_gp);
