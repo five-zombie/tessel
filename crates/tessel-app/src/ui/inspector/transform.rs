@@ -641,10 +641,12 @@ pub(super) fn show_transform_section(
                                 format!("Topology OK ({} tris)", report.triangle_count)
                             } else {
                                 format!(
-                                    "Issues: {} sliver, {} non-manifold, {} deg-norm",
+                                    "Issues: {} sliver, {} non-manifold, {} deg-norm, {} bad-wind, {} inv-shell",
                                     report.sliver_triangles,
                                     report.non_manifold_edges,
-                                    report.degenerate_normals
+                                    report.degenerate_normals,
+                                    report.inconsistent_winding_edges,
+                                    report.inverted_shell_count
                                 )
                             };
                             ui.ctx().data_mut(|d| {

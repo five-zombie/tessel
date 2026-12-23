@@ -92,6 +92,7 @@ pub(super) fn execute(
         | "mesh_apply_transform"
         | "mesh_weld_vertices"
         | "mesh_flip_normals"
+        | "mesh_recalculate_normals"
         | "mesh_bevel"
         | "mesh_smooth_subdivide"
         | "mesh_decimate"

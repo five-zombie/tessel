@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
 use super::poly::PolyMesh;
@@ -27,6 +27,10 @@ pub struct TopologyReport {
     pub sliver_triangles: usize,
     pub degenerate_normals: usize,
     pub non_manifold_edges: usize,
+    #[serde(default)]
+    pub inconsistent_winding_edges: usize,
+    #[serde(default)]
+    pub inverted_shell_count: usize,
     pub min_texel_density: f32,
     pub max_texel_density: f32,
     pub texel_density_ratio: f32,
@@ -97,10 +101,11 @@ pub fn compute_smooth_outline_normals(mesh: &PolyMesh) -> Vec<Vec3> {
         .collect()
 }
 
-/// Validates mesh silhouette topology (sliver triangles, degenerate normals, non-manifold edges)
-/// and measures UV texel-density uniformity.
+/// Validates mesh silhouette topology (sliver triangles, degenerate normals, non-manifold edges,
+/// inconsistent half-edge winding, and inverted closed shells) and measures UV texel-density uniformity.
 pub fn validate_mesh_topology(mesh: &PolyMesh) -> TopologyReport {
-    let mut edge_counts: BTreeMap<(usize, usize), u32> = BTreeMap::new();
+    // Per undirected edge (min, max): (forward_count where a < b, backward_count where a > b, incident face indices).
+    let mut edge_info: BTreeMap<(usize, usize), (u32, u32, Vec<usize>)> = BTreeMap::new();
     let mut sliver_triangles = 0usize;
     let mut degenerate_normals = 0usize;
     let mut triangle_count = 0usize;
@@ -115,7 +120,7 @@ pub fn validate_mesh_topology(mesh: &PolyMesh) -> TopologyReport {
         1e-12
     };
 
-    for face in &mesh.faces {
+    for (fi, face) in mesh.faces.iter().enumerate() {
         let len = face.vertices.len();
         if len < 3 {
             continue;
@@ -123,8 +128,21 @@ pub fn validate_mesh_topology(mesh: &PolyMesh) -> TopologyReport {
         for e in 0..len {
             let a = face.vertices[e];
             let b = face.vertices[(e + 1) % len];
-            let key = if a < b { (a, b) } else { (b, a) };
-            *edge_counts.entry(key).or_insert(0) += 1;
+            if a == b {
+                continue;
+            }
+            let (key, is_forward) = if a < b {
+                ((a, b), true)
+            } else {
+                ((b, a), false)
+            };
+            let entry = edge_info.entry(key).or_insert_with(|| (0, 0, Vec::new()));
+            if is_forward {
+                entry.0 += 1;
+            } else {
+                entry.1 += 1;
+            }
+            entry.2.push(fi);
         }
 
         let Some(&i0) = face.vertices.first() else {
@@ -188,7 +206,118 @@ pub fn validate_mesh_topology(mesh: &PolyMesh) -> TopologyReport {
         }
     }
 
-    let non_manifold_edges = edge_counts.values().filter(|&&c| c > 2).count();
+    let mut non_manifold_edges = 0usize;
+    let mut inconsistent_winding_edges = 0usize;
+    let mut face_adj: Vec<Vec<usize>> = vec![Vec::new(); mesh.faces.len()];
+    for &(fwd, bwd, ref faces) in edge_info.values() {
+        let total = fwd + bwd;
+        if total > 2 {
+            non_manifold_edges += 1;
+        } else if total == 2 && (fwd == 2 || bwd == 2) {
+            inconsistent_winding_edges += 1;
+        }
+        if faces.len() >= 2 {
+            let f0 = faces[0];
+            for &f1 in &faces[1..] {
+                if f0 != f1 {
+                    face_adj[f0].push(f1);
+                    face_adj[f1].push(f0);
+                }
+            }
+        }
+    }
+
+    // Detect closed, consistently-oriented connected components with negative signed volume.
+    let mut inverted_shell_count = 0usize;
+    let mut visited = vec![false; mesh.faces.len()];
+    let mut queue = VecDeque::new();
+    for seed in 0..mesh.faces.len() {
+        if visited[seed] || mesh.faces[seed].vertices.len() < 3 {
+            continue;
+        }
+        visited[seed] = true;
+        queue.push_back(seed);
+        let mut comp = Vec::new();
+        while let Some(u) = queue.pop_front() {
+            comp.push(u);
+            for &v in &face_adj[u] {
+                if !visited[v] && mesh.faces[v].vertices.len() >= 3 {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+
+        // A shell is closed & consistently oriented iff every incident edge has fwd == 1 && bwd == 1.
+        let mut is_closed_consistent = true;
+        let mut sum_pos = DVec3::ZERO;
+        let mut pos_count = 0usize;
+        let mut comp_min = DVec3::splat(f64::INFINITY);
+        let mut comp_max = DVec3::splat(f64::NEG_INFINITY);
+        'edge_check: for &fi in &comp {
+            let face = &mesh.faces[fi];
+            let len = face.vertices.len();
+            for e in 0..len {
+                let a = face.vertices[e];
+                let b = face.vertices[(e + 1) % len];
+                if a == b {
+                    continue;
+                }
+                let key = if a < b { (a, b) } else { (b, a) };
+                match edge_info.get(&key) {
+                    Some(&(1, 1, _)) => {}
+                    _ => {
+                        is_closed_consistent = false;
+                        break 'edge_check;
+                    }
+                }
+            }
+            for &vi in &face.vertices {
+                if let Some(&p) = mesh.vertices.get(vi) {
+                    let dp = p.as_dvec3();
+                    sum_pos += dp;
+                    pos_count += 1;
+                    comp_min = comp_min.min(dp);
+                    comp_max = comp_max.max(dp);
+                }
+            }
+        }
+        if !is_closed_consistent || pos_count == 0 {
+            continue;
+        }
+
+        let center = sum_pos / (pos_count as f64);
+        let diag = (comp_max - comp_min).length();
+        let vol_eps = (diag * diag * diag * 1e-6).max(1e-24);
+        let mut signed_vol6 = 0.0_f64;
+        for &fi in &comp {
+            let face = &mesh.faces[fi];
+            let len = face.vertices.len();
+            if len < 3 {
+                continue;
+            }
+            let Some(&p0) = mesh.vertices.get(face.vertices[0]) else {
+                continue;
+            };
+            let q0 = p0.as_dvec3() - center;
+            for fan in 1..(len - 1) {
+                let (Some(&p1), Some(&p2)) = (
+                    mesh.vertices.get(face.vertices[fan]),
+                    mesh.vertices.get(face.vertices[fan + 1]),
+                ) else {
+                    continue;
+                };
+                let q1 = p1.as_dvec3() - center;
+                let q2 = p2.as_dvec3() - center;
+                signed_vol6 += q0.dot(q1.cross(q2));
+            }
+        }
+        let signed_vol = signed_vol6 / 6.0;
+        if signed_vol.is_finite() && signed_vol < -vol_eps {
+            inverted_shell_count += 1;
+        }
+    }
+
     let (min_td, max_td, ratio) = if min_td.is_finite() && max_td > 0.0 {
         (min_td, max_td, max_td / min_td.max(1e-6))
     } else {
@@ -202,10 +331,16 @@ pub fn validate_mesh_topology(mesh: &PolyMesh) -> TopologyReport {
         sliver_triangles,
         degenerate_normals,
         non_manifold_edges,
+        inconsistent_winding_edges,
+        inverted_shell_count,
         min_texel_density: min_td,
         max_texel_density: max_td,
         texel_density_ratio: ratio,
-        is_clean: sliver_triangles == 0 && degenerate_normals == 0 && non_manifold_edges == 0,
+        is_clean: sliver_triangles == 0
+            && degenerate_normals == 0
+            && non_manifold_edges == 0
+            && inconsistent_winding_edges == 0
+            && inverted_shell_count == 0,
     }
 }
 

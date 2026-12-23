@@ -1580,6 +1580,10 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             out.push(CausalEntityId::Node(*node_id));
             "FlipMeshNormals"
         }
+        Command::RecalculateMeshNormals { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "RecalculateMeshNormals"
+        }
         Command::JoinLowPolyMeshes {
             target_node_id,
             source_node_ids,

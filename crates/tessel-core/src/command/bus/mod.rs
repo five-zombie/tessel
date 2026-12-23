@@ -335,6 +335,10 @@ pub enum Command {
         node_id: NodeId,
         face_ids: Option<Vec<FaceId>>,
     },
+    RecalculateMeshNormals {
+        node_id: NodeId,
+        inside: bool,
+    },
     JoinLowPolyMeshes {
         target_node_id: NodeId,
         source_node_ids: Vec<NodeId>,
@@ -1816,6 +1820,7 @@ impl Command {
             | Self::ApplyMeshTransform { .. }
             | Self::WeldMeshVertices { .. }
             | Self::FlipMeshNormals { .. }
+            | Self::RecalculateMeshNormals { .. }
             | Self::JoinLowPolyMeshes { .. }
             | Self::SetMeshFaceUvs { .. }
             | Self::SetMeshVertexWeights { .. }

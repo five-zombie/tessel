@@ -1142,6 +1142,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "mesh_edit",
+        action: "recalculate_normals",
+        legacy_name: "mesh_recalculate_normals",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "mesh_edit",
         action: "set_vertex_weights",
         legacy_name: "mesh_set_vertex_weights",
         inner_action_key: None,

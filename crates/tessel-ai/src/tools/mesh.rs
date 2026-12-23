@@ -743,6 +743,17 @@ pub(super) fn mesh_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "mesh_recalculate_normals",
+            "description": "Flood-fill connected components to enforce consistent half-edge winding across shared edges, then orient closed shells outward by signed volume (or inward if inside=true) and open shells by radial centroid test.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "inside": { "type": "boolean", "description": "When true, orient normals inward instead of outward (default false)." }
+                }
+            }
+        }),
+        json!({
             "name": "mesh_set_face_uvs",
             "description": "Set manual per-corner UVs on a Poly face (manual UV unwrap; one [u, v] pair per face corner, values clamped to 0..1, overrides auto box-atlas UV on export).",
             "inputSchema": {

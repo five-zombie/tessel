@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use glam::Vec3;
+use glam::{DVec3, Vec3};
+use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::palette::PaletteIndex;
@@ -722,6 +723,263 @@ pub fn weld_vertices(mesh: &PolyMesh, tolerance: f32) -> Result<(PolyMesh, usize
         out.proxy_normals.clear();
     }
     Ok((out, removed))
+}
+
+/// Summary returned by [`recalculate_normals`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RecalculateNormalsReport {
+    pub flipped_faces: usize,
+    pub shell_count: usize,
+    pub closed_shells: usize,
+    pub open_shells: usize,
+}
+
+/// Evaluates `(signed_vol6, face_centroid, area2_normal)` for a single face relative to `center`,
+/// respecting `reversed` winding order without allocating.
+fn face_orientation_metrics(
+    vertices: &[Vec3],
+    face_verts: &[usize],
+    reversed: bool,
+    center: DVec3,
+) -> (f64, DVec3, DVec3) {
+    let len = face_verts.len();
+    if len < 3 {
+        return (0.0, center, DVec3::ZERO);
+    }
+    let idx = |k: usize| -> usize {
+        if reversed {
+            face_verts[len - 1 - k]
+        } else {
+            face_verts[k]
+        }
+    };
+    let mut sum_pos = DVec3::ZERO;
+    let mut count = 0usize;
+    for &vi in face_verts {
+        if let Some(&p) = vertices.get(vi) {
+            sum_pos += p.as_dvec3();
+            count += 1;
+        }
+    }
+    let face_centroid = if count > 0 {
+        sum_pos / (count as f64)
+    } else {
+        center
+    };
+    let Some(&p0) = vertices.get(idx(0)) else {
+        return (0.0, face_centroid, DVec3::ZERO);
+    };
+    let q0 = p0.as_dvec3() - center;
+    let mut vol6 = 0.0_f64;
+    let mut area2_n = DVec3::ZERO;
+    for fan in 1..(len - 1) {
+        let (Some(&p1), Some(&p2)) = (vertices.get(idx(fan)), vertices.get(idx(fan + 1))) else {
+            continue;
+        };
+        let q1 = p1.as_dvec3() - center;
+        let q2 = p2.as_dvec3() - center;
+        vol6 += q0.dot(q1.cross(q2));
+        area2_n += (q1 - q0).cross(q2 - q0);
+    }
+    (vol6, face_centroid, area2_n)
+}
+
+/// Flood-fills connected components across 2-manifold edges to enforce consistent half-edge
+/// winding, then orients each closed shell outward by signed volume (or inward when `inside` is
+/// `true`) and each open shell by an area-weighted radial centroid dot test.
+pub fn recalculate_normals(
+    mesh: &PolyMesh,
+    inside: bool,
+) -> Result<(PolyMesh, RecalculateNormalsReport), CoreError> {
+    if mesh.faces.is_empty() {
+        return Err(CoreError::OutOfBounds);
+    }
+    let mut out = mesh.clone();
+    let face_count = out.faces.len();
+
+    // Map each undirected edge (min, max) -> list of (face_index, is_forward where a < b).
+    let mut edge_map: BTreeMap<(usize, usize), Vec<(usize, bool)>> = BTreeMap::new();
+    for (fi, face) in out.faces.iter().enumerate() {
+        let len = face.vertices.len();
+        if len < 3 {
+            continue;
+        }
+        for e in 0..len {
+            let a = face.vertices[e];
+            let b = face.vertices[(e + 1) % len];
+            if a == b {
+                continue;
+            }
+            let (key, is_forward) = if a < b {
+                ((a, b), true)
+            } else {
+                ((b, a), false)
+            };
+            edge_map.entry(key).or_default().push((fi, is_forward));
+        }
+    }
+
+    // Build 2-manifold face adjacency: neighbor + whether both faces currently traverse the edge in the same direction.
+    let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); face_count];
+    for inc in edge_map.values() {
+        if inc.len() == 2 {
+            let (f0, d0) = inc[0];
+            let (f1, d1) = inc[1];
+            if f0 != f1 {
+                let same_dir = d0 == d1;
+                adj[f0].push((f1, same_dir));
+                adj[f1].push((f0, same_dir));
+            }
+        }
+    }
+
+    let mut visited = vec![false; face_count];
+    let mut bfs_flip = vec![false; face_count];
+    let mut final_flip = vec![false; face_count];
+    let mut queue = VecDeque::new();
+    let mut shell_count = 0usize;
+    let mut closed_shells = 0usize;
+    let mut open_shells = 0usize;
+
+    for seed in 0..face_count {
+        if visited[seed] || out.faces[seed].vertices.len() < 3 {
+            continue;
+        }
+        shell_count += 1;
+        visited[seed] = true;
+        bfs_flip[seed] = false;
+        queue.push_back(seed);
+        let mut comp = Vec::new();
+        while let Some(u) = queue.pop_front() {
+            comp.push(u);
+            for &(v, same_dir) in &adj[u] {
+                if !visited[v] && out.faces[v].vertices.len() >= 3 {
+                    visited[v] = true;
+                    bfs_flip[v] = bfs_flip[u] ^ same_dir;
+                    queue.push_back(v);
+                }
+            }
+        }
+
+        // Determine if component is a closed, consistently-oriented shell and compute centroid/bounds.
+        let mut is_closed = true;
+        let mut unique_verts = BTreeSet::new();
+        for &fi in &comp {
+            let face = &out.faces[fi];
+            let len = face.vertices.len();
+            for e in 0..len {
+                let a = face.vertices[e];
+                let b = face.vertices[(e + 1) % len];
+                unique_verts.insert(a);
+                if a == b {
+                    continue;
+                }
+                let key = if a < b { (a, b) } else { (b, a) };
+                if is_closed {
+                    match edge_map.get(&key) {
+                        Some(inc) if inc.len() == 2 => {
+                            let (f0, d0) = inc[0];
+                            let (f1, d1) = inc[1];
+                            let eff0 = d0 ^ bfs_flip[f0];
+                            let eff1 = d1 ^ bfs_flip[f1];
+                            if f0 == f1 || eff0 == eff1 {
+                                is_closed = false;
+                            }
+                        }
+                        _ => is_closed = false,
+                    }
+                }
+            }
+        }
+
+        let mut sum_pos = DVec3::ZERO;
+        let mut pos_count = 0usize;
+        let mut comp_min = DVec3::splat(f64::INFINITY);
+        let mut comp_max = DVec3::splat(f64::NEG_INFINITY);
+        for vi in unique_verts {
+            if let Some(&p) = out.vertices.get(vi) {
+                let dp = p.as_dvec3();
+                sum_pos += dp;
+                pos_count += 1;
+                comp_min = comp_min.min(dp);
+                comp_max = comp_max.max(dp);
+            }
+        }
+        let center = if pos_count > 0 {
+            sum_pos / (pos_count as f64)
+        } else {
+            DVec3::ZERO
+        };
+        let diag = if pos_count > 0 {
+            (comp_max - comp_min).length()
+        } else {
+            0.0
+        };
+        let eps = (diag * diag * diag * 1e-6).max(1e-24);
+
+        let invert_comp = if is_closed {
+            closed_shells += 1;
+            let mut total_vol6 = 0.0_f64;
+            for &fi in &comp {
+                let (v6, _, _) = face_orientation_metrics(
+                    &out.vertices,
+                    &out.faces[fi].vertices,
+                    bfs_flip[fi],
+                    center,
+                );
+                total_vol6 += v6;
+            }
+            let signed_vol = total_vol6 / 6.0;
+            if inside {
+                signed_vol > eps
+            } else {
+                signed_vol < -eps
+            }
+        } else {
+            open_shells += 1;
+            let mut radial_score = 0.0_f64;
+            for &fi in &comp {
+                let (_, face_centroid, area2_n) = face_orientation_metrics(
+                    &out.vertices,
+                    &out.faces[fi].vertices,
+                    bfs_flip[fi],
+                    center,
+                );
+                radial_score += (face_centroid - center).dot(area2_n);
+            }
+            if inside {
+                radial_score > eps
+            } else {
+                radial_score < -eps
+            }
+        };
+
+        for &fi in &comp {
+            final_flip[fi] = bfs_flip[fi] ^ invert_comp;
+        }
+    }
+
+    let mut flipped_faces = 0usize;
+    for (fi, &should_flip) in final_flip.iter().enumerate() {
+        if should_flip {
+            out.faces[fi].vertices.reverse();
+            out.faces[fi].uvs.reverse();
+            flipped_faces += 1;
+        }
+    }
+    if flipped_faces > 0 {
+        out.mark_dirty();
+    }
+
+    Ok((
+        out,
+        RecalculateNormalsReport {
+            flipped_faces,
+            shell_count,
+            closed_shells,
+            open_shells,
+        },
+    ))
 }
 
 /// Reverses face winding (flipping outward normals) on all faces or on explicit `face_ids`.

@@ -731,3 +731,212 @@ fn d05_d06_modifier_polyguard_nan_raycast_and_strict_enum_parsers() {
     assert_eq!(CsgOperation::parse("union\u{200B}"), None);
     assert_eq!(VoxelRemeshMode::parse("\u{FEFF}greedy"), None);
 }
+
+#[test]
+fn issue_36_all_closed_primitives_have_consistent_outward_winding_and_positive_volume() {
+    use crate::math::{generate_beveled_cube_mesh, BeveledCubeParams};
+    use crate::mesh::{validate_mesh_topology, PolyMesh};
+
+    let mat = PaletteIndex::new(3).unwrap();
+    let signed_volume = |mesh: &PolyMesh| -> f64 {
+        let mut vol6 = 0.0_f64;
+        for face in &mesh.faces {
+            if face.vertices.len() < 3 {
+                continue;
+            }
+            let p0 = mesh.vertices[face.vertices[0]].as_dvec3();
+            for fan in 1..(face.vertices.len() - 1) {
+                let p1 = mesh.vertices[face.vertices[fan]].as_dvec3();
+                let p2 = mesh.vertices[face.vertices[fan + 1]].as_dvec3();
+                vol6 += p0.dot(p1.cross(p2));
+            }
+        }
+        vol6 / 6.0
+    };
+
+    let beveled_cube = generate_beveled_cube_mesh(&BeveledCubeParams {
+        half_extents: Vec3::splat(0.5),
+        bevel_radius: 0.1,
+        edge_segments: 2,
+        material: mat,
+        ..BeveledCubeParams::default()
+    })
+    .unwrap();
+
+    let closed_cases: [(&str, PolyMesh, bool); 7] = [
+        (
+            "cube",
+            create_primitive(PrimitiveKind::Cube, 1.0, mat),
+            true,
+        ),
+        (
+            "cylinder",
+            create_primitive(PrimitiveKind::Cylinder, 1.0, mat),
+            true,
+        ),
+        (
+            "cone",
+            create_primitive(PrimitiveKind::Cone, 1.0, mat),
+            true,
+        ),
+        (
+            "sphere",
+            create_primitive(PrimitiveKind::Sphere, 1.0, mat),
+            true,
+        ),
+        (
+            "torus",
+            create_primitive(PrimitiveKind::Torus, 1.0, mat),
+            false,
+        ),
+        (
+            "capsule",
+            create_primitive(PrimitiveKind::Capsule, 1.0, mat),
+            true,
+        ),
+        ("beveled_cube", beveled_cube, true),
+    ];
+
+    for (label, mesh, is_convex) in closed_cases {
+        let report = validate_mesh_topology(&mesh);
+        assert!(
+            report.is_clean,
+            "{label} must pass validate_mesh_topology cleanly: {report:?}"
+        );
+        assert_eq!(
+            report.inconsistent_winding_edges, 0,
+            "{label} has inconsistent winding edges"
+        );
+        assert_eq!(
+            report.inverted_shell_count, 0,
+            "{label} has inverted shells"
+        );
+        assert_eq!(
+            report.non_manifold_edges, 0,
+            "{label} has non-manifold edges"
+        );
+
+        let vol = signed_volume(&mesh);
+        assert!(
+            vol > 0.0,
+            "{label} closed primitive must have strictly positive signed volume, got {vol}"
+        );
+
+        if is_convex {
+            let (lo, hi) = mesh.bounds();
+            let center = (lo + hi) * 0.5;
+            for (fi, face) in mesh.faces.iter().enumerate() {
+                let fc = face
+                    .vertices
+                    .iter()
+                    .map(|&vi| mesh.vertices[vi])
+                    .sum::<Vec3>()
+                    / (face.vertices.len() as f32);
+                let p0 = mesh.vertices[face.vertices[0]];
+                let p1 = mesh.vertices[face.vertices[1]];
+                let p2 = mesh.vertices[face.vertices[2]];
+                let normal = (p1 - p0).cross(p2 - p0).normalize();
+                let dot = (fc - center).dot(normal);
+                assert!(
+                    dot > 0.0,
+                    "{label} face {fi} normal {normal:?} points inward relative to center {center:?} (fc={fc:?}, dot={dot})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_36_validate_topology_preflight_and_recalculate_normals_repair_broken_shells() {
+    use crate::mesh::{preflight_check_scene, validate_mesh_topology};
+    use crate::scene::SceneState;
+    use std::sync::Arc;
+
+    let mat = PaletteIndex::new(2).unwrap();
+
+    // 1. Simulate legacy broken cylinder: 8 side quads inverted, top/bottom caps outward.
+    let clean_cyl = create_primitive(PrimitiveKind::Cylinder, 1.0, mat);
+    let side_ids: Vec<FaceId> = (0..8).map(FaceId).collect();
+    let broken_cyl = flip_normals(&clean_cyl, Some(&side_ids)).unwrap();
+
+    let broken_report = validate_mesh_topology(&broken_cyl);
+    assert!(!broken_report.is_clean);
+    assert_eq!(broken_report.inconsistent_winding_edges, 16);
+
+    let mut scene = SceneState::new();
+    crate::Command::CreatePrimitiveMesh {
+        name: "BrokenCyl".into(),
+        kind: PrimitiveKind::Cylinder,
+        size: 1.0,
+        material: mat,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let nid = scene.selected_node.unwrap();
+    scene
+        .lowpoly_meshes
+        .insert(nid, Arc::new(broken_cyl.clone()));
+    let pf = preflight_check_scene(&scene, 100_000);
+    assert!(
+        pf.issues.iter().any(|i| i.code == "INCONSISTENT_WINDING"),
+        "preflight must flag INCONSISTENT_WINDING, got {:?}",
+        pf.issues
+    );
+
+    let (repaired_cyl, stats) = recalculate_normals(&broken_cyl, false).unwrap();
+    assert_eq!(stats.flipped_faces, 8);
+    assert_eq!(stats.shell_count, 1);
+    assert_eq!(stats.closed_shells, 1);
+    assert_eq!(stats.open_shells, 0);
+    let repaired_report = validate_mesh_topology(&repaired_cyl);
+    assert!(repaired_report.is_clean, "{repaired_report:?}");
+    assert_eq!(repaired_report.inconsistent_winding_edges, 0);
+    assert_eq!(repaired_report.inverted_shell_count, 0);
+
+    // 2. All-inverted cube: consistent edges, negative signed volume.
+    let cube = create_primitive(PrimitiveKind::Cube, 1.0, mat);
+    let inv_cube = flip_normals(&cube, None).unwrap();
+    let inv_report = validate_mesh_topology(&inv_cube);
+    assert!(!inv_report.is_clean);
+    assert_eq!(inv_report.inconsistent_winding_edges, 0);
+    assert_eq!(inv_report.inverted_shell_count, 1);
+
+    scene.lowpoly_meshes.insert(nid, Arc::new(inv_cube.clone()));
+    let pf_inv = preflight_check_scene(&scene, 100_000);
+    assert!(
+        pf_inv.issues.iter().any(|i| i.code == "INVERTED_NORMALS"),
+        "preflight must flag INVERTED_NORMALS, got {:?}",
+        pf_inv.issues
+    );
+
+    let (fixed_cube, cube_stats) = recalculate_normals(&inv_cube, false).unwrap();
+    assert_eq!(cube_stats.flipped_faces, 6);
+    assert!(validate_mesh_topology(&fixed_cube).is_clean);
+
+    // inside=true intentionally orients closed shell inward.
+    let (inward_cube, inward_stats) = recalculate_normals(&cube, true).unwrap();
+    assert_eq!(inward_stats.flipped_faces, 6);
+    assert_eq!(validate_mesh_topology(&inward_cube).inverted_shell_count, 1);
+
+    // 3. Open shell (capless cylinder with inward side faces) repairs radially outward.
+    let mut open_cyl = broken_cyl;
+    open_cyl.faces.truncate(8); // drop top & bottom caps
+    let (repaired_open, open_stats) = recalculate_normals(&open_cyl, false).unwrap();
+    assert_eq!(open_stats.open_shells, 1);
+    assert_eq!(open_stats.closed_shells, 0);
+    assert_eq!(open_stats.flipped_faces, 8);
+    let (lo, hi) = repaired_open.bounds();
+    let center = (lo + hi) * 0.5;
+    for face in &repaired_open.faces {
+        let fc = face
+            .vertices
+            .iter()
+            .map(|&vi| repaired_open.vertices[vi])
+            .sum::<Vec3>()
+            / (face.vertices.len() as f32);
+        let p0 = repaired_open.vertices[face.vertices[0]];
+        let p1 = repaired_open.vertices[face.vertices[1]];
+        let p2 = repaired_open.vertices[face.vertices[2]];
+        assert!((fc - center).dot((p1 - p0).cross(p2 - p0)) > 0.0);
+    }
+}

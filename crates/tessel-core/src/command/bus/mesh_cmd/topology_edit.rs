@@ -320,6 +320,19 @@ pub(super) fn try_apply(
                 previous_mesh: current,
             }
         }
+        Command::RecalculateMeshNormals { node_id, inside } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let (next, _) = mesh_ops::recalculate_normals(&current, *inside)?;
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
         Command::JoinLowPolyMeshes {
             target_node_id,
             source_node_ids,

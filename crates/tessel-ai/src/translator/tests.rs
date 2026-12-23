@@ -12071,3 +12071,129 @@ fn wave2_dp11_and_dp17_voxel_cylinder_and_crop_atomic_overflow() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue_36_mcp_cylinder_cone_validate_topology_preflight_and_recalculate_normals() {
+    let dir = std::env::temp_dir().join(format!("tessel_issue36_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. Fresh cylinder & cone primitives must pass validate_topology cleanly with zero winding issues.
+    let cyl = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "kind": "cylinder", "name": "Cyl36", "size": 2.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let cyl_id = cyl["node_id"].as_u64().unwrap();
+
+    let cone = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "kind": "cone", "name": "Cone36", "size": 2.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let cone_id = cone["node_id"].as_u64().unwrap();
+
+    for nid in [cyl_id, cone_id] {
+        let topo = execute_tool_call(
+            "mesh_material",
+            &json!({ "action": "validate_topology", "node_id": nid }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(topo["report"]["is_clean"], json!(true), "topo={topo}");
+        assert_eq!(topo["report"]["inconsistent_winding_edges"], json!(0));
+        assert_eq!(topo["report"]["inverted_shell_count"], json!(0));
+    }
+
+    // 2. Corrupt cylinder side quads (0..8) to reproduce legacy inside-out cylinders.
+    execute_tool_call(
+        "mesh_edit",
+        &json!({ "action": "flip_normals", "node_id": cyl_id, "face_ids": [0, 1, 2, 3, 4, 5, 6, 7] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    let broken_topo = execute_tool_call(
+        "mesh_material",
+        &json!({ "action": "validate_topology", "node_id": cyl_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(broken_topo["report"]["is_clean"], json!(false));
+    assert_eq!(
+        broken_topo["report"]["inconsistent_winding_edges"],
+        json!(16)
+    );
+
+    let pf = execute_tool_call(
+        "mesh_material",
+        &json!({ "action": "preflight" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let issues = pf["issues"].as_array().unwrap();
+    assert!(
+        issues
+            .iter()
+            .any(|i| i["code"] == json!("INCONSISTENT_WINDING")),
+        "expected INCONSISTENT_WINDING in preflight issues: {issues:?}"
+    );
+
+    // 3. Batch-repair via mesh_edit(action="recalculate_normals") and verify undoability.
+    let fixed = execute_tool_call(
+        "mesh_edit",
+        &json!({ "action": "recalculate_normals", "node_id": cyl_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(fixed["ok"], json!(true));
+    assert_eq!(fixed["flipped_faces"], json!(8));
+    assert_eq!(fixed["closed_shells"], json!(1));
+    assert_eq!(fixed["is_clean"], json!(true));
+    assert_eq!(fixed["inconsistent_winding_edges"], json!(0));
+    assert_eq!(fixed["inverted_shell_count"], json!(0));
+
+    // 4. Undo restores the broken cylinder deterministically.
+    execute_tool_call(
+        "project",
+        &json!({ "action": "undo" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let undone_topo = execute_tool_call(
+        "mesh_material",
+        &json!({ "action": "validate_topology", "node_id": cyl_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(undone_topo["report"]["is_clean"], json!(false));
+    assert_eq!(
+        undone_topo["report"]["inconsistent_winding_edges"],
+        json!(16)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

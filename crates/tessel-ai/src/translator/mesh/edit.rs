@@ -745,6 +745,47 @@ pub(super) fn execute(
             history.execute(scene, Command::FlipMeshNormals { node_id, face_ids })?;
             Ok(json!({ "ok": true, "node_id": node_id.0 }))
         }
+        "mesh_recalculate_normals" => {
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .map(NodeId)
+                .or_else(|| scene.active_lowpoly_node())
+                .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
+            let inside = match args.get("inside") {
+                None | Some(Value::Null) => false,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    AiError::InvalidArguments("'inside' must be a boolean".into())
+                })?,
+            };
+            let stats = {
+                let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
+                    AiError::InvalidArguments(format!(
+                        "low-poly mesh not found for node_id {}",
+                        node_id.0
+                    ))
+                })?;
+                let (_, stats) = tessel_core::recalculate_normals(mesh, inside)?;
+                stats
+            };
+            history.execute(scene, Command::RecalculateMeshNormals { node_id, inside })?;
+            let report = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .map(|m| tessel_core::validate_mesh_topology(m));
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "inside": inside,
+                "flipped_faces": stats.flipped_faces,
+                "shell_count": stats.shell_count,
+                "closed_shells": stats.closed_shells,
+                "open_shells": stats.open_shells,
+                "is_clean": report.as_ref().is_some_and(|r| r.is_clean),
+                "inconsistent_winding_edges": report.as_ref().map_or(0, |r| r.inconsistent_winding_edges),
+                "inverted_shell_count": report.as_ref().map_or(0, |r| r.inverted_shell_count),
+            }))
+        }
         "mesh_bevel" => {
             let node_id = args
                 .get("node_id")

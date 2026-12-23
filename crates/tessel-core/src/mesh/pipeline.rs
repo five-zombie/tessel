@@ -558,6 +558,28 @@ pub fn preflight_check_scene_with_options(
                 message: format!("{} non-manifold edge(s) detected", topo.non_manifold_edges),
             });
         }
+        if topo.inconsistent_winding_edges > 0 {
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Warn,
+                code: "INCONSISTENT_WINDING".into(),
+                node_id: Some(nid.0),
+                message: format!(
+                    "{} edge(s) with inconsistent face winding detected",
+                    topo.inconsistent_winding_edges
+                ),
+            });
+        }
+        if topo.inverted_shell_count > 0 {
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Warn,
+                code: "INVERTED_NORMALS".into(),
+                node_id: Some(nid.0),
+                message: format!(
+                    "{} closed shell(s) with inverted (inward) normals detected",
+                    topo.inverted_shell_count
+                ),
+            });
+        }
         if mesh.texture.is_some() && mesh.faces.iter().any(|f| f.uvs.len() != f.vertices.len()) {
             issues.push(PreflightIssue {
                 severity: PreflightSeverity::Warn,

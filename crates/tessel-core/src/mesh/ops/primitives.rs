@@ -481,7 +481,7 @@ fn create_cylinder(segments: usize, radius: f32, height: f32, material: PaletteI
         let t0 = i * 2 + 1;
         let b1 = next * 2;
         let t1 = next * 2 + 1;
-        faces.push(Face::new(vec![b0, b1, t1, t0], material));
+        faces.push(Face::new(vec![b0, t0, t1, b1], material));
         top.push(t0);
         bottom.push(b0);
     }
@@ -504,7 +504,7 @@ fn create_cone(segments: usize, radius: f32, height: f32, material: PaletteIndex
     let mut bottom = Vec::with_capacity(segments);
     for i in 0..segments {
         let next = (i + 1) % segments;
-        faces.push(Face::new(vec![i, next, apex], material));
+        faces.push(Face::new(vec![i, apex, next], material));
         bottom.push(i);
     }
     faces.push(Face::new(bottom, material));
