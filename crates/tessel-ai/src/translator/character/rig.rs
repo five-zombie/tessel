@@ -83,11 +83,28 @@ pub(super) fn execute(
                     })?;
                 spec.parent_bone = Some(BoneId(pb));
             }
-            let bind_node = match args.get("bind_node") {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(NodeId(v.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
-                    AiError::InvalidArguments("'bind_node' must be a positive node id".into())
+            let bind_node = match (
+                args.get("bind_node").filter(|v| !v.is_null()),
+                args.get("bind_node_name").filter(|v| !v.is_null()),
+            ) {
+                (Some(Value::String(name_pat)), _) => {
+                    let fake_args = json!({ "bind_node_name": name_pat });
+                    resolve_optional_single_node_id(
+                        &fake_args,
+                        "bind_node",
+                        "bind_node_name",
+                        scene,
+                    )?
+                }
+                (Some(v), _) => Some(NodeId(v.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+                    AiError::InvalidArguments(
+                        "'bind_node' must be a positive node id or node name string".into(),
+                    )
                 })?)),
+                (None, Some(_)) => {
+                    resolve_optional_single_node_id(args, "bind_node", "bind_node_name", scene)?
+                }
+                (None, None) => None,
             };
             let cols = spec.cols;
             let rows = spec.rows;
@@ -1003,12 +1020,33 @@ pub(super) fn execute(
                         influence: weight,
                     }
                 }
-                "copy_transform" => tessel_core::BoneConstraint::CopyTransform {
-                    name: cname.clone(),
-                    bone_id: parse_bone_id(args, "bone_id")?,
-                    source_bone_id: parse_bone_id(args, "source_bone_id")?,
-                    influence: weight,
-                },
+                "copy_transform" => {
+                    let copy_rotation = parse_opt_bool_default(args, "copy_rotation", true)?;
+                    let copy_position = parse_opt_bool_default(args, "copy_position", true)?;
+                    let copy_scale = parse_opt_bool_default(args, "copy_scale", true)?;
+                    let world_space = match parse_opt_str(args, "space")? {
+                        None => false,
+                        Some(raw) => match normalize_strict_enum_str(raw, "space")?.as_str() {
+                            "local" => false,
+                            "world" => true,
+                            other => {
+                                return Err(AiError::InvalidArguments(format!(
+                                    "unsupported 'space' '{other}'; expected 'local' or 'world'"
+                                )));
+                            }
+                        },
+                    };
+                    tessel_core::BoneConstraint::CopyTransform {
+                        name: cname.clone(),
+                        bone_id: parse_bone_id(args, "bone_id")?,
+                        source_bone_id: parse_bone_id(args, "source_bone_id")?,
+                        influence: weight,
+                        copy_rotation,
+                        copy_position,
+                        copy_scale,
+                        world_space,
+                    }
+                }
                 other => {
                     return Err(AiError::InvalidArguments(format!(
                         "unsupported constraint kind '{other}'"

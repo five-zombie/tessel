@@ -76,6 +76,7 @@ pub(super) fn execute(
         | "character_remove_morph_weight"
         | "character_inspect_clip"
         | "character_sample_pose"
+        | "character_get_live_pose"
         | "character_set_active_clip"
         | "character_set_playback_time"
         | "character_remove_keyframe"

@@ -359,12 +359,23 @@ pub(super) fn try_apply(
                 .character_rig
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
+            let has_constraints = !rig.constraints.is_empty();
+            let prev_rig = if has_constraints {
+                Some(rig.clone())
+            } else {
+                None
+            };
             let bone = rig.bone_mut(*bone_id).ok_or(CoreError::OutOfBounds)?;
             let previous = bone.pose_local.rotation;
             bone.pose_local.rotation = bone.clamp_rotation_quat(normalized);
-            UndoDelta::RestoreBoneRotation {
-                bone_id: *bone_id,
-                previous,
+            if has_constraints {
+                crate::character::evaluate_rig_constraints(rig);
+                UndoDelta::RestoreCharacterRig(prev_rig)
+            } else {
+                UndoDelta::RestoreBoneRotation {
+                    bone_id: *bone_id,
+                    previous,
+                }
             }
         }
         Command::SetBoneTranslation {
@@ -378,12 +389,23 @@ pub(super) fn try_apply(
                 .character_rig
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
+            let has_constraints = !rig.constraints.is_empty();
+            let prev_rig = if has_constraints {
+                Some(rig.clone())
+            } else {
+                None
+            };
             let bone = rig.bone_mut(*bone_id).ok_or(CoreError::OutOfBounds)?;
             let previous = bone.pose_local.translation;
             bone.pose_local.translation = *translation;
-            UndoDelta::RestoreBoneTranslation {
-                bone_id: *bone_id,
-                previous,
+            if has_constraints {
+                crate::character::evaluate_rig_constraints(rig);
+                UndoDelta::RestoreCharacterRig(prev_rig)
+            } else {
+                UndoDelta::RestoreBoneTranslation {
+                    bone_id: *bone_id,
+                    previous,
+                }
             }
         }
         Command::SetBoneRestPosition { bone_id, position } => {
@@ -440,12 +462,23 @@ pub(super) fn try_apply(
                 .character_rig
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
+            let has_constraints = !rig.constraints.is_empty();
+            let prev_rig = if has_constraints {
+                Some(rig.clone())
+            } else {
+                None
+            };
             let bone = rig.bone_mut(*bone_id).ok_or(CoreError::OutOfBounds)?;
             let previous = bone.pose_local.scale;
             bone.pose_local.scale = *scale;
-            UndoDelta::RestoreBoneScale {
-                bone_id: *bone_id,
-                previous,
+            if has_constraints {
+                crate::character::evaluate_rig_constraints(rig);
+                UndoDelta::RestoreCharacterRig(prev_rig)
+            } else {
+                UndoDelta::RestoreBoneScale {
+                    bone_id: *bone_id,
+                    previous,
+                }
             }
         }
         Command::SetBoneProperties {

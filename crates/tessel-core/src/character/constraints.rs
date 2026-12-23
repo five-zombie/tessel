@@ -48,6 +48,14 @@ pub enum BoneConstraint {
         source_bone_id: BoneId,
         #[serde(default = "default_one")]
         influence: f32,
+        #[serde(default = "default_true")]
+        copy_rotation: bool,
+        #[serde(default = "default_true")]
+        copy_position: bool,
+        #[serde(default = "default_true")]
+        copy_scale: bool,
+        #[serde(default)]
+        world_space: bool,
     },
 }
 
@@ -200,6 +208,10 @@ pub fn evaluate_rig_constraints(rig: &mut CharacterRig) {
                 bone_id,
                 source_bone_id,
                 influence,
+                copy_rotation,
+                copy_position,
+                copy_scale,
+                world_space,
                 ..
             } => {
                 if !influence.is_finite() || bone_id == source_bone_id {
@@ -209,20 +221,98 @@ pub fn evaluate_rig_constraints(rig: &mut CharacterRig) {
                 if w <= 1e-5 {
                     continue;
                 }
-                let Some(src) = rig.bone(*source_bone_id).map(|b| b.pose_local) else {
-                    continue;
-                };
-                if let Some(dst) = rig.bone_mut(*bone_id) {
-                    dst.pose_local.translation =
-                        dst.pose_local.translation.lerp(src.translation, w);
-                    dst.pose_local.rotation = dst.clamp_rotation_quat(safe_quat_normalize(
-                        dst.pose_local.rotation.slerp(src.rotation, w),
-                    ));
-                    dst.pose_local.scale = dst
-                        .pose_local
-                        .scale
-                        .lerp(src.scale, w)
-                        .max(Vec3::splat(1e-6));
+                if *world_space {
+                    let world_mats = rig.world_pose_matrices();
+                    let Some(&src_world_mat) = world_mats.get(source_bone_id) else {
+                        continue;
+                    };
+                    let (src_ws, src_wr, src_wt) = safe_decompose_trs(src_world_mat);
+                    let dst_meta = rig
+                        .bone(*bone_id)
+                        .map(|b| (b.parent, b.inherit_rotation, b.inherit_scale));
+                    let Some((dst_parent, inherit_rot, inherit_scale)) = dst_meta else {
+                        continue;
+                    };
+                    let parent_mat = dst_parent
+                        .and_then(|pid| world_mats.get(&pid).copied())
+                        .unwrap_or(glam::Mat4::IDENTITY);
+                    let (parent_s, parent_r, _) = safe_decompose_trs(parent_mat);
+                    let parent_inv = if parent_mat.determinant().abs() > 1e-8 {
+                        parent_mat.inverse()
+                    } else {
+                        glam::Mat4::IDENTITY
+                    };
+                    if let Some(dst) = rig.bone_mut(*bone_id) {
+                        if *copy_position {
+                            let local_t = parent_inv.transform_point3(src_wt);
+                            if local_t.is_finite() {
+                                dst.pose_local.translation =
+                                    dst.pose_local.translation.lerp(local_t, w);
+                            }
+                        }
+                        if *copy_rotation {
+                            let local_r = if inherit_rot {
+                                safe_quat_normalize(parent_r.inverse() * src_wr)
+                            } else {
+                                safe_quat_normalize(src_wr)
+                            };
+                            dst.pose_local.rotation = dst.clamp_rotation_quat(safe_quat_normalize(
+                                dst.pose_local.rotation.slerp(local_r, w),
+                            ));
+                        }
+                        if *copy_scale {
+                            let local_s = if inherit_scale {
+                                Vec3::new(
+                                    src_ws.x / parent_s.x.abs().max(1e-6),
+                                    src_ws.y / parent_s.y.abs().max(1e-6),
+                                    src_ws.z / parent_s.z.abs().max(1e-6),
+                                )
+                            } else {
+                                src_ws
+                            }
+                            .max(Vec3::splat(1e-6));
+                            dst.pose_local.scale =
+                                dst.pose_local.scale.lerp(local_s, w).max(Vec3::splat(1e-6));
+                        }
+                    }
+                } else {
+                    // Local space: copy pose deltas relative to rest so target bone's rest offset is never corrupted (#32).
+                    let Some((src_rest, src_pose)) = rig
+                        .bone(*source_bone_id)
+                        .map(|b| (b.rest_local, b.pose_local))
+                    else {
+                        continue;
+                    };
+                    let trans_delta = src_pose.translation - src_rest.translation;
+                    let rot_delta =
+                        safe_quat_normalize(src_rest.rotation.inverse() * src_pose.rotation);
+                    let scale_ratio = Vec3::new(
+                        src_pose.scale.x / src_rest.scale.x.abs().max(1e-6),
+                        src_pose.scale.y / src_rest.scale.y.abs().max(1e-6),
+                        src_pose.scale.z / src_rest.scale.z.abs().max(1e-6),
+                    );
+                    if let Some(dst) = rig.bone_mut(*bone_id) {
+                        if *copy_position {
+                            let target_t = dst.rest_local.translation + trans_delta;
+                            dst.pose_local.translation =
+                                dst.pose_local.translation.lerp(target_t, w);
+                        }
+                        if *copy_rotation {
+                            let target_r = safe_quat_normalize(dst.rest_local.rotation * rot_delta);
+                            dst.pose_local.rotation = dst.clamp_rotation_quat(safe_quat_normalize(
+                                dst.pose_local.rotation.slerp(target_r, w),
+                            ));
+                        }
+                        if *copy_scale {
+                            let target_s =
+                                (dst.rest_local.scale * scale_ratio).max(Vec3::splat(1e-6));
+                            dst.pose_local.scale = dst
+                                .pose_local
+                                .scale
+                                .lerp(target_s, w)
+                                .max(Vec3::splat(1e-6));
+                        }
+                    }
                 }
             }
             BoneConstraint::LookAt {

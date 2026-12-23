@@ -178,6 +178,7 @@ pub(super) fn try_apply(
                     bone_id,
                     source_bone_id,
                     influence,
+                    ..
                 } => {
                     *name = crate::scene::validate_node_name(name)?;
                     if !influence.is_finite()

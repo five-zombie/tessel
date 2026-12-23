@@ -157,7 +157,11 @@ pub(super) fn execute(
                 .ok_or_else(|| {
                     AiError::InvalidArguments("missing finite numeric 'angle_deg'".into())
                 })?;
-            let chain_len = parse_opt_usize(args, "chain_len", 3)?;
+            let default_chain = match mode {
+                tessel_core::StickGizmoMode::Twist | tessel_core::StickGizmoMode::RollTwist => 3,
+                _ => 1,
+            };
+            let chain_len = parse_opt_usize(args, "chain_len", default_chain)?;
             if !(1..=32).contains(&chain_len) {
                 return Err(AiError::InvalidArguments(
                     "'chain_len' must be in 1..=32".into(),

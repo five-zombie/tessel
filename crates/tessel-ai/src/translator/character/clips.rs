@@ -977,6 +977,92 @@ pub(super) fn execute(
                 json!({ "ok": true, "clip_index": clip_index, "time_secs": time_secs, "bones": bones }),
             )
         }
+        "character_get_live_pose" => {
+            let rig = scene
+                .character_rig
+                .as_ref()
+                .ok_or_else(|| AiError::InvalidArguments("no character rig in scene".into()))?;
+            let filter_ids: Option<std::collections::BTreeSet<BoneId>> = match args
+                .get("bone_ids")
+                .filter(|v| !v.is_null())
+            {
+                None => None,
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| {
+                        AiError::InvalidArguments("'bone_ids' must be an array of integers".into())
+                    })?;
+                    let mut set = std::collections::BTreeSet::new();
+                    for item in arr {
+                        let raw = item
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or_else(|| {
+                                AiError::InvalidArguments("invalid bone_id in 'bone_ids'".into())
+                            })?;
+                        set.insert(BoneId(raw));
+                    }
+                    Some(set)
+                }
+            };
+            let filter_names: Option<std::collections::BTreeSet<String>> = match args
+                .get("bone_names")
+                .filter(|v| !v.is_null())
+            {
+                None => None,
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| {
+                        AiError::InvalidArguments("'bone_names' must be an array of strings".into())
+                    })?;
+                    let mut set = std::collections::BTreeSet::new();
+                    for item in arr {
+                        let s = item.as_str().ok_or_else(|| {
+                            AiError::InvalidArguments("'bone_names' must contain strings".into())
+                        })?;
+                        set.insert(s.trim().to_ascii_lowercase());
+                    }
+                    Some(set)
+                }
+            };
+
+            let world_mats = rig.world_pose_matrices();
+            let bones: Vec<Value> = rig
+                .bones
+                .iter()
+                .filter(|b| {
+                    let id_ok = filter_ids.as_ref().is_none_or(|s| s.contains(&b.id));
+                    let name_ok = filter_names
+                        .as_ref()
+                        .is_none_or(|s| s.contains(&b.name.to_ascii_lowercase()));
+                    id_ok && name_ok
+                })
+                .map(|b| {
+                    let world_pos = world_mats
+                        .get(&b.id)
+                        .map(|m| m.w_axis.truncate().to_array())
+                        .unwrap_or(b.pose_local.translation.to_array());
+                    let rot_delta = tessel_core::safe_quat_normalize(
+                        b.rest_local.rotation.inverse() * b.pose_local.rotation,
+                    );
+                    let trans_delta = b.pose_local.translation - b.rest_local.translation;
+                    json!({
+                        "bone_id": b.id.0,
+                        "name": b.name,
+                        "parent_id": b.parent.map(|p| p.0),
+                        "world_position": world_pos,
+                        "local_position": b.pose_local.translation.to_array(),
+                        "local_translation_delta": trans_delta.to_array(),
+                        "local_rotation_deg": quat_to_degrees(b.pose_local.rotation),
+                        "local_rotation_delta_deg": quat_to_degrees(rot_delta),
+                        "local_scale": b.pose_local.scale.to_array(),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "bone_count": bones.len(),
+                "bones": bones
+            }))
+        }
         "character_set_active_clip" => {
             let clip_index = resolve_clip_index(args, scene, history, false)?;
             history.execute(scene, Command::SetActiveAnimationClip { clip_index })?;
@@ -1058,6 +1144,36 @@ pub(super) fn execute(
                 .and_then(Value::as_f64)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'time_secs'".into()))?
                 as f32;
+            if !time_secs.is_finite() || time_secs < 0.0 {
+                return Err(AiError::InvalidArguments(
+                    "'time_secs' must be a finite number >= 0".into(),
+                ));
+            }
+            if let Some(rig) = scene.character_rig.as_ref() {
+                if let Some(clip) = rig.animations.get(clip_index) {
+                    let matching = clip
+                        .channels
+                        .iter()
+                        .find(|c| c.bone_id == bone_id)
+                        .and_then(|c| {
+                            c.keyframes
+                                .iter()
+                                .find(|k| (k.time_secs - time_secs).abs() <= 1e-3)
+                        });
+                    if matching.is_none() {
+                        let available: Vec<f32> = clip
+                            .channels
+                            .iter()
+                            .find(|c| c.bone_id == bone_id)
+                            .map(|c| c.keyframes.iter().map(|k| k.time_secs).collect())
+                            .unwrap_or_default();
+                        return Err(AiError::InvalidArguments(format!(
+                            "no keyframe found for bone_id {} at time_secs {:.4} in clip {} (available timestamps: {:?})",
+                            bone_id.0, time_secs, clip_index, available
+                        )));
+                    }
+                }
+            }
             history.execute(
                 scene,
                 Command::RemoveAnimationKeyframe {

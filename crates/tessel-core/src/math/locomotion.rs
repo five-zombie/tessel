@@ -1091,7 +1091,7 @@ pub fn bake_rational_gait_clip(
                     GaitMode::JogTrot => 85.0,
                     GaitMode::SprintGallop => 95.0,
                 };
-                delta_rot = Quat::from_rotation_x(base_flex.to_radians());
+                delta_rot = Quat::from_rotation_x(-base_flex.to_radians());
             }
 
             let mut rot = (bone.rest_local.rotation * delta_rot).normalize();

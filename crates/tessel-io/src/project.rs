@@ -869,6 +869,10 @@ mod tests {
                 bone_id: tessel_core::BoneId(0),
                 source_bone_id: tessel_core::BoneId(0),
                 influence: 1.0,
+                copy_rotation: true,
+                copy_position: true,
+                copy_scale: true,
+                world_space: false,
             },
         );
         let encoded = encode_tessel_project(&scene).unwrap();

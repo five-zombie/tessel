@@ -1237,12 +1237,12 @@ fn m5_anatomy_swing_twist_limits_balance_gait_froude_and_dynamic_actions() {
 
     let profiles = anatomical_joint_profiles(AnatomySpecies::Humanoid);
     let elbow = match_anatomical_profile("LeftElbow", &profiles).unwrap();
-    // Hyperextension (-45°) must be blocked cleanly at >= 0°.
-    let bad_elbow = Quat::from_rotation_x(-45.0f32.to_radians());
+    // Hyperextension (+45° backward in Tessel's +Y Up, +Z Front convention) must be blocked at <= 0°.
+    let bad_elbow = Quat::from_rotation_x(45.0f32.to_radians());
     let clamped = apply_soft_joint_limit(bad_elbow, elbow.twist_axis, &elbow.limit).unwrap();
     assert!(clamped.was_clamped);
     let decomp_after = decompose_swing_twist(clamped.clamped_quat, elbow.twist_axis).unwrap();
-    assert!(decomp_after.swing_x_rad >= -1e-3);
+    assert!(decomp_after.swing_x_rad <= 1e-3);
 
     // Coupled anatomical helpers (clavicle, DIP, eye Listing's law, avian wing Z-fold & head hold)
     assert!(compute_clavicle_elevation_deg(135.0) > 10.0);
@@ -2252,12 +2252,12 @@ fn r3_im24_to_im29_m4_m5_math_regressions() {
         "positive +60 deg Z must lie inside +150 deg limit"
     );
 
-    // Forearm profile is reachable and locks sideways Y swing without halving valid X flexion!
+    // Forearm profile is reachable and locks sideways Y swing without halving valid -X flexion!
     let forearm = match_anatomical_profile("LeftForearm", &profiles).unwrap();
     assert_eq!(forearm.joint_key, "forearm");
     let q_forearm = Quat::from_euler(
         glam::EulerRot::XYZ,
-        60.0f32.to_radians(),
+        -60.0f32.to_radians(),
         0.0,
         20.0f32.to_radians(),
     );
@@ -2265,8 +2265,8 @@ fn r3_im24_to_im29_m4_m5_math_regressions() {
     assert!(cl_fa.was_clamped);
     let d_fa = decompose_swing_twist(cl_fa.clamped_quat, forearm.twist_axis).unwrap();
     assert!(
-        (d_fa.swing_x_rad.to_degrees() - 60.0).abs() < 4.0,
-        "locking swing_y=0 must not halve valid 60 deg flexion: got {} deg",
+        (d_fa.swing_x_rad.to_degrees() + 60.0).abs() < 4.0,
+        "locking swing_y=0 must not halve valid -60 deg flexion: got {} deg",
         d_fa.swing_x_rad.to_degrees()
     );
     assert!(d_fa.swing_y_rad.abs() < 1e-3);

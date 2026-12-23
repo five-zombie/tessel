@@ -201,10 +201,10 @@ fn enrich_workspace_id_schemas(tools: &mut [Value]) {
     }
 }
 
-/// Returns all 300 flat legacy tool schemas (retained internally for backward-compatibility
+/// Returns all 301 flat legacy tool schemas (retained internally for backward-compatibility
 /// validation and parity testing).
 pub fn legacy_tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(300);
+    let mut tools = Vec::with_capacity(301);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -416,7 +416,7 @@ mod tests {
         assert!(!names.contains("workspace_list"));
 
         let legacy_defs = super::legacy_tool_definitions();
-        assert_eq!(legacy_defs.len(), 300);
+        assert_eq!(legacy_defs.len(), 301);
         let legacy_names: HashSet<&str> = legacy_defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -4122,7 +4122,7 @@ mod tests {
         let legacy = super::legacy_tool_definitions();
 
         assert_eq!(grouped.len(), 17);
-        assert_eq!(legacy.len(), 300);
+        assert_eq!(legacy.len(), 301);
 
         let grouped_bytes = serde_json::to_vec(&grouped)
             .expect("serialize grouped tools")
@@ -4148,13 +4148,13 @@ mod tests {
             "expected Layer-1 grouped payload ({grouped_bytes} B) to be >90% smaller than legacy ({legacy_bytes} B)"
         );
 
-        // GS5 Layer-2 lossless parity gate across ALL 300 dispatch entries:
+        // GS5 Layer-2 lossless parity gate across ALL 301 dispatch entries:
         // 0 missing keys, 0 JSON type conflicts, 0 missing enum values.
         let legacy_map: BTreeMap<&str, &serde_json::Value> = legacy
             .iter()
             .filter_map(|d| d.get("name").and_then(|n| n.as_str()).map(|n| (n, d)))
             .collect();
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 300);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 301);
 
         for entry in GROUPED_TOOL_DISPATCH {
             let desc = super::schema_registry::describe_action(entry.group, entry.action, None)
@@ -4249,8 +4249,8 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(legacy_names.len(), 300);
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 300);
+        assert_eq!(legacy_names.len(), 301);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 301);
 
         let mut seen_group_actions = HashSet::new();
         let mut seen_legacy = HashSet::new();

@@ -1038,6 +1038,7 @@ impl CharacterRig {
                     bone_id,
                     source_bone_id,
                     influence,
+                    ..
                 } => {
                     *name = crate::scene::validate_node_name(name)?;
                     valid_bones.contains(bone_id)
@@ -2445,6 +2446,10 @@ mod tests {
                 bone_id: BoneId(0),
                 source_bone_id: BoneId(0),
                 influence: 1.0,
+                copy_rotation: true,
+                copy_position: true,
+                copy_scale: true,
+                world_space: false,
             });
         assert!(bad_rig.validate_and_sanitize().is_err());
     }

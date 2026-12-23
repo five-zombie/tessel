@@ -1156,6 +1156,7 @@ fn load_constraint_into_draft(st: &mut RiggingSolversUiState, c: &BoneConstraint
             bone_id,
             source_bone_id,
             influence,
+            ..
         } => {
             st.con_name = name.clone();
             st.con_kind = ConstraintKindChoice::CopyTransform;
@@ -1205,6 +1206,7 @@ fn show_constraints_sub(
                     bone_id,
                     source_bone_id,
                     influence,
+                    ..
                 } => (
                     name.clone(),
                     format!(
@@ -1358,6 +1360,10 @@ fn show_constraints_sub(
                                 bone_id,
                                 source_bone_id,
                                 influence: weight,
+                                copy_rotation: true,
+                                copy_position: true,
+                                copy_scale: true,
+                                world_space: false,
                             })
                         } else {
                             None

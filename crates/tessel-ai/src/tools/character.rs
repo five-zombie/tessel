@@ -444,6 +444,17 @@ pub(super) fn character_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "character_get_live_pose",
+            "description": "Read-only query of the active character rig's current live bone transforms (world positions, local positions/deltas, local rotation degrees & rest-relative deltas, and scale) without mutating the rig or requiring a clip.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bone_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "Optional filter list of bone IDs (omit to return all bones)" },
+                    "bone_names": { "type": "array", "items": { "type": "string" }, "description": "Optional filter list of bone names (case-insensitive)" }
+                }
+            }
+        }),
+        json!({
             "name": "character_set_active_clip",
             "description": "Set the active animation clip (viewport playback target).",
             "inputSchema": {
@@ -524,7 +535,8 @@ pub(super) fn character_tools() -> Vec<Value> {
                     "axis_v": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "pin_top_row": { "type": "boolean", "description": "Pin top row to parent_bone (default true)" },
                     "parent_bone": { "type": ["integer", "null"], "minimum": 0 },
-                    "bind_node": { "type": ["integer", "null"], "minimum": 1 }
+                    "bind_node": { "type": ["integer", "string", "null"], "description": "Optional mesh node ID (positive integer) or exact/glob node name to assign the cloth bone mask to" },
+                    "bind_node_name": { "type": "string", "description": "Optional exact or glob mesh node name alternative to bind_node" }
                 }
             }
         }),
@@ -631,7 +643,11 @@ pub(super) fn character_tools() -> Vec<Value> {
                     "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "up": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "pole": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "weight": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                    "weight": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "copy_rotation": { "type": "boolean", "description": "For copy_transform: copy rotation delta (default true)" },
+                    "copy_position": { "type": "boolean", "description": "For copy_transform: copy translation delta (default true)" },
+                    "copy_scale": { "type": "boolean", "description": "For copy_transform: copy scale ratio (default true)" },
+                    "space": { "type": "string", "enum": ["local", "world"], "description": "For copy_transform: 'local' copies rest-relative pose deltas (default), 'world' copies world-space transform" }
                 },
                 "required": ["name"]
             }

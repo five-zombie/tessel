@@ -469,12 +469,12 @@ pub fn anatomical_joint_profiles(species: AnatomySpecies) -> Vec<AnatomicalJoint
             mk(
                 "shoulder",
                 JointDofKind::BallAndSocket,
-                -70.0,
+                -90.0,
                 90.0,
+                -175.0,
+                50.0,
                 -45.0,
                 165.0,
-                -30.0,
-                150.0,
                 None,
             ),
             mk(
@@ -482,8 +482,8 @@ pub fn anatomical_joint_profiles(species: AnatomySpecies) -> Vec<AnatomicalJoint
                 JointDofKind::Hinge,
                 0.0,
                 0.0,
+                -145.0,
                 0.0,
-                145.0,
                 0.0,
                 0.0,
                 None,
@@ -493,8 +493,8 @@ pub fn anatomical_joint_profiles(species: AnatomySpecies) -> Vec<AnatomicalJoint
                 JointDofKind::BallAndSocket,
                 -85.0,
                 85.0,
+                -145.0,
                 0.0,
-                145.0,
                 0.0,
                 0.0,
                 None,
@@ -1141,6 +1141,14 @@ pub fn evaluate_center_of_mass_balance(
     })
 }
 
+fn is_right_side_bone_name(name: &str) -> bool {
+    name.starts_with("Right")
+        || name.contains("_Right")
+        || name.starts_with("right_")
+        || name.ends_with("_R")
+        || name.ends_with(".R")
+}
+
 /// Applies rational anatomical limits for `species` onto all matching bones of `rig` and
 /// optionally clamps current pose rotations through `apply_soft_joint_limit`.
 /// Returns `(matched_bones, clamped_bones)`.
@@ -1155,14 +1163,20 @@ pub fn apply_anatomical_limits_to_rig(
 
     for bone in &mut rig.bones {
         if let Some(profile) = match_anatomical_profile(&bone.name, &profiles) {
-            bone.rotation_limits_deg = Some(profile.limit.to_bone_euler_bounds_deg());
+            let mut limit = profile.limit;
+            if is_right_side_bone_name(&bone.name) {
+                let (sy_neg, sy_pos) = (limit.swing_neg_y_deg, limit.swing_pos_y_deg);
+                limit.swing_neg_y_deg = -sy_pos;
+                limit.swing_pos_y_deg = -sy_neg;
+                let (t_min, t_max) = (limit.twist_min_deg, limit.twist_max_deg);
+                limit.twist_min_deg = -t_max;
+                limit.twist_max_deg = -t_min;
+            }
+            bone.rotation_limits_deg = Some(limit.to_bone_euler_bounds_deg());
             matched += 1;
             if clamp_current_pose {
-                let res = apply_soft_joint_limit(
-                    bone.pose_local.rotation,
-                    profile.twist_axis,
-                    &profile.limit,
-                )?;
+                let res =
+                    apply_soft_joint_limit(bone.pose_local.rotation, profile.twist_axis, &limit)?;
                 if res.was_clamped || res.in_soft_zone {
                     bone.pose_local.rotation = res.clamped_quat;
                     clamped += 1;

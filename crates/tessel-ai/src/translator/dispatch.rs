@@ -1892,6 +1892,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "character_anim",
+        action: "get_live_pose",
+        legacy_name: "character_get_live_pose",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "character_anim",
         action: "pose_preset",
         legacy_name: "character_pose_preset",
         inner_action_key: Some("preset_action"),

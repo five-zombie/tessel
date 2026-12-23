@@ -160,7 +160,47 @@ pub fn solve_for_rig(
         .map(|&m| safe_matrix_rotation(m))
         .ok_or(CoreError::OutOfBounds)?;
 
-    let root_world_desired = safe_quat_normalize(root_delta * root_world_old);
+    let mut root_world_desired = safe_quat_normalize(root_delta * root_world_old);
+    // When `mid_bone` inherits rotation and has a Z-locked hinge limit (e.g. anatomical elbow/knee),
+    // twist `root_world_desired` strictly around the new upper-limb axis so `mid_bone`'s local X
+    // hinge axis aligns with the IK bend axis without moving `mid_pos` (#32).
+    if mid_bone.inherit_rotation {
+        if let Some((min_d, max_d)) = mid_bone.rotation_limits_deg {
+            let z_span = (max_d[2] - min_d[2]).abs();
+            let x_span = (max_d[0] - min_d[0]).abs();
+            if z_span < 10.0 && x_span > 15.0 {
+                let (bend_axis_w, bend_angle) = mid_delta.to_axis_angle();
+                let upper_dir_new = (root_delta * (mid_pos - root_pos)).normalize_or_zero();
+                if bend_angle > 1e-4
+                    && bend_axis_w.is_finite()
+                    && upper_dir_new.length_squared() > 1e-8
+                {
+                    let prefer_neg_x = min_d[0].abs() > max_d[0].abs();
+                    let want_x = if prefer_neg_x {
+                        -bend_axis_w
+                    } else {
+                        bend_axis_w
+                    };
+                    let cur_x = root_world_desired * Vec3::X;
+                    let p_cur =
+                        (cur_x - upper_dir_new * cur_x.dot(upper_dir_new)).normalize_or_zero();
+                    let p_want =
+                        (want_x - upper_dir_new * want_x.dot(upper_dir_new)).normalize_or_zero();
+                    if p_cur.length_squared() > 1e-6 && p_want.length_squared() > 1e-6 {
+                        let twist_rad = upper_dir_new
+                            .dot(p_cur.cross(p_want))
+                            .atan2(p_cur.dot(p_want));
+                        if twist_rad.is_finite() {
+                            root_world_desired = safe_quat_normalize(
+                                Quat::from_axis_angle(upper_dir_new, twist_rad)
+                                    * root_world_desired,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     let root_local_raw = safe_quat_normalize(root_parent_rot.conjugate() * root_world_desired);
     let root_local = root_bone.clamp_rotation_quat(root_local_raw);
     let root_world_actual = safe_quat_normalize(root_parent_rot * root_local);
@@ -205,12 +245,41 @@ pub fn solve_for_rig(
             };
         safe_quat_normalize(eff_mid_delta * mid_world_old)
     };
-    let mid_local = mid_bone.clamp_rotation_quat(mid_local);
+    let mid_local_raw = mid_local;
+    let mid_local = mid_bone.clamp_rotation_quat(mid_local_raw);
 
-    if !root_local.is_finite() || !mid_local.is_finite() {
+    // If `mid_bone` clamping (e.g. Z=0 hinge limit on an A-pose arm with non-zero carrying angle)
+    // shifted the end-effector direction slightly, absorb the residual angular error into the
+    // 3-DOF `root_bone` while keeping both `root_local` and `mid_local` strictly within limits (#32).
+    let mut final_root_local = root_local;
+    if mid_bone.inherit_rotation && mid_local.angle_between(mid_local_raw) > 1e-4 {
+        let mid_off = mid_bone.pose_local.translation;
+        let end_off = end_bone.pose_local.translation;
+        let local_end = mid_off + mid_local * end_off;
+        let actual_vec = root_world_actual * local_end;
+        let want_vec = target - root_pos;
+        let actual_dir = actual_vec.normalize_or_zero();
+        let want_dir = want_vec.normalize_or_zero();
+        if actual_dir.length_squared() > 1e-8 && want_dir.length_squared() > 1e-8 {
+            let corr = Quat::from_rotation_arc(actual_dir, want_dir);
+            if corr.is_finite() {
+                let candidate_world = safe_quat_normalize(corr * root_world_actual);
+                let candidate_local = root_bone.clamp_rotation_quat(safe_quat_normalize(
+                    root_parent_rot.conjugate() * candidate_world,
+                ));
+                let cand_end = root_pos + (root_parent_rot * candidate_local) * local_end;
+                let prev_end = root_pos + actual_vec;
+                if (cand_end - target).length_squared() < (prev_end - target).length_squared() {
+                    final_root_local = candidate_local;
+                }
+            }
+        }
+    }
+
+    if !final_root_local.is_finite() || !mid_local.is_finite() {
         return Err(CoreError::OutOfBounds);
     }
-    Ok((root_local, mid_local))
+    Ok((final_root_local, mid_local))
 }
 
 /// Applies world-space deltas to a FK chain and returns the end position.

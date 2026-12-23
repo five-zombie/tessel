@@ -226,11 +226,16 @@ pub fn apply_stick_gizmo_pose(
     for (root_id, rad) in targets {
         match params.mode {
             StickGizmoMode::Roll | StickGizmoMode::Pitch | StickGizmoMode::Yaw => {
-                let axis = resolve_gizmo_axis(rig, root_id, params.mode, params.axis_lock);
-                let delta = Quat::from_axis_angle(axis, rad);
-                if let Some(bone) = rig.bone_mut(root_id) {
-                    previous.push((root_id, bone.pose_local.rotation));
-                    bone.pose_local.rotation = (bone.pose_local.rotation * delta).normalize();
+                let chain = collect_descendant_chain(rig, root_id, params.chain_len.max(1));
+                let seg_rad = rad / (chain.len() as f32);
+                for &bid in &chain {
+                    let axis = resolve_gizmo_axis(rig, bid, params.mode, params.axis_lock);
+                    let delta = Quat::from_axis_angle(axis, seg_rad);
+                    if let Some(bone) = rig.bone_mut(bid) {
+                        previous.push((bid, bone.pose_local.rotation));
+                        let next_rot = (bone.pose_local.rotation * delta).normalize();
+                        bone.pose_local.rotation = bone.clamp_rotation_quat(next_rot);
+                    }
                 }
             }
             StickGizmoMode::Twist => {

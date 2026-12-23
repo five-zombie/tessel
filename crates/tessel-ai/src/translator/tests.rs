@@ -12427,3 +12427,296 @@ fn issue_31_restore_unified_undo_atomic_apply_and_mesh_import_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue_32_anatomical_limits_ik_copy_transform_stick_gizmo_and_ergonomics() {
+    let dir = std::env::temp_dir().join(format!("tessel_issue32_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // Setup humanoid rig in character mode.
+    execute_tool_call(
+        "character_rig",
+        &json!({ "action": "apply_biped_rig", "preset": "humanoid" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 1. Apply humanoid anatomical limits and verify reachable forward 2-bone IK & chain IK converge (< 0.01 m).
+    let lim_res = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "apply_anatomical_limits", "species": "humanoid", "clamp_current_pose": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(lim_res["ok"], json!(true));
+
+    let target = [0.35_f32, 1.25_f32, 0.35_f32];
+    let ik_res = execute_tool_call(
+        "character_anim",
+        &json!({
+            "action": "solve_ik",
+            "root_bone_id": 6,
+            "mid_bone_id": 7,
+            "end_bone_id": 8,
+            "target": target,
+            "pole_vector": [0.0, 0.0, -1.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let reached = ik_res["reached"].as_array().unwrap();
+    let r_vec = glam::Vec3::new(
+        reached[0].as_f64().unwrap() as f32,
+        reached[1].as_f64().unwrap() as f32,
+        reached[2].as_f64().unwrap() as f32,
+    );
+    let dist_err = (r_vec - glam::Vec3::from_array(target)).length();
+    assert!(
+        dist_err < 0.01,
+        "2-bone IK after humanoid anatomical limits must converge < 0.01m, got {dist_err} (res={ik_res})"
+    );
+    let mid_x = ik_res["rotations_deg"]["mid"][0].as_f64().unwrap();
+    assert!(
+        mid_x < -30.0,
+        "elbow must flex forward (-X), not lock at 0 deg; got mid_x={mid_x}"
+    );
+
+    // Also verify multi-bone chain IK converges after limits.
+    execute_tool_call(
+        "character_anim",
+        &json!({ "action": "reset_pose" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "character_anim",
+        &json!({
+            "action": "solve_chain_ik",
+            "bone_ids": [5, 6, 7, 8],
+            "target": target,
+            "pole_vector": [0.0, 0.0, -1.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let live_chain = execute_tool_call(
+        "character_anim",
+        &json!({ "action": "get_live_pose", "bone_ids": [8] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let hand_pos = live_chain["bones"][0]["world_position"].as_array().unwrap();
+    let hand_vec = glam::Vec3::new(
+        hand_pos[0].as_f64().unwrap() as f32,
+        hand_pos[1].as_f64().unwrap() as f32,
+        hand_pos[2].as_f64().unwrap() as f32,
+    );
+    let chain_err = (hand_vec - glam::Vec3::from_array(target)).length();
+    assert!(
+        chain_err < 0.02,
+        "chain IK after humanoid limits must converge cleanly, got {chain_err}m"
+    );
+
+    // 2. CopyTransform copies source pose rotation without corrupting target rest offset.
+    execute_tool_call(
+        "character_anim",
+        &json!({ "action": "reset_pose" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "character_rig",
+        &json!({
+            "action": "set_constraint",
+            "name": "Test_Copy",
+            "kind": "copy_transform",
+            "bone_id": 10,
+            "source_bone_id": 6,
+            "weight": 1.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "character_anim",
+        &json!({ "action": "set_bone_pose", "bone_id": 6, "rotation_deg": [-40.0, 20.0, 10.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    let live_copy = execute_tool_call(
+        "character_anim",
+        &json!({ "action": "get_live_pose", "bone_ids": [6, 10] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let b10 = live_copy["bones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["bone_id"] == json!(10))
+        .unwrap();
+    let b10_pos_x = b10["world_position"][0].as_f64().unwrap();
+    assert!(
+        (b10_pos_x + 0.22).abs() < 1e-3,
+        "RightUpperArm rest world X must remain -0.22, got {b10_pos_x}"
+    );
+    let b10_rot = b10["local_rotation_deg"].as_array().unwrap();
+    assert!(
+        (b10_rot[0].as_f64().unwrap() + 40.0).abs() < 0.5
+            && (b10_rot[1].as_f64().unwrap() - 20.0).abs() < 0.5
+            && (b10_rot[2].as_f64().unwrap() - 10.0).abs() < 0.5,
+        "RightUpperArm must copy source pose rotation [-40, 20, 10], got {b10_rot:?}"
+    );
+
+    // 3. stick_gizmo_pose honors chain_len > 1 on both primary and mirrored chains.
+    execute_tool_call(
+        "character_rig",
+        &json!({ "action": "set_constraint", "name": "Test_Copy", "remove": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    // Clear anatomical limits for raw stick gizmo test so +pitch isn't clamped by elbow 0 deg max.
+    for bid in [6, 7, 10, 11] {
+        execute_tool_call(
+            "character_rig",
+            &json!({ "action": "set_bone_properties", "bone_id": bid, "clear_rotation_limits": true }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+    }
+    execute_tool_call(
+        "character_anim",
+        &json!({ "action": "reset_pose" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "character_anim",
+        &json!({
+            "action": "stick_gizmo_pose",
+            "bone_id": 6,
+            "mode": "pitch",
+            "angle_deg": 37.0,
+            "snap_deg": 15.0,
+            "chain_len": 2,
+            "mirror_lr": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let gizmo_pose = execute_tool_call(
+        "character_anim",
+        &json!({ "action": "get_live_pose", "bone_ids": [6, 7, 10, 11] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    for bid in [6u64, 7, 10, 11] {
+        let entry = gizmo_pose["bones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["bone_id"] == json!(bid))
+            .unwrap();
+        let rot = entry["local_rotation_deg"].as_array().unwrap();
+        let mag = rot
+            .iter()
+            .map(|v| v.as_f64().unwrap().abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            mag > 10.0,
+            "bone {bid} must receive non-zero rotation with chain_len=2 & mirror_lr=true, got {rot:?}"
+        );
+    }
+
+    // 4. create_bone_grid accepts string bind_node & bind_node_name, remove_keyframe returns clear error,
+    //    and get_live_pose is allowed in read-only View Renderer mode.
+    execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "kind": "plane", "name": "Hero_Cape" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let grid_by_str = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "create_bone_grid", "prefix": "CapeA", "cols": 2, "rows": 2, "bind_node": "Hero_Cape" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(grid_by_str["ok"], json!(true));
+    let grid_by_name = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "create_bone_grid", "prefix": "CapeB", "cols": 2, "rows": 2, "bind_node_name": "Hero_Cape" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(grid_by_name["ok"], json!(true));
+
+    let rm_err = execute_tool_call(
+        "character_anim",
+        &json!({ "action": "remove_keyframe", "clip_index": 0, "bone_id": 6, "time_secs": 0.777 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        rm_err.contains("no keyframe found for bone_id 6"),
+        "expected descriptive missing-keyframe error, got: {rm_err}"
+    );
+
+    scene.view_renderer.active = true;
+    let vr_pose = execute_tool_call(
+        "character_anim",
+        &json!({ "action": "get_live_pose", "bone_names": ["LeftUpperArm"] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(vr_pose["ok"], json!(true));
+    assert_eq!(vr_pose["bone_count"], json!(1));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
