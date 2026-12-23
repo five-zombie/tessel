@@ -299,15 +299,28 @@ fn set_face_uvs_stores_manual_unwrap() {
     let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     let unwrapped = set_face_uvs(&cube, FaceId(0), &uvs).unwrap();
     assert_eq!(unwrapped.faces[0].uvs, uvs);
-    // Out-of-range values clamp into UV space instead of failing.
-    let clamped = set_face_uvs(
+    // Tiled UVs outside [0, 1] are preserved unclamped within [-64, 64] for repeat wrap (#29).
+    let tiled = set_face_uvs(
         &cube,
         FaceId(0),
-        &[[0.0, 0.0], [2.0, 0.0], [1.0, 1.0], [0.0, -1.0]],
+        &[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, -1.0]],
     )
     .unwrap();
-    assert_eq!(clamped.faces[0].uvs[1], [1.0, 0.0]);
-    assert_eq!(clamped.faces[0].uvs[3], [0.0, 0.0]);
+    assert_eq!(tiled.faces[0].uvs[1], [4.0, 0.0]);
+    assert_eq!(tiled.faces[0].uvs[2], [4.0, 4.0]);
+    assert_eq!(tiled.faces[0].uvs[3], [0.0, -1.0]);
+    assert!(set_face_uvs(
+        &cube,
+        FaceId(0),
+        &[[0.0, 0.0], [65.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+    )
+    .is_err());
+    assert!(set_face_uvs(
+        &cube,
+        FaceId(0),
+        &[[0.0, 0.0], [f32::NAN, 0.0], [1.0, 1.0], [0.0, 1.0]],
+    )
+    .is_err());
 }
 
 #[test]

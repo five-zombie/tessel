@@ -602,7 +602,13 @@ impl MeshPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let surface_sampler_ref = if mat.triplanar_mapping {
+        let has_tiled_uvs = item.vertices.iter().any(|v| {
+            v.surface_uv[0] < -1e-4
+                || v.surface_uv[0] > 1.0 + 1e-4
+                || v.surface_uv[1] < -1e-4
+                || v.surface_uv[1] > 1.0 + 1e-4
+        });
+        let surface_sampler_ref = if mat.triplanar_mapping || has_tiled_uvs {
             &self.aniso_repeat_sampler
         } else {
             &self.aniso_sampler

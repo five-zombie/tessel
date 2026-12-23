@@ -166,9 +166,13 @@ pub fn set_mesh_vertex(
     Ok(next)
 }
 
+/// Maximum absolute finite UV coordinate permitted for manual tiled / trim-sheet UVs (`#29`).
+pub const MAX_TILED_UV_COORD: f32 = 64.0;
+
 /// Sets manual per-corner UVs on `face_id` (manual UV unwrap: `uvs` must carry
-/// exactly one coordinate per face corner; values are clamped to `0..=1`).
-/// Export preserves them via `TEXCOORD_0`, overriding the auto box-atlas UV.
+/// exactly one coordinate per face corner; finite coordinates in `-64..=64` are preserved
+/// unclamped for tiled/repeat-wrap textures). Export preserves them via `TEXCOORD_0`,
+/// overriding the auto box-atlas UV.
 pub fn set_face_uvs(
     mesh: &PolyMesh,
     face_id: FaceId,
@@ -178,17 +182,16 @@ pub fn set_face_uvs(
     if face.vertices.len() < 3 || uvs.len() != face.vertices.len() {
         return Err(CoreError::OutOfBounds);
     }
-    if uvs
-        .iter()
-        .any(|uv| !uv[0].is_finite() || !uv[1].is_finite())
-    {
+    if uvs.iter().any(|uv| {
+        !uv[0].is_finite()
+            || !uv[1].is_finite()
+            || uv[0].abs() > MAX_TILED_UV_COORD
+            || uv[1].abs() > MAX_TILED_UV_COORD
+    }) {
         return Err(CoreError::OutOfBounds);
     }
     let mut next = mesh.clone();
-    next.faces[face_id.0].uvs = uvs
-        .iter()
-        .map(|uv| [uv[0].clamp(0.0, 1.0), uv[1].clamp(0.0, 1.0)])
-        .collect();
+    next.faces[face_id.0].uvs = uvs.to_vec();
     Ok(next)
 }
 

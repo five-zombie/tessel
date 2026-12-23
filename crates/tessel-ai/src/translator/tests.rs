@@ -12720,3 +12720,412 @@ fn issue_32_anatomical_limits_ik_copy_transform_stick_gizmo_and_ergonomics() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue_29_texturing_layers_auto_uv_tiling_paint_diagnostics_and_inspect_clear() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join("tessel_issue_29_texturing_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Paint layers: mesh_layer_delete activates nearest visible layer, and
+    // mesh_fill_smart_material preserves existing paint layers (targeting active layer).
+    let layered_node = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "T_Layers_Stack", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    execute_tool_call(
+        "mesh_fill_texture",
+        &json!({ "node_id": layered_node, "palette_index": 3 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let rust = execute_tool_call(
+        "mesh_layer_add",
+        &json!({ "node_id": layered_node, "name": "Rust" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(rust["layer_count"], json!(2));
+    let rust_id = rust["layer_id"].as_u64().unwrap();
+    let gold = execute_tool_call(
+        "mesh_layer_add",
+        &json!({ "node_id": layered_node, "name": "GoldTrim" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(gold["layer_count"], json!(3));
+    let gold_id = gold["layer_id"].as_u64().unwrap();
+
+    // Hide Rust (layer 2), then delete active GoldTrim (layer 3) -> must activate Base (layer 1), not hidden Rust.
+    execute_tool_call(
+        "mesh_layer_set",
+        &json!({ "node_id": layered_node, "layer_id": rust_id, "visible": false, "opacity": 0.3 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let del = execute_tool_call(
+        "mesh_layer_delete",
+        &json!({ "node_id": layered_node, "layer_id": gold_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(del["active_layer_id"], json!(1));
+    let list_after_del = execute_tool_call(
+        "mesh_layer_list",
+        &json!({ "node_id": layered_node }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(list_after_del["active_layer_id"], json!(1));
+
+    // Add TopDetail layer, then run mesh_fill_smart_material -> must preserve all 3 layers!
+    let top = execute_tool_call(
+        "mesh_layer_add",
+        &json!({ "node_id": layered_node, "name": "TopDetail" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let top_id = top["layer_id"].as_u64().unwrap();
+    let sm = execute_tool_call(
+        "mesh_fill_smart_material",
+        &json!({
+            "node_id": layered_node,
+            "preset": "stone_weathered",
+            "roughness_variation": 0.25,
+            "resolution": 64,
+            "samples": 8
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(sm["ok"], json!(true));
+    assert_eq!(sm["layer_count"], json!(3));
+    assert_eq!(sm["active_layer_id"], json!(top_id));
+    assert_eq!(sm["roughness_attached"], json!(true));
+    let list_after_sm = execute_tool_call(
+        "mesh_layer_list",
+        &json!({ "node_id": layered_node }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(list_after_sm["layers"].as_array().unwrap().len(), 3);
+    assert_eq!(list_after_sm["active_layer_id"], json!(top_id));
+
+    // 2. UV-less meshes: mesh_fill_pattern and mesh_paint_spot persist auto-UVs -> 0 MISSING_UVS in preflight.
+    let pat_node = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "T_Pat_NoUV", "kind": "cube", "size": 1.0, "position": [3.0, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let pat_res = execute_tool_call(
+        "mesh_fill_pattern",
+        &json!({ "node_id": pat_node, "pattern": "brick", "resolution": 64 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(pat_res["auto_unwrapped"], json!(true));
+    let pat_uv = execute_tool_call(
+        "mesh_analyze_curvature_uv",
+        &json!({ "node_id": pat_node, "texture_resolution": 64 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(
+        pat_uv["uv_texel_density"]["out_of_bounds_face_count"],
+        json!(0)
+    );
+    assert!(
+        pat_uv["uv_texel_density"]["max_texels_per_meter"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+
+    let bare_paint_node = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "T_Paint_BareCube", "kind": "cube", "size": 1.2, "position": [6.0, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let bare_paint = execute_tool_call(
+        "mesh_paint_spot",
+        &json!({
+            "node_id": bare_paint_node,
+            "point": [0.0, 0.6, 0.6],
+            "normal": [0.0, 0.0, 1.0],
+            "radius_world": 0.3,
+            "palette_index": 6
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(bare_paint["auto_unwrapped"], json!(true));
+    assert_eq!(bare_paint["hit"], json!(true));
+    assert!(bare_paint["painted_pixels"].as_u64().unwrap() > 0);
+
+    let preflight =
+        execute_tool_call("mesh_preflight", &json!({}), &mut scene, &mut history, &dir).unwrap();
+    let missing_uv_issues: Vec<_> = preflight["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["code"] == "MISSING_UVS")
+        .collect();
+    assert!(
+        missing_uv_issues.is_empty(),
+        "expected 0 MISSING_UVS preflight warnings, got: {missing_uv_issues:?}"
+    );
+
+    // 3. Tiled UVs outside [0, 1] preserved unclamped by mesh_set_face_uvs.
+    let tile_node = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "T_UV_TileTest", "kind": "cube", "size": 1.2, "position": [-3.0, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    execute_tool_call(
+        "mesh_set_face_uvs",
+        &json!({
+            "node_id": tile_node,
+            "face_id": 0,
+            "uvs": [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let tile_uv = execute_tool_call(
+        "mesh_analyze_curvature_uv",
+        &json!({ "node_id": tile_node, "texture_resolution": 512 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let max_tpm = tile_uv["uv_texel_density"]["max_texels_per_meter"]
+        .as_f64()
+        .unwrap();
+    let expected_tpm = (4.0 * 512.0) / 1.2;
+    assert!(
+        (max_tpm - expected_tpm).abs() < 1.0,
+        "expected 4x tiled texel density ~{expected_tpm:.2} px/m, got {max_tpm:.2}"
+    );
+
+    // 4. mesh_paint_spot diagnostics: painted_pixels, hit, hit_face_id, active_layer_id, space=local vs world.
+    let sphere_node = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({
+            "name": "T_Paint_WorldPt",
+            "kind": "sphere",
+            "size": 1.4,
+            "anchor": "center",
+            "position": [1.5, 0.8, -6.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    execute_tool_call(
+        "mesh_fill_texture",
+        &json!({ "node_id": sphere_node, "palette_index": 2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    // Passing world point [2.2, 0.8, -6.0] in default local space misses the local [-0.7..0.7] sphere.
+    let miss = execute_tool_call(
+        "mesh_paint_spot",
+        &json!({
+            "node_id": sphere_node,
+            "point": [2.2, 0.8, -6.0],
+            "normal": [1.0, 0.0, 0.0],
+            "radius_world": 0.35,
+            "palette_index": 6
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(miss["space"], json!("local"));
+    assert_eq!(miss["painted_pixels"], json!(0));
+    assert_eq!(miss["hit"], json!(false));
+    assert!(miss["hit_face_id"].is_null());
+
+    // Passing the exact same world point with space="world" transforms into local [0.7, 0, 0] and hits!
+    let world_hit = execute_tool_call(
+        "mesh_paint_spot",
+        &json!({
+            "node_id": sphere_node,
+            "space": "world",
+            "point": [2.2, 0.8, -6.0],
+            "normal": [1.0, 0.0, 0.0],
+            "radius_world": 0.35,
+            "palette_index": 6
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(world_hit["space"], json!("world"));
+    assert_eq!(world_hit["hit"], json!(true));
+    assert!(world_hit["painted_pixels"].as_u64().unwrap() > 0);
+    assert!(world_hit["hit_face_id"].is_u64());
+
+    // 5. mesh_inspect texture/material/NPR/layer metadata & mesh_clear_texture lightmap/roughness targets.
+    execute_tool_call(
+        "mesh_bake_maps",
+        &json!({
+            "node_id": layered_node,
+            "maps": ["lightmap"],
+            "resolution": 32,
+            "samples": 4
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let inspected = execute_tool_call(
+        "mesh_inspect",
+        &json!({ "node_id": layered_node }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(inspected["has_texture"], json!(true));
+    assert_eq!(inspected["has_normal_map"], json!(true));
+    assert_eq!(inspected["has_ao_map"], json!(true));
+    assert_eq!(inspected["has_lightmap"], json!(true));
+    assert_eq!(inspected["has_roughness_map"], json!(true));
+    assert_eq!(inspected["has_uvs"], json!(true));
+    assert_eq!(inspected["layer_count"], json!(3));
+    assert_eq!(inspected["active_layer_id"], json!(top_id));
+    assert!(inspected["npr_slots"].is_object());
+    assert!(inspected["material"].is_object());
+
+    // Selectively clear lightmap -> only lightmap cleared; roughness & albedo stay attached.
+    execute_tool_call(
+        "mesh_clear_texture",
+        &json!({ "node_id": layered_node, "target": "lightmap" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let after_lm = execute_tool_call(
+        "mesh_inspect",
+        &json!({ "node_id": layered_node }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(after_lm["has_lightmap"], json!(false));
+    assert_eq!(after_lm["has_roughness_map"], json!(true));
+    assert_eq!(after_lm["has_texture"], json!(true));
+
+    // Selectively clear roughness -> only roughness cleared; albedo & normal stay attached.
+    execute_tool_call(
+        "mesh_clear_texture",
+        &json!({ "node_id": layered_node, "target": "roughness" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let after_rough = execute_tool_call(
+        "mesh_inspect",
+        &json!({ "node_id": layered_node }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(after_rough["has_roughness_map"], json!(false));
+    assert_eq!(after_rough["has_texture"], json!(true));
+    assert_eq!(after_rough["has_normal_map"], json!(true));
+
+    // Undo restores roughness map.
+    history.undo(&mut scene).unwrap();
+    assert!(scene.lowpoly_meshes[&NodeId(layered_node)]
+        .roughness_map
+        .is_some());
+
+    // target="all" clears color, normal, ao, lightmap, and roughness together.
+    execute_tool_call(
+        "mesh_clear_texture",
+        &json!({ "node_id": layered_node, "target": "all" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let after_all = execute_tool_call(
+        "mesh_inspect",
+        &json!({ "node_id": layered_node }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(after_all["has_texture"], json!(false));
+    assert_eq!(after_all["has_normal_map"], json!(false));
+    assert_eq!(after_all["has_ao_map"], json!(false));
+    assert_eq!(after_all["has_lightmap"], json!(false));
+    assert_eq!(after_all["has_roughness_map"], json!(false));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

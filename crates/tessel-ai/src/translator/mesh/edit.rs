@@ -284,6 +284,41 @@ pub(super) fn execute(
                 })
                 .collect();
             let node_tf = scene.resolve_node_type_file(node_id);
+            let missing_uv_face_count = mesh
+                .faces
+                .iter()
+                .filter(|f| f.vertices.len() >= 3 && f.uvs.len() != f.vertices.len())
+                .count();
+            let has_uvs = !mesh.faces.is_empty() && missing_uv_face_count == 0;
+            let mat = &mesh.material;
+            let npr_slots = json!({
+                "matcap": mesh.matcap_map.is_some(),
+                "matcap_resolution": mesh.matcap_map.as_ref().map(|t| [t.width, t.height]),
+                "face_sdf": mesh.face_sdf_map.is_some(),
+                "face_sdf_resolution": mesh.face_sdf_map.as_ref().map(|t| [t.width, t.height]),
+                "hatching_ramp": mesh.hatching_ramp_map.is_some(),
+                "hatching_ramp_resolution": mesh.hatching_ramp_map.as_ref().map(|t| [t.width, t.height])
+            });
+            let material_meta = json!({
+                "metallic": mat.metallic,
+                "roughness": mat.roughness,
+                "emissive": mat.emissive,
+                "emissive_intensity": mat.emissive_intensity,
+                "transmission": mat.transmission,
+                "ior": mat.ior,
+                "double_sided": mat.double_sided,
+                "cast_shadow": mat.cast_shadow,
+                "receive_shadow": mat.receive_shadow,
+                "alpha_mode": mat.alpha_mode,
+                "unlit": mat.unlit,
+                "triplanar_mapping": mat.triplanar_mapping,
+                "triplanar_scale": mat.triplanar_scale,
+                "triplanar_sharpness": mat.triplanar_sharpness,
+                "lightmap_intensity": mat.lightmap_intensity,
+                "lightmap_hdr_range": mat.lightmap_hdr_range,
+                "matcap_strength": mat.matcap_strength,
+                "hatching_scale": mat.hatching_scale
+            });
             let mut out = json!({
                 "ok": true,
                 "node_id": node_id.0,
@@ -300,6 +335,43 @@ pub(super) fn execute(
                 "bounds": { "min": min_b.to_array(), "max": max_b.to_array() },
                 "faces_preview": faces
             });
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("has_uvs".into(), json!(has_uvs));
+                obj.insert("missing_uv_face_count".into(), json!(missing_uv_face_count));
+                obj.insert("has_texture".into(), json!(mesh.texture.is_some()));
+                obj.insert(
+                    "texture_resolution".into(),
+                    json!(mesh.texture.as_ref().map(|t| [t.width, t.height])),
+                );
+                obj.insert("has_normal_map".into(), json!(mesh.normal_map.is_some()));
+                obj.insert(
+                    "normal_map_resolution".into(),
+                    json!(mesh.normal_map.as_ref().map(|t| [t.width, t.height])),
+                );
+                obj.insert("has_ao_map".into(), json!(mesh.ao_map.is_some()));
+                obj.insert(
+                    "ao_map_resolution".into(),
+                    json!(mesh.ao_map.as_ref().map(|t| [t.width, t.height])),
+                );
+                obj.insert("has_lightmap".into(), json!(mesh.lightmap.is_some()));
+                obj.insert(
+                    "lightmap_resolution".into(),
+                    json!(mesh.lightmap.as_ref().map(|t| [t.width, t.height])),
+                );
+                obj.insert(
+                    "has_roughness_map".into(),
+                    json!(mesh.roughness_map.is_some()),
+                );
+                obj.insert(
+                    "roughness_map_resolution".into(),
+                    json!(mesh.roughness_map.as_ref().map(|t| [t.width, t.height])),
+                );
+                obj.insert("gpu_triplanar".into(), json!(mat.triplanar_mapping));
+                obj.insert("layer_count".into(), json!(mesh.paint_layers.len()));
+                obj.insert("active_layer_id".into(), json!(mesh.active_paint_layer));
+                obj.insert("npr_slots".into(), npr_slots);
+                obj.insert("material".into(), material_meta);
+            }
             if filter.is_some() {
                 out["matched_face_count"] = json!(matched_count);
                 out["matched_face_ids"] = json!(candidate_indices);

@@ -21,6 +21,12 @@ use crate::error::AiError;
 use crate::translator::helpers::*;
 use crate::translator::{execute_tool_call, palette_summary_json, scene_summary_json};
 
+fn mesh_needs_auto_uvs(mesh: &tessel_core::PolyMesh) -> bool {
+    mesh.faces
+        .iter()
+        .any(|f| f.vertices.len() >= 3 && f.uvs.len() != f.vertices.len())
+}
+
 pub(super) fn execute(
     name: &str,
     args: &Value,
@@ -53,8 +59,24 @@ pub(super) fn execute(
                 .get(idx)
                 .map(|e| e.color)
                 .ok_or_else(|| AiError::InvalidArguments("palette index not defined".into()))?;
-            history.execute(scene, Command::FillMeshTexture { node_id, color })?;
-            Ok(json!({ "ok": true, "node_id": node_id.0 }))
+            let needs_uv = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .is_some_and(|m| mesh_needs_auto_uvs(m));
+            let mut cmds = Vec::with_capacity(2);
+            if needs_uv {
+                cmds.push(Command::ProjectMeshUvs {
+                    node_id,
+                    mode: tessel_core::mesh::UvProjection::Box,
+                });
+            }
+            cmds.push(Command::FillMeshTexture { node_id, color });
+            execute_commands(history, scene, cmds)?;
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "auto_unwrapped": needs_uv
+            }))
         }
         "mesh_fill_smart_material" => {
             let node_id = args
@@ -245,6 +267,16 @@ pub(super) fn execute(
                 parse_opt_bool_strict("enable_gpu_triplanar")?.unwrap_or(false);
             let gpu_triplanar_scale =
                 parse_opt_f32_clamped("triplanar_scale", 0.05, 64.0)?.unwrap_or(1.0);
+            let overwrite_layers = parse_opt_bool_strict("overwrite_layers")?.unwrap_or(false);
+            let target_layer_id = parse_opt_u32_range("layer_id", 1, u32::MAX)?;
+            if let Some(lid) = target_layer_id {
+                if !mesh.paint_layers.iter().any(|l| l.id == lid) {
+                    return Err(AiError::InvalidArguments(format!(
+                        "paint layer {lid} not found on node {}",
+                        node_id.0
+                    )));
+                }
+            }
             let explicit_max = crate::translator::mesh_csg_uv::parse_opt_max_triangles(args)?;
             let max_triangles = crate::translator::mesh_csg_uv::effective_node_max_triangles(
                 scene,
@@ -263,6 +295,8 @@ pub(super) fn execute(
             )
             .into_result()?;
 
+            let needs_uv = mesh_needs_auto_uvs(mesh);
+            let had_layers = !mesh.paint_layers.is_empty();
             let out = generate_smart_material_texture(mesh, &params).map_err(|err| {
                 if matches!(err, tessel_core::CoreError::PolycountGuardExceeded { .. }) {
                     return AiError::Core(err);
@@ -279,10 +313,33 @@ pub(super) fn execute(
                 ))
             })?;
             let (w, h) = (out.albedo.width, out.albedo.height);
-            let mut cmds = vec![Command::SetMeshTexture {
+            let mut cmds = Vec::new();
+            if needs_uv {
+                cmds.push(Command::ProjectMeshUvs {
+                    node_id,
+                    mode: tessel_core::mesh::UvProjection::Box,
+                });
+            }
+            if overwrite_layers && had_layers {
+                cmds.push(Command::ClearMeshTexture {
+                    node_id,
+                    clear_color: true,
+                    clear_normal: false,
+                });
+            } else if let Some(lid) = target_layer_id {
+                cmds.push(Command::SetMeshPaintLayer {
+                    node_id,
+                    layer_id: lid,
+                    name: None,
+                    visible: None,
+                    opacity: None,
+                    set_active: true,
+                });
+            }
+            cmds.push(Command::SetMeshTexture {
                 node_id,
                 texture: Some(out.albedo),
-            }];
+            });
             let mut ao_attached = false;
             if attach_ao {
                 if let Some(ao_tex) = out.ao_map {
@@ -303,11 +360,13 @@ pub(super) fn execute(
                     normal_attached = true;
                 }
             }
+            let mut roughness_attached = false;
             if let Some(rough_tex) = out.roughness_map {
                 cmds.push(Command::SetMeshRoughnessMap {
                     node_id,
                     roughness_map: Some(rough_tex),
                 });
+                roughness_attached = true;
             }
             if preset.is_some() || enable_gpu_triplanar {
                 let mut mat = mesh.material;
@@ -324,13 +383,12 @@ pub(super) fn execute(
                     material: mat,
                 });
             }
-            if cmds.len() == 1 {
-                if let Some(c) = cmds.into_iter().next() {
-                    history.execute(scene, c)?;
-                }
-            } else {
-                history.execute(scene, Command::Transaction(cmds))?;
-            }
+            execute_commands(history, scene, cmds)?;
+            let (active_layer_id, layer_count) = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .map(|m| (m.active_paint_layer, m.paint_layers.len()))
+                .unwrap_or((None, 0));
 
             let mut resp = json!({
                 "ok": true,
@@ -340,6 +398,10 @@ pub(super) fn execute(
                 "covered_texels": out.covered_texels,
                 "ao_attached": ao_attached,
                 "normal_attached": normal_attached,
+                "roughness_attached": roughness_attached,
+                "auto_unwrapped": needs_uv,
+                "active_layer_id": active_layer_id,
+                "layer_count": layer_count,
                 "noise_kind": params.noise_kind.as_str(),
                 "triplanar": params.triplanar,
                 "gpu_triplanar": enable_gpu_triplanar,
@@ -564,12 +626,20 @@ pub(super) fn execute(
             )
             .into_result()?;
 
+            let needs_uv = mesh_needs_auto_uvs(mesh);
             let out = tessel_core::generate_pattern_texture(Some(mesh), &params)?;
             let (w, h) = (out.albedo.width, out.albedo.height);
-            let mut cmds = vec![Command::SetMeshTexture {
+            let mut cmds = Vec::new();
+            if needs_uv {
+                cmds.push(Command::ProjectMeshUvs {
+                    node_id,
+                    mode: tessel_core::mesh::UvProjection::Box,
+                });
+            }
+            cmds.push(Command::SetMeshTexture {
                 node_id,
                 texture: Some(out.albedo),
-            }];
+            });
             let mut normal_attached = false;
             if attach_normal {
                 if let Some(norm_tex) = out.normal_map {
@@ -590,13 +660,12 @@ pub(super) fn execute(
                     material: mat,
                 });
             }
-            if cmds.len() == 1 {
-                if let Some(c) = cmds.into_iter().next() {
-                    history.execute(scene, c)?;
-                }
-            } else {
-                history.execute(scene, Command::Transaction(cmds))?;
-            }
+            execute_commands(history, scene, cmds)?;
+            let (active_layer_id, layer_count) = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .map(|m| (m.active_paint_layer, m.paint_layers.len()))
+                .unwrap_or((None, 0));
 
             let mut resp = json!({
                 "ok": true,
@@ -605,6 +674,9 @@ pub(super) fn execute(
                 "width": w,
                 "height": h,
                 "normal_attached": normal_attached,
+                "auto_unwrapped": needs_uv,
+                "active_layer_id": active_layer_id,
+                "layer_count": layer_count,
                 "triplanar": params.triplanar,
                 "gpu_triplanar": gpu_triplanar,
                 "polyguard": crate::translator::mesh_csg_uv::polyguard_summary_json(&guard_report)
@@ -794,18 +866,21 @@ pub(super) fn execute(
                 .get("target")
                 .and_then(Value::as_str)
                 .unwrap_or("color");
-            let (clear_color, clear_normal, clear_ao) = match target {
-                "color" => (true, false, false),
-                "normal" => (false, true, false),
-                "ao" => (false, false, true),
-                "both" => (true, true, false),
-                "all" => (true, true, true),
-                _ => {
-                    return Err(AiError::InvalidArguments(
-                        "target must be 'color', 'normal', 'ao', 'both', or 'all'".into(),
-                    ));
-                }
-            };
+            let (clear_color, clear_normal, clear_ao, clear_lightmap, clear_roughness) =
+                match target {
+                    "color" => (true, false, false, false, false),
+                    "normal" => (false, true, false, false, false),
+                    "ao" => (false, false, true, false, false),
+                    "lightmap" => (false, false, false, true, false),
+                    "roughness" => (false, false, false, false, true),
+                    "both" => (true, true, false, false, false),
+                    "all" => (true, true, true, true, true),
+                    _ => {
+                        return Err(AiError::InvalidArguments(
+                            "target must be 'color', 'normal', 'ao', 'lightmap', 'roughness', 'both', or 'all'".into(),
+                        ));
+                    }
+                };
             let mut cmds = Vec::new();
             if clear_color || clear_normal {
                 cmds.push(Command::ClearMeshTexture {
@@ -818,6 +893,18 @@ pub(super) fn execute(
                 cmds.push(Command::SetMeshAoMap {
                     node_id,
                     ao_map: None,
+                });
+            }
+            if clear_lightmap {
+                cmds.push(Command::SetMeshLightmap {
+                    node_id,
+                    lightmap: None,
+                });
+            }
+            if clear_roughness {
+                cmds.push(Command::SetMeshRoughnessMap {
+                    node_id,
+                    roughness_map: None,
                 });
             }
             execute_commands(history, scene, cmds)?;

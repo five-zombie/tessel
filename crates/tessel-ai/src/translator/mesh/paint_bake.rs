@@ -21,6 +21,104 @@ use crate::error::AiError;
 use crate::translator::helpers::*;
 use crate::translator::{execute_tool_call, palette_summary_json, scene_summary_json};
 
+fn mesh_needs_auto_uvs(mesh: &tessel_core::PolyMesh) -> bool {
+    mesh.faces
+        .iter()
+        .any(|f| f.vertices.len() >= 3 && f.uvs.len() != f.vertices.len())
+}
+
+fn find_closest_hit_face(
+    mesh: &tessel_core::PolyMesh,
+    center: glam::Vec3,
+    radius: f32,
+    brush_normal: Option<glam::Vec3>,
+) -> Option<usize> {
+    let bn = brush_normal
+        .map(glam::Vec3::normalize_or_zero)
+        .filter(|n| n.length_squared() > 1e-6);
+    let r2 = radius * radius;
+    let mut best: Option<(usize, f32)> = None;
+    for (fi, face) in mesh.faces.iter().enumerate() {
+        if face.vertices.len() < 3 {
+            continue;
+        }
+        let Some(&p0) = mesh.vertices.get(face.vertices[0]) else {
+            continue;
+        };
+        let mut face_min_d2 = f32::INFINITY;
+        for fan in 1..(face.vertices.len() - 1) {
+            let (Some(&p1), Some(&p2)) = (
+                mesh.vertices.get(face.vertices[fan]),
+                mesh.vertices.get(face.vertices[fan + 1]),
+            ) else {
+                continue;
+            };
+            let tri_n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+            if let Some(n) = bn {
+                if tri_n.dot(n) < -0.15 {
+                    continue;
+                }
+            }
+            let closest = closest_point_on_triangle(center, p0, p1, p2);
+            let d2 = (closest - center).length_squared();
+            if d2 < face_min_d2 {
+                face_min_d2 = d2;
+            }
+        }
+        if face_min_d2 <= r2 && best.is_none_or(|(_, best_d2)| face_min_d2 < best_d2) {
+            best = Some((fi, face_min_d2));
+        }
+    }
+    best.map(|(fi, _)| fi)
+}
+
+fn closest_point_on_triangle(
+    p: glam::Vec3,
+    a: glam::Vec3,
+    b: glam::Vec3,
+    c: glam::Vec3,
+) -> glam::Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a + ab * v;
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a + ac * w;
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + (c - b) * w;
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    a + ab * v + ac * w
+}
+
 pub(super) fn execute(
     name: &str,
     args: &Value,
@@ -313,6 +411,21 @@ pub(super) fn execute(
             let mut lightmap_attached = false;
             let mut vertex_gi_attached = false;
             let vertex_gi_vertices = baked.vertex_gi.as_ref().map_or(0, |m| m.len());
+            let bakes_uv_maps = params
+                .maps
+                .iter()
+                .any(|k| !matches!(k, BakeMapKind::VertexGi));
+            let needs_uv = bakes_uv_maps
+                && scene
+                    .lowpoly_meshes
+                    .get(&node_id)
+                    .is_some_and(|m| mesh_needs_auto_uvs(m));
+            if needs_uv {
+                attach_cmds.push(Command::ProjectMeshUvs {
+                    node_id,
+                    mode: tessel_core::mesh::UvProjection::Box,
+                });
+            }
             if attach_ao {
                 if let Some(ao_tex) = baked.ao {
                     attach_cmds.push(Command::SetMeshAoMap {
@@ -402,6 +515,7 @@ pub(super) fn execute(
                 "lightmap_attached": lightmap_attached,
                 "vertex_gi_attached": vertex_gi_attached,
                 "vertex_gi_vertices": vertex_gi_vertices,
+                "auto_unwrapped": needs_uv,
                 "gi_scene_triangles": baked.gi_scene_triangles,
                 "gi_scene_lights": baked.gi_scene_lights,
                 "files": files,
@@ -513,15 +627,16 @@ pub(super) fn execute(
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| AiError::InvalidArguments("missing valid 'layer_id'".into()))?;
             history.execute(scene, Command::DeleteMeshPaintLayer { node_id, layer_id })?;
-            let remaining = scene
+            let (remaining, active_layer_id) = scene
                 .lowpoly_meshes
                 .get(&node_id)
-                .map(|m| m.paint_layers.len())
-                .unwrap_or(0);
+                .map(|m| (m.paint_layers.len(), m.active_paint_layer))
+                .unwrap_or((0, None));
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
                 "deleted_layer_id": layer_id,
+                "active_layer_id": active_layer_id,
                 "layer_count": remaining
             }))
         }
@@ -667,11 +782,57 @@ pub(super) fn execute(
                 tessel_core::SculptFalloff::Sharp => "sharp",
             };
 
+            let space_label = match args.get("space").filter(|v| !v.is_null()) {
+                None => "local",
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| {
+                        AiError::InvalidArguments("'space' must be 'local' or 'world'".into())
+                    })?;
+                    match crate::translator::helpers::normalize_strict_enum_str(s, "space")?
+                        .as_str()
+                    {
+                        "local" => "local",
+                        "world" => "world",
+                        other => {
+                            return Err(AiError::InvalidArguments(format!(
+                                "unknown coordinate space '{other}', expected 'local' or 'world'"
+                            )))
+                        }
+                    }
+                }
+            };
+            let is_world_space = space_label == "world";
+
+            let needs_uv = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .is_some_and(|m| mesh_needs_auto_uvs(m));
+
             if across_seams && args.get("uv").is_none() {
-                let point = parse_opt_vec3(args, "point")?.ok_or_else(|| {
+                let raw_point = parse_opt_vec3(args, "point")?.ok_or_else(|| {
                     AiError::InvalidArguments("missing 'point' for 3D seam-aware paint".into())
                 })?;
-                let brush_normal = parse_opt_vec3(args, "normal")?;
+                let raw_normal = parse_opt_vec3(args, "normal")?;
+                let world_mat = scene.node_world_matrix(node_id);
+                let inv_world = world_mat.inverse();
+                let (point, brush_normal, world_scale_factor) =
+                    if is_world_space && inv_world.is_finite() {
+                        let lp = inv_world.transform_point3(raw_point);
+                        let ln = raw_normal.map(|n| {
+                            world_mat
+                                .transpose()
+                                .transform_vector3(n)
+                                .normalize_or_zero()
+                        });
+                        let avg_scale = ((world_mat.x_axis.length()
+                            + world_mat.y_axis.length()
+                            + world_mat.z_axis.length())
+                            / 3.0)
+                            .max(1e-4);
+                        (lp, ln, avg_scale)
+                    } else {
+                        (raw_point, raw_normal, 1.0)
+                    };
                 let mesh = scene
                     .lowpoly_meshes
                     .get(&node_id)
@@ -684,78 +845,85 @@ pub(super) fn execute(
                     .map(|t| t.width.max(t.height) as f32)
                     .unwrap_or(tessel_core::DEFAULT_MESH_TEX_SIZE as f32);
                 let radius = radius_world_arg
+                    .map(|rw| rw / world_scale_factor)
                     .unwrap_or_else(|| ((radius_px / tex_size) * diag * 1.2).max(1e-3))
                     .clamp(1e-4, 100.0);
 
                 // Transform world-space camera_pos into mesh-local space if node has a transform.
                 let local_cam = camera_pos.map(|cam| {
-                    let world_mat = scene.node_world_matrix(node_id);
-                    let inv = world_mat.inverse();
-                    if inv.is_finite() {
-                        inv.transform_point3(cam)
+                    if inv_world.is_finite() {
+                        inv_world.transform_point3(cam)
                     } else {
                         cam
                     }
                 });
 
+                let mut cmds = Vec::with_capacity(3);
+                if needs_uv {
+                    cmds.push(Command::ProjectMeshUvs {
+                        node_id,
+                        mode: tessel_core::mesh::UvProjection::Box,
+                    });
+                }
+                cmds.push(Command::PaintMeshSpot3D {
+                    node_id,
+                    center: point,
+                    radius,
+                    color,
+                    brush_normal,
+                    camera_pos: local_cam,
+                    falloff,
+                    hardness,
+                    opacity,
+                });
                 if mirror_x {
                     let mirrored_center = glam::Vec3::new(-point.x, point.y, point.z);
                     let mirrored_normal = brush_normal.map(|n| glam::Vec3::new(-n.x, n.y, n.z));
                     let mirrored_cam = local_cam.map(|c| glam::Vec3::new(-c.x, c.y, c.z));
-                    history.execute(
-                        scene,
-                        Command::Transaction(vec![
-                            Command::PaintMeshSpot3D {
-                                node_id,
-                                center: point,
-                                radius,
-                                color,
-                                brush_normal,
-                                camera_pos: local_cam,
-                                falloff,
-                                hardness,
-                                opacity,
-                            },
-                            Command::PaintMeshSpot3D {
-                                node_id,
-                                center: mirrored_center,
-                                radius,
-                                color,
-                                brush_normal: mirrored_normal,
-                                camera_pos: mirrored_cam,
-                                falloff,
-                                hardness,
-                                opacity,
-                            },
-                        ]),
-                    )?;
-                } else {
-                    history.execute(
-                        scene,
-                        Command::PaintMeshSpot3D {
-                            node_id,
-                            center: point,
-                            radius,
-                            color,
-                            brush_normal,
-                            camera_pos: local_cam,
-                            falloff,
-                            hardness,
-                            opacity,
-                        },
-                    )?;
+                    cmds.push(Command::PaintMeshSpot3D {
+                        node_id,
+                        center: mirrored_center,
+                        radius,
+                        color,
+                        brush_normal: mirrored_normal,
+                        camera_pos: mirrored_cam,
+                        falloff,
+                        hardness,
+                        opacity,
+                    });
                 }
+                execute_commands(history, scene, cmds)?;
+                let painted_pixels = history.last_painted_pixels();
+                let hit = painted_pixels > 0;
+                let (active_layer_id, hit_face_id) = scene
+                    .lowpoly_meshes
+                    .get(&node_id)
+                    .map(|m| {
+                        let face = if hit {
+                            find_closest_hit_face(m, point, radius, brush_normal)
+                        } else {
+                            None
+                        };
+                        (m.active_paint_layer, face)
+                    })
+                    .unwrap_or((None, None));
                 return Ok(json!({
                     "ok": true,
                     "node_id": node_id.0,
                     "across_seams": true,
+                    "space": space_label,
                     "center": [point.x, point.y, point.z],
-                    "radius_world": radius,
+                    "radius_world": radius * world_scale_factor,
                     "camera_culled": local_cam.is_some(),
                     "mirror_x": mirror_x,
                     "falloff": falloff_label,
                     "hardness": hardness,
-                    "opacity": opacity
+                    "opacity": opacity,
+                    "painted_pixels": painted_pixels,
+                    "hit": hit,
+                    "hit_face_id": hit_face_id,
+                    "active_layer_id": active_layer_id,
+                    "auto_unwrapped": needs_uv
                 }));
             }
 
@@ -782,16 +950,33 @@ pub(super) fn execute(
                         "'point' and 'normal' must have 3 numbers".into(),
                     ));
                 }
-                let point = glam::Vec3::new(
+                let raw_point = glam::Vec3::new(
                     p_arr[0].as_f64().unwrap_or(0.0) as f32,
                     p_arr[1].as_f64().unwrap_or(0.0) as f32,
                     p_arr[2].as_f64().unwrap_or(0.0) as f32,
                 );
-                let normal = glam::Vec3::new(
+                let raw_normal = glam::Vec3::new(
                     n_arr[0].as_f64().unwrap_or(0.0) as f32,
                     n_arr[1].as_f64().unwrap_or(1.0) as f32,
                     n_arr[2].as_f64().unwrap_or(0.0) as f32,
                 );
+                let (point, normal) = if is_world_space {
+                    let world_mat = scene.node_world_matrix(node_id);
+                    let inv_world = world_mat.inverse();
+                    if inv_world.is_finite() {
+                        (
+                            inv_world.transform_point3(raw_point),
+                            world_mat
+                                .transpose()
+                                .transform_vector3(raw_normal)
+                                .normalize_or_zero(),
+                        )
+                    } else {
+                        (raw_point, raw_normal)
+                    }
+                } else {
+                    (raw_point, raw_normal)
+                };
                 let (min_b, max_b) = scene
                     .lowpoly_meshes
                     .get(&node_id)
@@ -807,52 +992,53 @@ pub(super) fn execute(
                 }
                 tessel_core::box_atlas_uv(point, normal, min_b, max_b)
             };
-            if let Some(muv) = mirror_uv {
-                history.execute(
-                    scene,
-                    Command::Transaction(vec![
-                        Command::PaintMeshTexture {
-                            node_id,
-                            uv,
-                            radius_px,
-                            color,
-                            falloff,
-                            hardness,
-                            opacity,
-                        },
-                        Command::PaintMeshTexture {
-                            node_id,
-                            uv: muv,
-                            radius_px,
-                            color,
-                            falloff,
-                            hardness,
-                            opacity,
-                        },
-                    ]),
-                )?;
-            } else {
-                history.execute(
-                    scene,
-                    Command::PaintMeshTexture {
-                        node_id,
-                        uv,
-                        radius_px,
-                        color,
-                        falloff,
-                        hardness,
-                        opacity,
-                    },
-                )?;
+            let mut cmds = Vec::with_capacity(3);
+            if needs_uv {
+                cmds.push(Command::ProjectMeshUvs {
+                    node_id,
+                    mode: tessel_core::mesh::UvProjection::Box,
+                });
             }
+            cmds.push(Command::PaintMeshTexture {
+                node_id,
+                uv,
+                radius_px,
+                color,
+                falloff,
+                hardness,
+                opacity,
+            });
+            if let Some(muv) = mirror_uv {
+                cmds.push(Command::PaintMeshTexture {
+                    node_id,
+                    uv: muv,
+                    radius_px,
+                    color,
+                    falloff,
+                    hardness,
+                    opacity,
+                });
+            }
+            execute_commands(history, scene, cmds)?;
+            let painted_pixels = history.last_painted_pixels();
+            let hit = painted_pixels > 0;
+            let active_layer_id = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .and_then(|m| m.active_paint_layer);
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
+                "space": space_label,
                 "uv": uv,
                 "mirror_x": mirror_x,
                 "falloff": falloff_label,
                 "hardness": hardness,
-                "opacity": opacity
+                "opacity": opacity,
+                "painted_pixels": painted_pixels,
+                "hit": hit,
+                "active_layer_id": active_layer_id,
+                "auto_unwrapped": needs_uv
             }))
         }
         "mesh_paint_line" => {

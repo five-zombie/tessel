@@ -414,10 +414,21 @@ pub(super) fn try_apply(
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
             );
             if !mesh.paint_layers.is_empty() {
-                let previous_layers = std::mem::take(&mut mesh.paint_layers);
-                let previous_active = mesh.active_paint_layer.take();
+                let previous_layers = mesh.paint_layers.clone();
+                let previous_active = mesh.active_paint_layer;
                 let previous_texture = mesh.texture.as_ref().map(MeshTexture::share);
-                mesh.texture = texture.clone();
+                if let Some(new_tex) = texture {
+                    if let Some(layer_idx) = mesh.active_paint_layer_index() {
+                        mesh.paint_layers[layer_idx].texture = new_tex.clone();
+                        mesh.recomposite_paint_layers();
+                    } else {
+                        mesh.texture = Some(new_tex.clone());
+                    }
+                } else {
+                    mesh.paint_layers.clear();
+                    mesh.active_paint_layer = None;
+                    mesh.texture = None;
+                }
                 UndoDelta::RestoreMeshPaintLayers {
                     node_id: *node_id,
                     previous_layers,
@@ -869,7 +880,26 @@ pub(super) fn try_apply(
 
             mesh.paint_layers.remove(pos);
             if mesh.active_paint_layer == Some(*layer_id) {
-                mesh.active_paint_layer = mesh.paint_layers.last().map(|l| l.id);
+                let nearest_visible = mesh
+                    .paint_layers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| l.visible)
+                    .min_by_key(|(idx, _)| {
+                        let dist = if *idx < pos {
+                            pos - *idx
+                        } else {
+                            (*idx - pos) + 1
+                        };
+                        (dist, *idx >= pos)
+                    })
+                    .map(|(_, l)| l.id);
+                mesh.active_paint_layer = nearest_visible.or_else(|| {
+                    let fallback_idx = pos
+                        .saturating_sub(1)
+                        .min(mesh.paint_layers.len().saturating_sub(1));
+                    mesh.paint_layers.get(fallback_idx).map(|l| l.id)
+                });
             }
             if mesh.paint_layers.is_empty() {
                 mesh.texture = None;

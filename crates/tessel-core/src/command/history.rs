@@ -392,6 +392,13 @@ impl HistoryStack {
         1
     }
 
+    /// Counts total modified texture pixels recorded in the most recent undo delta (`#29`).
+    pub fn last_painted_pixels(&self) -> usize {
+        self.undo_stack
+            .last()
+            .map_or(0, |rec| count_delta_painted_pixels(&rec.delta))
+    }
+
     pub fn undo(&mut self, scene: &mut SceneState) -> Result<(), CoreError> {
         let record = self.undo_stack.pop().ok_or(CoreError::EmptyHistory)?;
         if let Err(err) = record.delta.revert(scene) {
@@ -744,6 +751,19 @@ impl HistoryStack {
 impl Default for HistoryStack {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn count_delta_painted_pixels(delta: &UndoDelta) -> usize {
+    match delta {
+        UndoDelta::RestoreMeshTexturePixels {
+            previous_pixels, ..
+        }
+        | UndoDelta::RestoreMeshPaintLayerPixels {
+            previous_pixels, ..
+        } => previous_pixels.len(),
+        UndoDelta::Transaction(deltas) => deltas.iter().map(count_delta_painted_pixels).sum(),
+        _ => 0,
     }
 }
 

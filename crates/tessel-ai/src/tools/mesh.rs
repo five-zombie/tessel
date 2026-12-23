@@ -243,11 +243,13 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_fill_smart_material",
-            "description": "Generate and apply a procedural Smart Material RGBA texture (base color + curvature-driven convex edge wear + AO/concavity cavity dirt + optional procedural noise 'stone_grain'/'plaster'/'wood'/'organic_muscle', auto-normal/bump map, 3D triplanar projection, and built-in PBR preset) onto a Poly mesh in one atomic undoable command.",
+            "description": "Generate and apply a procedural Smart Material RGBA texture (base color + curvature-driven convex edge wear + AO/concavity cavity dirt + optional procedural noise 'stone_grain'/'plaster'/'wood'/'organic_muscle', auto-normal/bump map, 3D triplanar projection, and built-in PBR preset) onto a Poly mesh in one atomic undoable command. Preserves existing paint layers by writing into the active layer (or explicit 'layer_id') unless 'overwrite_layers: true' is set.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
+                    "layer_id": { "type": "integer", "minimum": 1, "description": "Optional existing paint layer ID to write the smart material into (defaults to active paint layer when layers exist)" },
+                    "overwrite_layers": { "type": "boolean", "description": "When true, explicitly clears existing paint layers before replacing the flat texture (default false: preserves paint layers)" },
                     "preset": { "type": "string", "enum": ["stone_weathered", "terracotta", "dark_iron", "organic_matte", "water"], "description": "Optional built-in PBR preset seeding base color, material properties, and default noise/bump" },
                     "base_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
                     "edge_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
@@ -417,11 +419,12 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_paint_spot",
-            "description": "Paint a circular spot onto a Poly mesh's RGBA texture at a 3D surface point+normal (or direct UV), with optional soft radial falloff ('falloff', 'hardness', 'opacity'), X mirror symmetry, seam-crossing 3D brush ('across_seams'/'radius_world'), and camera-ray visibility culling ('camera_pos') so strokes never bleed onto back-facing or occluded geometry (Phase D2b).",
+            "description": "Paint a circular spot onto a Poly mesh's RGBA texture at a 3D surface point+normal (in 'local' mesh space by default, or 'world' scene space via space='world') or direct UV, with optional soft radial falloff ('falloff', 'hardness', 'opacity'), X mirror symmetry, seam-crossing 3D brush ('across_seams'/'radius_world'), and camera-ray visibility culling ('camera_pos'). Persists auto-UVs on UV-less meshes and returns painted_pixels, hit, hit_face_id, active_layer_id, and space diagnostics.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
+                    "space": { "type": "string", "enum": ["local", "world"], "description": "Coordinate space of 'point' and 'normal': 'local' (default, mesh-local coordinates) or 'world' (scene world coordinates transformed via node world matrix)" },
                     "point": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "uv": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
@@ -495,7 +498,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_inspect",
-            "description": "Inspect a Poly mesh's bounding box, shading/auto-smooth state, modifier count, and faces (optionally filtered by normal_dir, facing, or y_range).",
+            "description": "Inspect a Poly mesh's bounding box, shading/auto-smooth state, modifier count, attached texture/material/NPR/paint-layer metadata, UV status, and faces (optionally filtered by normal_dir, facing, or y_range).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -756,7 +759,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_face_uvs",
-            "description": "Set manual per-corner UVs on a Poly face (manual UV unwrap; one [u, v] pair per face corner, values clamped to 0..1, overrides auto box-atlas UV on export).",
+            "description": "Set manual per-corner UVs on a Poly face (manual UV unwrap; one [u, v] pair per face corner, finite coordinates in -64..=64 supporting tiled/repeat-wrap UVs, overrides auto box-atlas UV on export).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -993,12 +996,12 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_clear_texture",
-            "description": "Clear a Poly mesh's color texture, normal map, ao map, both (color+normal), or all (color+normal+ao) (undoable).",
+            "description": "Clear a Poly mesh's color texture, normal map, ao map, lightmap, roughness map, both (color+normal), or all (color+normal+ao+lightmap+roughness) (undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
-                    "target": { "type": "string", "enum": ["color", "normal", "ao", "both", "all"] }
+                    "target": { "type": "string", "enum": ["color", "normal", "ao", "lightmap", "roughness", "both", "all"] }
                 }
             }
         }),
