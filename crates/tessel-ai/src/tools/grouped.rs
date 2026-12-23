@@ -19,6 +19,30 @@ pub fn grouped_tool_mode(name: &str) -> Option<ToolMode> {
     }
 }
 
+fn grouped_tool_annotations(name: &str) -> Value {
+    let destructive = matches!(
+        name,
+        "project"
+            | "workspace"
+            | "palette"
+            | "scene_node"
+            | "scene_anim"
+            | "tessel_change"
+            | "pixel"
+            | "voxel"
+            | "mesh_edit"
+            | "mesh_material"
+            | "character_rig"
+            | "character_anim"
+    );
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": destructive,
+        "idempotentHint": false,
+        "openWorldHint": false
+    })
+}
+
 fn thin_grouped_tool(name: &str, summary: &str, action_desc: &str, require_action: bool) -> Value {
     let mut actions: Vec<&str> = actions_for_group(name);
     actions.push("describe");
@@ -81,13 +105,14 @@ fn thin_grouped_tool(name: &str, summary: &str, action_desc: &str, require_actio
     }
 
     let description = format!(
-        "{summary} Call action=\"describe\" with target_action or actions=[...] (or read tessel://tools/{name}/<action>) for exact parameter schema."
+        "{summary} Use action=\"describe\" (or tessel://tools/{name}/<action>) for schemas."
     );
 
     json!({
         "name": name,
         "description": description,
-        "inputSchema": schema
+        "inputSchema": schema,
+        "annotations": grouped_tool_annotations(name)
     })
 }
 

@@ -201,6 +201,134 @@ fn enrich_workspace_id_schemas(tools: &mut [Value]) {
     }
 }
 
+/// Returns strict MCP `ToolAnnotations` boolean hints (`readOnlyHint`, `destructiveHint`,
+/// `idempotentHint`, `openWorldHint`) for any grouped or legacy Tessel MCP tool.
+pub fn tool_annotations_for_name(name: &str) -> Value {
+    if grouped::grouped_tool_mode(name).is_some() {
+        let destructive = matches!(
+            name,
+            "project"
+                | "workspace"
+                | "palette"
+                | "scene_node"
+                | "scene_anim"
+                | "tessel_change"
+                | "pixel"
+                | "voxel"
+                | "mesh_edit"
+                | "mesh_material"
+                | "character_rig"
+                | "character_anim"
+        );
+        return serde_json::json!({
+            "readOnlyHint": false,
+            "destructiveHint": destructive,
+            "idempotentHint": false,
+            "openWorldHint": false
+        });
+    }
+
+    let read_only = matches!(
+        name,
+        "scene_inspect"
+            | "scene_inspect_clip"
+            | "scene_list_nodes"
+            | "scene_list_lights"
+            | "scene_raycast"
+            | "scene_check_overlaps"
+            | "scene_diff"
+            | "scene_causal_trace"
+            | "scene_causal_impact"
+            | "scene_evaluate_environment_dynamics"
+            | "palette_list_presets"
+            | "pixel_inspect"
+            | "voxel_inspect"
+            | "voxel_read_voxels"
+            | "voxel_sample_slice"
+            | "mesh_inspect"
+            | "mesh_list_vertices"
+            | "mesh_layer_list"
+            | "mesh_list_modifiers"
+            | "mesh_validate_topology"
+            | "mesh_preflight"
+            | "mesh_analyze_curvature_uv"
+            | "character_list_bones"
+            | "character_inspect_weights"
+            | "character_inspect_clip"
+            | "character_sample_pose"
+            | "character_get_live_pose"
+            | "character_evaluate_balance"
+            | "camera_get"
+            | "camera_list_bookmarks"
+            | "viewport_screenshot_read_chunk"
+            | "project_prefab_list"
+            | "workspace_verify"
+            | "workspace_list_files"
+    );
+
+    let destructive = !read_only
+        && (name.contains("delete")
+            || name.contains("remove")
+            || name.contains("clear")
+            || name.contains("prune")
+            || name.contains("reset")
+            || name.contains("restore")
+            || name.contains("overwrite")
+            || name.contains("replace")
+            || name.contains("move_file")
+            || name.contains("boolean")
+            || name.contains("decimate")
+            || name.contains("fracture")
+            || name.contains("join")
+            || name == "project_new"
+            || name == "project_open"
+            || name == "project_close"
+            || name == "project_convert_legacy");
+
+    let idempotent = read_only
+        || name.contains("_set_")
+        || name.starts_with("camera_")
+            && !matches!(name, "camera_orbit" | "camera_pan" | "camera_zoom")
+        || matches!(
+            name,
+            "mesh_project_uvs"
+                | "mesh_unwrap_auto"
+                | "mesh_normalize_texel_density"
+                | "mesh_recalculate_normals"
+                | "mesh_clear_texture"
+                | "mesh_clear_vertex_weights"
+                | "mesh_morph_clear"
+                | "viewport_set_shading"
+                | "viewport_set_grid"
+                | "viewport_set_sky"
+                | "viewport_set_preview"
+                | "viewport_set_view_renderer"
+                | "character_apply_anatomical_limits"
+                | "character_clamp_floor"
+                | "workspace_mkdir"
+        );
+
+    serde_json::json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": false
+    })
+}
+
+/// Ensures every tool definition carries all four boolean MCP `annotations` hints.
+fn enrich_tool_annotations(tools: &mut [Value]) {
+    for tool in tools {
+        let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if let Some(obj) = tool.as_object_mut() {
+            obj.entry("annotations".to_string())
+                .or_insert_with(|| tool_annotations_for_name(&name));
+        }
+    }
+}
+
 /// Returns all 301 flat legacy tool schemas (retained internally for backward-compatibility
 /// validation and parity testing).
 pub fn legacy_tool_definitions() -> Vec<Value> {
@@ -213,16 +341,18 @@ pub fn legacy_tool_definitions() -> Vec<Value> {
     tools.extend(project::project_tools());
     enrich_node_name_schemas(&mut tools);
     enrich_workspace_id_schemas(&mut tools);
+    enrich_tool_annotations(&mut tools);
     tools
 }
 
 /// Single source of truth for public tool schemas shared by both Direct AI and MCP `tools/list`.
-/// Exposes the 17 action-dispatched domain tools while all 299 legacy tool names remain
+/// Exposes the 17 action-dispatched domain tools while all 301 legacy tool names remain
 /// transparently callable via `tools/call`, `tessel_change`, and `scene_batch`.
 pub fn tool_definitions() -> Vec<Value> {
     let mut tools = grouped::grouped_tool_definitions();
     enrich_node_name_schemas(&mut tools);
     enrich_workspace_id_schemas(&mut tools);
+    enrich_tool_annotations(&mut tools);
     tools
 }
 
@@ -4147,6 +4277,40 @@ mod tests {
             grouped_bytes * 10 < legacy_bytes,
             "expected Layer-1 grouped payload ({grouped_bytes} B) to be >90% smaller than legacy ({legacy_bytes} B)"
         );
+
+        // Verify MCP tool annotation completeness across all 17 grouped tools and all 301 legacy tools.
+        for (label, list) in [("grouped", &grouped), ("legacy", &legacy)] {
+            for def in list {
+                let name = def["name"].as_str().expect("tool name");
+                let ann = def
+                    .get("annotations")
+                    .and_then(|v| v.as_object())
+                    .unwrap_or_else(|| panic!("{label} tool '{name}' missing annotations object"));
+                for hint in [
+                    "readOnlyHint",
+                    "destructiveHint",
+                    "idempotentHint",
+                    "openWorldHint",
+                ] {
+                    assert!(
+                        ann.get(hint).and_then(|v| v.as_bool()).is_some(),
+                        "{label} tool '{name}' missing boolean annotation '{hint}'"
+                    );
+                }
+                assert_eq!(
+                    ann["openWorldHint"],
+                    serde_json::json!(false),
+                    "{label} tool '{name}' operates locally and must set openWorldHint=false"
+                );
+                if ann["readOnlyHint"] == serde_json::json!(true) {
+                    assert_eq!(
+                        ann["destructiveHint"],
+                        serde_json::json!(false),
+                        "read-only tool '{name}' must have destructiveHint=false"
+                    );
+                }
+            }
+        }
 
         // GS5 Layer-2 lossless parity gate across ALL 301 dispatch entries:
         // 0 missing keys, 0 JSON type conflicts, 0 missing enum values.
