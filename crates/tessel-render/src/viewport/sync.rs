@@ -203,12 +203,13 @@ impl ViewportRenderer {
         self.sync_auxiliary_scene_passes(device, queue, scene);
 
         let is_pixel_mode = scene.active_mode == AppMode::Pixel && !scene.view_renderer.active;
-        let requested_msaa =
-            if is_pixel_mode || draft_mode || scene.studio_render_config.structural_clay_only {
-                1
-            } else {
-                scene.npr_look.msaa_samples
-            };
+        let effective_structural_clay =
+            scene.studio_render_config.structural_clay_only && !scene.view_renderer.active;
+        let requested_msaa = if is_pixel_mode || draft_mode || effective_structural_clay {
+            1
+        } else {
+            scene.npr_look.msaa_samples
+        };
         let msaa_changed = if is_pixel_mode {
             false
         } else {

@@ -734,9 +734,15 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         .map(|e| e.type_file)
         .unwrap_or_else(|| scene.active_type_file());
     let active_mode_label = scene.active_mode.label_for_tier(Some(active_tf));
+    let workspace_kind = if scene.is_studio_workspace() {
+        "tesselstudio"
+    } else {
+        "tessel"
+    };
 
     if opts.summary_only {
         let mut out = json!({
+            "workspace_kind": workspace_kind,
             "active_mode": active_mode_label,
             "type_file": active_tf.as_str(),
             "max_triangles_per_mesh": active_tf.max_triangles_per_mesh(),
@@ -783,6 +789,7 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         .unwrap_or_default();
 
     let mut out = json!({
+        "workspace_kind": workspace_kind,
         "active_mode": active_mode_label,
         "type_file": active_tf.as_str(),
         "max_triangles_per_mesh": active_tf.max_triangles_per_mesh(),

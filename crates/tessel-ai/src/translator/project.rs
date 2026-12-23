@@ -182,6 +182,8 @@ pub(super) fn execute(
                 *scene = fresh;
                 *history = HistoryStack::new();
                 history.record_diff_snapshot(scene);
+                let resolved_type_file =
+                    created_type_file.unwrap_or_else(|| scene.active_type_file());
                 let primary_group_path = child_group_path
                     .as_ref()
                     .or(main_group_path.as_ref())
@@ -190,11 +192,11 @@ pub(super) fn execute(
                     "ok": true,
                     "workspace_kind": "tesselstudio",
                     "active_mode": scene.active_mode_label(),
-                    "type_file": created_type_file.map(|t| t.as_str()),
+                    "type_file": resolved_type_file.as_str(),
                     "group_path": primary_group_path,
                     "main_group_path": main_group_path.as_ref().map(|g| g.as_str()),
                     "child_group_path": child_group_path.as_ref().map(|g| g.as_str()),
-                    "max_triangles_per_mesh": created_type_file.map(|t| t.max_triangles_per_mesh()),
+                    "max_triangles_per_mesh": resolved_type_file.max_triangles_per_mesh(),
                     "node_count": scene.nodes.len()
                 }))
             }

@@ -123,7 +123,8 @@ impl ViewportRenderer {
         light_azimuth: f32,
         light_elevation: f32,
     ) {
-        let structural_clay_only = scene.studio_render_config.structural_clay_only;
+        let structural_clay_only =
+            scene.studio_render_config.structural_clay_only && !scene.view_renderer.active;
         let is_pixel_2d_mode = scene.active_mode == AppMode::Pixel && !scene.view_renderer.active;
         let camera_hash = if is_pixel_2d_mode {
             hash_camera_2d(camera_2d, pixels_per_point)
@@ -310,7 +311,8 @@ impl ViewportRenderer {
             self.reference_plane_pass.update_camera(queue, &uniform);
         }
 
-        let structural_clay_only = scene.studio_render_config.structural_clay_only;
+        let structural_clay_only =
+            scene.studio_render_config.structural_clay_only && !scene.view_renderer.active;
         let composite_shading_mode = if structural_clay_only {
             ViewportShadingMode::Pbr
         } else {

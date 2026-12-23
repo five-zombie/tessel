@@ -7569,6 +7569,7 @@ fn phase_d1b_array_linear_radial_and_scene_scatter_mcp_roundtrip_and_undo() {
     assert!(!scene.mesh_instances.contains_key(&NodeId(pillar_id)));
 
     // 3. scene_scatter in disc & along curve with min_spacing, random_rotation, scale_jitter + Undo
+    let template_tr_before = scene.nodes[&NodeId(pillar_id)].transform;
     let scat_disc = execute_tool_call(
         "scene_scatter",
         &json!({
@@ -7589,7 +7590,13 @@ fn phase_d1b_array_linear_radial_and_scene_scatter_mcp_roundtrip_and_undo() {
     .unwrap();
     assert_eq!(scat_disc["ok"], json!(true));
     assert_eq!(scat_disc["placed_count"], json!(10));
-    assert_eq!(scene.mesh_instances[&NodeId(pillar_id)].len(), 9);
+    assert_eq!(scat_disc["keep_template_transform"], json!(true));
+    assert_eq!(scene.mesh_instances[&NodeId(pillar_id)].len(), 10);
+    assert_eq!(
+        scene.nodes[&NodeId(pillar_id)].transform,
+        template_tr_before,
+        "scatter instances mode must preserve source template node transform by default (#15)"
+    );
     history.undo(&mut scene).unwrap();
 
     let scat_curve = execute_tool_call(
@@ -13233,6 +13240,236 @@ fn issue_35_thin_walled_material_and_palette_roundtrip() {
             .unwrap()
             .thin_walled
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue15_tesselstudio_mcp_parity_and_geometry_regression() {
+    let dir = std::env::temp_dir().join("tessel_issue15_regression");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. project(action="new", workspace_kind="tesselstudio") resolves type_file & max_triangles_per_mesh,
+    //    and scene_node(action="inspect") + scene_summary_json include workspace_kind="tesselstudio".
+    let new_res = execute_tool_call(
+        "project",
+        &json!({ "action": "new", "workspace_kind": "tesselstudio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("project new tesselstudio");
+    assert_eq!(new_res["workspace_kind"], json!("tesselstudio"));
+    assert_eq!(new_res["type_file"], json!("low-poly"));
+    assert_eq!(new_res["max_triangles_per_mesh"], json!(10_000));
+    assert!(scene.studio_render_config.structural_clay_only);
+
+    let inspect_full = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "inspect" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("scene_node inspect full");
+    assert_eq!(
+        inspect_full["scene"]["workspace_kind"],
+        json!("tesselstudio")
+    );
+    assert_eq!(inspect_full["scene"]["type_file"], json!("low-poly"));
+    assert_eq!(
+        inspect_full["scene"]["max_triangles_per_mesh"],
+        json!(10_000)
+    );
+
+    let inspect_summary = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "inspect", "summary_only": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("scene_node inspect summary_only");
+    assert_eq!(
+        inspect_summary["scene"]["workspace_kind"],
+        json!("tesselstudio")
+    );
+    assert_eq!(
+        crate::translator::scene_summary_json(&scene)["workspace_kind"],
+        json!("tesselstudio")
+    );
+
+    // 2. MCP toggle for studio_render_config.structural_clay_only via viewport(set_shading_mode) & undo,
+    //    plus viewport(set_view_renderer) reporting effective_structural_clay=false when active=true.
+    let clay_off = execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_shading_mode", "structural_clay_only": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("toggle structural_clay_only off");
+    assert_eq!(clay_off["structural_clay_only"], json!(false));
+    assert!(!scene.studio_render_config.structural_clay_only);
+    history.undo(&mut scene).unwrap();
+    assert!(scene.studio_render_config.structural_clay_only);
+
+    let vr_on = execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("enable view renderer");
+    assert_eq!(vr_on["active"], json!(true));
+    assert_eq!(vr_on["effective_structural_clay"], json!(false));
+    let vr_off = execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": false, "structural_clay_only": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("disable view renderer and clay");
+    assert_eq!(vr_off["active"], json!(false));
+    assert_eq!(vr_off["structural_clay_only"], json!(false));
+    assert!(!scene.studio_render_config.structural_clay_only);
+
+    // 3. Create a studio group and test thin beveled_cube slab, scatter template preservation, and blondel_stairs docs.
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "create_studio_group",
+            "main_group_name": "courtyard",
+            "child_group_name": "props",
+            "type_file": "low-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create courtyard/props group");
+
+    let slab = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "surface_deform",
+            "kind": "beveled_cube",
+            "name": "Gravel_Zen_Bed",
+            "group_path": "group-scenes/courtyard/props",
+            "half_extents": [3.18, 0.025, 3.18],
+            "bevel_radius": 0.02,
+            "edge_segments": 2
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create thin beveled_cube slab");
+    let slab_tris = slab["triangles"].as_u64().unwrap();
+    assert!(
+        slab_tris < 1500,
+        "thin beveled_cube slab should be < 1500 tris, got {slab_tris}"
+    );
+
+    // 4. scene_spatial(action="scatter", mode="instances") preserves template transform by default,
+    //    and allows keep_template_transform=false opt-in.
+    let petal = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "primitive",
+            "primitive": "cube",
+            "name": "Sakura_Petal_Tmpl",
+            "group_path": "group-scenes/courtyard/props",
+            "position": [1.6, 0.055, 0.35],
+            "size": [0.1, 0.02, 0.1]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create petal template");
+    let petal_id = NodeId(petal["node_id"].as_u64().unwrap());
+    let authored_pos = scene.nodes[&petal_id].transform.translation;
+
+    let scat_keep = execute_tool_call(
+        "scene_spatial",
+        &json!({
+            "action": "scatter",
+            "node_id": petal_id.0,
+            "count": 8,
+            "center": [0.0, 2.0, 0.0],
+            "radius": 2.0,
+            "mode": "instances",
+            "seed": 11
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("scatter instances keeping template");
+    assert_eq!(scat_keep["keep_template_transform"], json!(true));
+    assert_eq!(scat_keep["extra_instances"], json!(8));
+    assert!(
+        (scene.nodes[&petal_id].transform.translation - authored_pos).length() < 1e-5,
+        "template node transform must remain unchanged when keep_template_transform defaults to true"
+    );
+
+    let scat_move = execute_tool_call(
+        "scene_spatial",
+        &json!({
+            "action": "scatter",
+            "node_id": petal_id.0,
+            "count": 8,
+            "center": [0.0, 2.0, 0.0],
+            "radius": 2.0,
+            "mode": "instances",
+            "keep_template_transform": false,
+            "seed": 11
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("scatter instances opting into moving template");
+    assert_eq!(scat_move["keep_template_transform"], json!(false));
+    assert_eq!(scat_move["extra_instances"], json!(7));
+
+    // 5. blondel_stairs schema explicitly documents ascent direction & origin, and response reports orientation.
+    let desc = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "describe", "target_action": "blondel_stairs" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("describe blondel_stairs");
+    let desc_text = desc.to_string();
+    assert!(
+        desc_text.contains("+Z") && desc_text.contains("-Z") && desc_text.contains("origin"),
+        "blondel_stairs schema description must document ascent direction and origin: {desc_text}"
+    );
+    let stairs = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "blondel_stairs",
+            "name": "Garden_Stairs",
+            "group_path": "group-scenes/courtyard/props",
+            "total_rise_m": 1.02,
+            "width_m": 1.2
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create blondel_stairs");
+    assert_eq!(stairs["orientation"]["ascent_axis"], json!("+Z"));
+    assert_eq!(stairs["orientation"]["entry_facing"], json!("-Z"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

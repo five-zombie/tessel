@@ -4,7 +4,7 @@ pub(super) fn project_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "viewport_set_shading_mode",
-            "description": "Switch 3D viewport & screenshot shading preview mode ('pbr', 'npr_sumie', 'silhouette_check', 'luminance_value_check') and/or toggle lightweight Draft/Solid modeling mode (bypasses 4x MSAA, 2048px shadow map, glass refraction, fog, and bloom). Provide 'mode' and/or 'draft_mode'.",
+            "description": "Switch 3D viewport & screenshot shading preview mode ('pbr', 'npr_sumie', 'silhouette_check', 'luminance_value_check'), toggle lightweight Draft/Solid modeling mode, and/or toggle TesselStudio 'structural_clay_only' white-clay proxy override. Provide 'mode', 'draft_mode', and/or 'structural_clay_only'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -15,6 +15,10 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "draft_mode": {
                         "type": "boolean",
                         "description": "Toggle 3D Draft/Solid mode to bypass heavy HDR/bloom/glass/shadow/MSAA passes during modeling"
+                    },
+                    "structural_clay_only": {
+                        "type": "boolean",
+                        "description": "Toggle studio_render_config.structural_clay_only (true = matte clay assembly proxy, false = full PBR/Voxel materials & lights)"
                     }
                 }
             }
@@ -39,7 +43,7 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "viewport_set_view_renderer",
-            "description": "Enable or disable strict read-only View Renderer walkthrough mode (renders Poly + Voxel + Pixel together and blocks all scene/geometry/transform mutations until disabled) and/or select the active walkthrough helper ('camera_walk_noclip' or 'spawn_character_helper').",
+            "description": "Enable or disable strict read-only View Renderer walkthrough mode (renders full PBR/Voxel/Pixel materials bypassing white structural clay and blocks all scene/geometry/transform mutations until disabled), select the active walkthrough helper ('camera_walk_noclip' or 'spawn_character_helper'), and/or update 'structural_clay_only'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -51,6 +55,10 @@ pub(super) fn project_tools() -> Vec<Value> {
                         "type": "string",
                         "enum": ["camera_walk_noclip", "spawn_character_helper"],
                         "description": "Walkthrough helper active during View Renderer mode ('camera_walk_noclip' free-cam noclip or 'spawn_character_helper' grounded physics capsule)"
+                    },
+                    "structural_clay_only": {
+                        "type": "boolean",
+                        "description": "Optional override for studio_render_config.structural_clay_only (when active=true, View Renderer automatically renders full PBR/Voxel materials regardless of structural_clay_only)"
                     }
                 }
             }

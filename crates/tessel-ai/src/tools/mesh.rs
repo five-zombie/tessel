@@ -1762,7 +1762,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_create_blondel_stairs",
-            "description": "Generate an ergonomic watertight staircase complying with Blondel's Law (2R + T ≈ 0.63m) and synchronized with View Renderer character step-up height (Phase M6).",
+            "description": "Generate an ergonomic watertight staircase complying with Blondel's Law (2R + T ≈ 0.63m) and synchronized with View Renderer character step-up height (Phase M6). Local origin [0, 0, 0] is the bottom-front center of step 1 (risers face -Z); steps ascend along +Z (run = total_run_m) and +Y (rise = total_rise_m), centered on X in [-width_m/2, +width_m/2], with a vertical back wall at z = total_run_m facing +Z.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

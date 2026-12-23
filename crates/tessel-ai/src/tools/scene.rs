@@ -936,6 +936,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "surface_node_id": { "type": "integer", "minimum": 1, "description": "Optional target surface node ID when snap_to_surface is true" },
                     "align_to_normal": { "type": "boolean", "description": "Tilt each copy's +Y axis to match the snapped surface normal (default false)" },
                     "mode": { "type": "string", "enum": ["instances", "nodes"], "description": "Placement mode: 'instances' (default for PolyMesh, 1 GPU draw call via mesh_instances) or 'nodes' (individual duplicated nodes)" },
+                    "keep_template_transform": { "type": "boolean", "description": "In 'instances' mode, preserve the source template node's authored transform and store all scattered placements in mesh_instances (default true); set false to relocate the source node to scattered placement 0" },
                     "name_prefix": { "type": "string", "description": "Optional name prefix for created nodes in 'nodes' mode" }
                 },
                 "required": ["count"]

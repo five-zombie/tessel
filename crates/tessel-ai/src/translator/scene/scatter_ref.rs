@@ -280,31 +280,47 @@ pub(super) fn execute(
 
             let placed_count = local_transforms.len();
             if mode == "instances" {
-                let base_tr = local_transforms[0];
+                let keep_template_transform =
+                    parse_opt_bool_default(args, "keep_template_transform", true)?;
+                let (base_tr, inst_transforms, inst_tints, mutate_source) =
+                    if keep_template_transform {
+                        (
+                            source_node.transform,
+                            &local_transforms[..],
+                            &scatter.color_tints[..],
+                            false,
+                        )
+                    } else {
+                        (
+                            local_transforms[0],
+                            &local_transforms[1..],
+                            scatter.color_tints.get(1..).unwrap_or(&[]),
+                            true,
+                        )
+                    };
                 let base_mat = glam::Mat4::from_scale_rotation_translation(
                     base_tr.scale,
                     tessel_core::safe_quat_normalize(base_tr.rotation),
                     base_tr.translation,
                 );
-                let rel_instances = tessel_core::compute_relative_instance_transforms(
-                    base_mat,
-                    &local_transforms[1..],
-                )?;
+                let rel_instances =
+                    tessel_core::compute_relative_instance_transforms(base_mat, inst_transforms)?;
                 let extra = rel_instances.len();
-                let mut tx_cmds = vec![
-                    Command::SetNodeTransform {
+                let mut tx_cmds = Vec::with_capacity(3);
+                if mutate_source {
+                    tx_cmds.push(Command::SetNodeTransform {
                         node_id,
                         transform: base_tr,
-                    },
-                    Command::SetMeshInstances {
-                        node_id,
-                        transforms: rel_instances,
-                    },
-                ];
-                if color_tint_jitter > 1e-4 && scatter.color_tints.len() > 1 {
+                    });
+                }
+                tx_cmds.push(Command::SetMeshInstances {
+                    node_id,
+                    transforms: rel_instances,
+                });
+                if color_tint_jitter > 1e-4 && !inst_tints.is_empty() {
                     tx_cmds.push(Command::SetMeshInstanceTints {
                         node_id,
-                        tints: scatter.color_tints[1..].to_vec(),
+                        tints: inst_tints.to_vec(),
                     });
                 }
                 history.execute(scene, Command::Transaction(tx_cmds))?;
@@ -312,6 +328,7 @@ pub(super) fn execute(
                     "ok": true,
                     "node_id": node_id.0,
                     "mode": "instances",
+                    "keep_template_transform": keep_template_transform,
                     "requested_count": scatter.requested_count,
                     "placed_count": placed_count,
                     "extra_instances": extra,

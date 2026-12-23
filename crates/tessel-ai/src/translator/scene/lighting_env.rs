@@ -668,27 +668,35 @@ pub(super) fn execute(
                     ));
                 }
             };
-            if mode_opt.is_none() && draft_opt.is_none() {
+            let clay_opt = parse_opt_bool_opt(args, "structural_clay_only")?;
+            if mode_opt.is_none() && draft_opt.is_none() && clay_opt.is_none() {
                 return Err(AiError::InvalidArguments(
-                    "provide 'mode' and/or 'draft_mode'".into(),
+                    "provide 'mode', 'draft_mode', and/or 'structural_clay_only'".into(),
                 ));
             }
-            let mut cmds = Vec::with_capacity(2);
+            let mut cmds = Vec::with_capacity(3);
             if let Some(m) = mode_opt {
                 cmds.push(Command::SetShadingMode(m));
             }
             if let Some(d) = draft_opt {
                 cmds.push(Command::SetDraftMode(d));
             }
+            if let Some(clay) = clay_opt {
+                let mut cfg = scene.studio_render_config;
+                cfg.structural_clay_only = clay;
+                cmds.push(Command::SetStudioRenderConfig(cfg));
+            }
             execute_commands(history, scene, cmds)?;
             Ok(json!({
                 "ok": true,
                 "shading_mode": scene.shading_mode,
-                "draft_mode": scene.draft_mode
+                "draft_mode": scene.draft_mode,
+                "structural_clay_only": scene.studio_render_config.structural_clay_only
             }))
         }
         "viewport_set_view_renderer" => {
             let active_opt = parse_opt_bool_opt(args, "active")?;
+            let clay_opt = parse_opt_bool_opt(args, "structural_clay_only")?;
             let helper_opt = match args.get("helper") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(raw)) => match raw.as_str() {
@@ -708,24 +716,52 @@ pub(super) fn execute(
                     ));
                 }
             };
-            if active_opt.is_none() && helper_opt.is_none() {
+            if active_opt.is_none() && helper_opt.is_none() && clay_opt.is_none() {
                 return Err(AiError::InvalidArguments(
-                    "provide 'active' (boolean) and/or 'helper' ('camera_walk_noclip' | 'spawn_character_helper')".into(),
+                    "provide 'active' (boolean), 'helper' ('camera_walk_noclip' | 'spawn_character_helper'), and/or 'structural_clay_only' (boolean)".into(),
                 ));
             }
             let next_active = active_opt.unwrap_or(scene.view_renderer.active);
-            history.execute(
-                scene,
-                Command::SetViewRenderer {
+            let mut cmds = Vec::with_capacity(3);
+            if let Some(clay) = clay_opt {
+                let mut cfg = scene.studio_render_config;
+                cfg.structural_clay_only = clay;
+                if scene.view_renderer.active {
+                    cmds.push(Command::SetViewRenderer {
+                        active: false,
+                        helper: None,
+                    });
+                    cmds.push(Command::SetStudioRenderConfig(cfg));
+                    if next_active || helper_opt.is_some() {
+                        cmds.push(Command::SetViewRenderer {
+                            active: next_active,
+                            helper: helper_opt,
+                        });
+                    }
+                } else {
+                    cmds.push(Command::SetStudioRenderConfig(cfg));
+                    if active_opt.is_some() || helper_opt.is_some() {
+                        cmds.push(Command::SetViewRenderer {
+                            active: next_active,
+                            helper: helper_opt,
+                        });
+                    }
+                }
+            } else {
+                cmds.push(Command::SetViewRenderer {
                     active: next_active,
                     helper: helper_opt,
-                },
-            )?;
+                });
+            }
+            execute_commands(history, scene, cmds)?;
             Ok(json!({
                 "ok": true,
                 "active": scene.view_renderer.active,
                 "read_only": scene.view_renderer.is_read_only(),
-                "active_helper": scene.view_renderer.active_helper
+                "active_helper": scene.view_renderer.active_helper,
+                "structural_clay_only": scene.studio_render_config.structural_clay_only,
+                "effective_structural_clay": scene.studio_render_config.structural_clay_only
+                    && !scene.view_renderer.active
             }))
         }
         "scene_set_lookdev" => {

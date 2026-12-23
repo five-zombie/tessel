@@ -477,7 +477,14 @@ pub(super) fn execute_create_blondel_stairs(
         "name": name,
         "vertices": vertices,
         "triangles": triangles,
-        "spec": spec
+        "spec": spec,
+        "orientation": {
+            "origin": "bottom_front_center",
+            "ascent_axis": "+Z",
+            "rise_axis": "+Y",
+            "entry_facing": "-Z",
+            "back_wall_facing": "+Z"
+        }
     }))
 }
 

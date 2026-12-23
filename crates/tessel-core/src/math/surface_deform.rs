@@ -134,6 +134,10 @@ pub const fn beveled_cube_triangle_count(edge_segments: u32) -> usize {
     12 + 24 * s + 8 * s * s
 }
 
+/// Maximum per-axis planar subdivision cap when two or more axes of a beveled cube are
+/// simultaneously wide (thin flat plates/slabs), preventing `O(N²)` cap explosion (`#15`).
+const MAX_BEVELED_CUBE_PLANAR_AXIS_SUBDIVS: u32 = 24;
+
 /// Computes per-axis flat-face subdivisions `(nx, ny, nz)` for [`generate_beveled_cube_mesh`].
 fn beveled_cube_axis_subdivs(
     half_extents: Vec3,
@@ -146,6 +150,9 @@ fn beveled_cube_axis_subdivs(
     let span_x = 2.0 * core.x;
     let span_y = 2.0 * core.y;
     let span_z = 2.0 * core.z;
+    // Topology sliver threshold (`quality = area / perim^2 < 1e-3`) triggers around ~124:1 aspect
+    // ratio on right triangles. Subdividing past 80:1 toward ~72:1 keeps all quads comfortably
+    // sliver-free while avoiding excessive tessellation on thin wide plates (`#15`, `#7`).
     let axis_subdivs = |span: f32, other_a: f32, other_b: f32| -> u32 {
         let mut min_perp = bevel_strip_w;
         if other_a > MATH_EPSILON {
@@ -154,17 +161,22 @@ fn beveled_cube_axis_subdivs(
         if other_b > MATH_EPSILON {
             min_perp = min_perp.min(other_b);
         }
-        if span > min_perp * 16.0 {
-            ((span / (min_perp * 14.0)).ceil() as u32).clamp(1, 128)
+        if span > min_perp * 80.0 {
+            ((span / (min_perp * 72.0)).ceil() as u32).clamp(1, 128)
         } else {
             1
         }
     };
-    (
-        axis_subdivs(span_x, span_y, span_z),
-        axis_subdivs(span_y, span_x, span_z),
-        axis_subdivs(span_z, span_x, span_y),
-    )
+    let mut nx = axis_subdivs(span_x, span_y, span_z);
+    let mut ny = axis_subdivs(span_y, span_x, span_z);
+    let mut nz = axis_subdivs(span_z, span_x, span_y);
+    let multi_axis_count = usize::from(nx > 1) + usize::from(ny > 1) + usize::from(nz > 1);
+    if multi_axis_count >= 2 {
+        nx = nx.min(MAX_BEVELED_CUBE_PLANAR_AXIS_SUBDIVS);
+        ny = ny.min(MAX_BEVELED_CUBE_PLANAR_AXIS_SUBDIVS);
+        nz = nz.min(MAX_BEVELED_CUBE_PLANAR_AXIS_SUBDIVS);
+    }
+    (nx, ny, nz)
 }
 
 /// Exact triangle count produced by [`generate_beveled_cube_mesh`] for `params`, including
@@ -953,5 +965,29 @@ mod te09_tests {
             ..BeveledCubeParams::default()
         };
         assert_eq!(beveled_cube_triangle_count_for_params(&zero_bevel), 12);
+    }
+
+    #[test]
+    fn issue15_beveled_cube_thin_flat_plate_caps_subdivision_and_stays_clean() {
+        let slab = BeveledCubeParams {
+            center: Vec3::ZERO,
+            half_extents: Vec3::new(3.18, 0.025, 3.18),
+            bevel_radius: 0.02,
+            profile_k: 2.0,
+            edge_segments: 2,
+            ..BeveledCubeParams::default()
+        };
+        let expected = beveled_cube_triangle_count_for_params(&slab);
+        let mesh = generate_beveled_cube_mesh(&slab).unwrap();
+        assert_eq!(mesh.triangle_count(), expected);
+        assert!(
+            mesh.triangle_count() < 1500,
+            "thin wide beveled_cube slab must not over-subdivide to 10k+ tris (got {})",
+            mesh.triangle_count()
+        );
+        let topo = crate::mesh::validate_mesh_topology(&mesh);
+        assert_eq!(topo.sliver_triangles, 0, "expected 0 slivers: {topo:?}");
+        assert_eq!(topo.non_manifold_edges, 0, "expected manifold: {topo:?}");
+        assert!(topo.is_clean, "slab topology must be clean: {topo:?}");
     }
 }

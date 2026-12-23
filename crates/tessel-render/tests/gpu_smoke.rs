@@ -2515,6 +2515,44 @@ fn smoke_mf4b_structural_clay_bypasses_textures_shadow_glass_bloom() {
         "structural clay mode must bypass the saturated bright-red texture (got {clay_center:?})"
     );
 
+    // Issue #15: Enabling View Renderer while structural_clay_only=true must automatically render
+    // full PBR/Voxel materials (not stay locked in white clay).
+    let renders_before_vr = viewport.viewport_render_count();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetViewRenderer {
+                active: true,
+                helper: None,
+            },
+        )
+        .unwrap();
+    let vr_rgba = render_capture(&mut viewport, &scene);
+    assert!(
+        viewport.viewport_render_count() > renders_before_vr,
+        "entering View Renderer while structural_clay_only=true must invalidate ViewportFrameCacheKey"
+    );
+    let vr_center = [
+        vr_rgba[center_off],
+        vr_rgba[center_off + 1],
+        vr_rgba[center_off + 2],
+    ];
+    assert!(
+        vr_center[0] > vr_center[1].saturating_add(60)
+            && vr_center[0] > vr_center[2].saturating_add(60),
+        "View Renderer must restore full PBR red albedo even when studio_render_config.structural_clay_only=true (got {vr_center:?})"
+    );
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetViewRenderer {
+                active: false,
+                helper: None,
+            },
+        )
+        .unwrap();
+    let _ = render_capture(&mut viewport, &scene);
+
     // Toggle Structural Clay Mode OFF via Command Bus -> PBR texture, glass refraction, shadow map active.
     let renders_before = viewport.viewport_render_count();
     history
