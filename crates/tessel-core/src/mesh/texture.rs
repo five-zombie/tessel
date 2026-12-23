@@ -666,9 +666,9 @@ pub fn box_atlas_uv(pos: Vec3, normal: Vec3, min: Vec3, max: Vec3) -> [f32; 2] {
             (0.0_f32, 1.0_f32, nx, nz) // -Y Bottom
         }
     } else if normal.z >= 0.0 {
-        (1.0_f32, 1.0_f32, nx, 1.0 - ny) // +Z Front
+        (1.0_f32, 1.0_f32, nx, ny) // +Z Front
     } else {
-        (2.0_f32, 1.0_f32, 1.0 - nx, 1.0 - ny) // -Z Back
+        (2.0_f32, 1.0_f32, 1.0 - nx, ny) // -Z Back
     };
 
     let pad = 0.03;

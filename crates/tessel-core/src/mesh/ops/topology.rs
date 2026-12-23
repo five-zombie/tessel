@@ -461,21 +461,46 @@ pub fn smooth_subdivide_mesh_with_limit(
         edge_pt_index.insert((a, b), idx);
     }
 
-    // 4. Emit 1 quad per corner of every original face
+    // 4. Emit 1 quad per corner of every original face, interpolating face-varying UVs
+    //    so existing UV islands and seams survive subdivision intact.
     let mut new_faces = Vec::with_capacity(num_faces * 4);
     for (fi, face) in mesh.faces.iter().enumerate() {
         let n = face.vertices.len();
         let f_idx = face_pt_offset + fi;
+        let face_uv = (face.uvs.len() == n).then(|| {
+            let mut sum = [0.0_f32, 0.0_f32];
+            for uv in &face.uvs {
+                sum[0] += uv[0];
+                sum[1] += uv[1];
+            }
+            let inv = 1.0 / n as f32;
+            [sum[0] * inv, sum[1] * inv]
+        });
         for i in 0..n {
             let v_curr = face.vertices[i];
             let v_next = face.vertices[(i + 1) % n];
             let v_prev = face.vertices[(i + n - 1) % n];
             let e_next = edge_pt_index[&canon(v_curr, v_next)];
             let e_prev = edge_pt_index[&canon(v_prev, v_curr)];
-            new_faces.push(Face::new(
-                vec![v_curr, e_next, f_idx, e_prev],
-                face.material,
-            ));
+            let mut child = Face::new(vec![v_curr, e_next, f_idx, e_prev], face.material);
+            if let Some(f_uv) = face_uv {
+                let uv_curr = face.uvs[i];
+                let uv_next = face.uvs[(i + 1) % n];
+                let uv_prev = face.uvs[(i + n - 1) % n];
+                child.uvs = vec![
+                    uv_curr,
+                    [
+                        (uv_curr[0] + uv_next[0]) * 0.5,
+                        (uv_curr[1] + uv_next[1]) * 0.5,
+                    ],
+                    f_uv,
+                    [
+                        (uv_prev[0] + uv_curr[0]) * 0.5,
+                        (uv_prev[1] + uv_curr[1]) * 0.5,
+                    ],
+                ];
+            }
+            new_faces.push(child);
         }
     }
 

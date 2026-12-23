@@ -953,3 +953,76 @@ fn issue_36_validate_topology_preflight_and_recalculate_normals_repair_broken_sh
         assert!((fc - center).dot((p1 - p0).cross(p2 - p0)) > 0.0);
     }
 }
+
+#[test]
+fn project_uvs_maintains_positive_uv_winding_on_box_spherical_cylindrical() {
+    use crate::math::analyze_mesh_uv_texel_density;
+    use crate::mesh::texture::UvProjection;
+
+    let mat = PaletteIndex::new(4).unwrap();
+    let cube = create_primitive(PrimitiveKind::Cube, 1.0, mat);
+    let r1 = smooth_subdivide_mesh(&cube).unwrap();
+    let quad_sphere = smooth_subdivide_mesh(&r1).unwrap();
+    assert_eq!(quad_sphere.faces.len(), 96);
+
+    for (mode, label) in [
+        (UvProjection::Box, "box"),
+        (UvProjection::CylindricalY, "cylindrical"),
+        (UvProjection::Spherical, "spherical"),
+    ] {
+        let projected = project_uvs(&quad_sphere, mode).unwrap();
+        let report = analyze_mesh_uv_texel_density(&projected, 512);
+        assert_eq!(
+            report.flipped_face_count, 0,
+            "{label} projection must not flip UV winding on outward faces (report: {report:?})"
+        );
+    }
+
+    // Verify PlanarX/PlanarY/PlanarZ produce positive UV winding on their matching front faces.
+    for (mode, axis, label) in [
+        (UvProjection::PlanarX, Vec3::X, "planar_x"),
+        (UvProjection::PlanarY, Vec3::Y, "planar_y"),
+        (UvProjection::PlanarZ, Vec3::Z, "planar_z"),
+    ] {
+        let projected = project_uvs(&cube, mode).unwrap();
+        let report = analyze_mesh_uv_texel_density(&projected, 512);
+        for (fi, face) in projected.faces.iter().enumerate() {
+            let p0 = projected.vertices[face.vertices[0]];
+            let p1 = projected.vertices[face.vertices[1]];
+            let p2 = projected.vertices[face.vertices[2]];
+            let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+            if n.dot(axis) > 0.9 {
+                assert!(
+                    !report.faces[fi].flipped,
+                    "{label} front face {fi} must not have flipped UV winding"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn smooth_subdivide_preserves_and_interpolates_face_uvs() {
+    use crate::math::analyze_mesh_uv_texel_density;
+    use crate::mesh::texture::UvProjection;
+
+    let mat = PaletteIndex::new(4).unwrap();
+    let cube = create_primitive(PrimitiveKind::Cube, 1.0, mat);
+    let unwrapped = project_uvs(&cube, UvProjection::Box).unwrap();
+    let before = analyze_mesh_uv_texel_density(&unwrapped, 512);
+    assert_eq!(before.out_of_bounds_face_count, 0);
+    assert_eq!(before.flipped_face_count, 0);
+
+    let r1 = smooth_subdivide_mesh(&unwrapped).unwrap();
+    let r2 = smooth_subdivide_mesh(&r1).unwrap();
+    assert_eq!(r2.faces.len(), 96);
+    assert!(r2.faces.iter().all(|f| f.uvs.len() == f.vertices.len()));
+
+    let after = analyze_mesh_uv_texel_density(&r2, 512);
+    assert_eq!(after.out_of_bounds_face_count, 0);
+    assert_eq!(after.flipped_face_count, 0);
+    assert!(
+        after.mean_texels_per_meter > 0.0,
+        "subdivided mesh must retain positive texel density"
+    );
+}

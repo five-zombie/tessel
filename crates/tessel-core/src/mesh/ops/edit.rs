@@ -828,26 +828,41 @@ pub fn project_uvs(mesh: &PolyMesh, mode: texture::UvProjection) -> Result<PolyM
                 ],
                 UvProjection::PlanarY => [
                     ((p.x - min_b.x) / ext.x).clamp(0.0, 1.0),
-                    ((p.z - min_b.z) / ext.z).clamp(0.0, 1.0),
+                    (1.0 - (p.z - min_b.z) / ext.z).clamp(0.0, 1.0),
                 ],
                 UvProjection::PlanarZ => [
                     ((p.x - min_b.x) / ext.x).clamp(0.0, 1.0),
-                    (1.0 - (p.y - min_b.y) / ext.y).clamp(0.0, 1.0),
+                    ((p.y - min_b.y) / ext.y).clamp(0.0, 1.0),
                 ],
                 UvProjection::CylindricalY => {
                     let rel = p - center;
                     let u = (rel.x.atan2(rel.z) / std::f32::consts::TAU + 0.5).clamp(0.0, 1.0);
-                    let v = (1.0 - (p.y - min_b.y) / ext.y).clamp(0.0, 1.0);
+                    let v = ((p.y - min_b.y) / ext.y).clamp(0.0, 1.0);
                     [u, v]
                 }
                 UvProjection::Spherical => {
                     let dir = (p - center).normalize_or_zero();
                     let u = (dir.x.atan2(dir.z) / std::f32::consts::TAU + 0.5).clamp(0.0, 1.0);
-                    let v = (dir.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI).clamp(0.0, 1.0);
+                    let v = (1.0 - dir.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI)
+                        .clamp(0.0, 1.0);
                     [u, v]
                 }
             };
             uvs.push(uv);
+        }
+        if matches!(mode, UvProjection::CylindricalY | UvProjection::Spherical) {
+            let (mut min_u, mut max_u) = (f32::INFINITY, f32::NEG_INFINITY);
+            for uv in &uvs {
+                min_u = min_u.min(uv[0]);
+                max_u = max_u.max(uv[0]);
+            }
+            if max_u - min_u > 0.5 {
+                for uv in &mut uvs {
+                    if uv[0] < 0.5 {
+                        uv[0] += 1.0;
+                    }
+                }
+            }
         }
         face.uvs = uvs;
     }
