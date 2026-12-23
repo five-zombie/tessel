@@ -306,6 +306,7 @@ pub(super) fn execute(
                 "emissive_intensity": mat.emissive_intensity,
                 "transmission": mat.transmission,
                 "ior": mat.ior,
+                "thin_walled": mat.thin_walled,
                 "double_sided": mat.double_sided,
                 "cast_shadow": mat.cast_shadow,
                 "receive_shadow": mat.receive_shadow,

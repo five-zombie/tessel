@@ -146,6 +146,7 @@ pub(super) fn hash_palette_transmission(palette: &Palette) -> u64 {
                 if entry.transmission > 0.0 || entry.fresnel_fade_power > 0.0 {
                     h = fnv1a_step(h, raw);
                     h = fnv1a_f32(h, entry.transmission);
+                    h = fnv1a_step(h, u8::from(entry.thin_walled));
                     h = fnv1a_f32(h, entry.fresnel_fade_power);
                 }
             }

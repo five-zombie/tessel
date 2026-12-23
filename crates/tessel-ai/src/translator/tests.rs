@@ -13129,3 +13129,110 @@ fn issue_29_texturing_layers_auto_uv_tiling_paint_diagnostics_and_inspect_clear(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue_35_thin_walled_material_and_palette_roundtrip() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join("tessel_issue_35_thin_walled_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let created = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Storefront_Pane", "kind": "cube", "size": [3.0, 2.5, 0.08] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let node_id = created["node_id"].as_u64().unwrap();
+
+    // Default thin_walled is false.
+    let before = execute_tool_call(
+        "mesh_inspect",
+        &json!({ "node_id": node_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(before["material"]["thin_walled"], json!(false));
+
+    // Set thin_walled=true via mesh_set_material.
+    let updated = execute_tool_call(
+        "mesh_set_material",
+        &json!({
+            "node_id": node_id,
+            "transmission": 0.88,
+            "ior": 1.52,
+            "roughness": 0.06,
+            "thin_walled": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(updated["thin_walled"], json!(true));
+    assert!(scene.lowpoly_meshes[&NodeId(node_id)].material.thin_walled);
+
+    let after = execute_tool_call(
+        "mesh_inspect",
+        &json!({ "node_id": node_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(after["material"]["thin_walled"], json!(true));
+
+    // Undo restores thin_walled=false.
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.lowpoly_meshes[&NodeId(node_id)].material.thin_walled);
+
+    // Palette thin_walled round-trip via palette_set_color and palette_set_material.
+    let pal_set = execute_tool_call(
+        "palette_set_color",
+        &json!({
+            "palette_index": 20,
+            "name": "ArchGlass",
+            "hex": "#181C20",
+            "transmission": 0.88,
+            "ior": 1.52,
+            "roughness": 0.06,
+            "thin_walled": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(pal_set["thin_walled"], json!(true));
+    assert!(
+        scene
+            .palette
+            .get(PaletteIndex::new(20).unwrap())
+            .unwrap()
+            .thin_walled
+    );
+
+    let pal_mat = execute_tool_call(
+        "palette_set_material",
+        &json!({ "palette_index": 20, "thin_walled": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(pal_mat["thin_walled"], json!(false));
+    assert!(
+        !scene
+            .palette
+            .get(PaletteIndex::new(20).unwrap())
+            .unwrap()
+            .thin_walled
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

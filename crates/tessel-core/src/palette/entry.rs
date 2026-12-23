@@ -36,6 +36,9 @@ pub struct PaletteEntry {
     /// Index of Refraction (`1.0..=2.5`, default `1.5`).
     #[serde(default = "default_ior")]
     pub ior: f32,
+    /// When `true`, renders transmissive glass as a thin architectural sheet (`#35`).
+    #[serde(default)]
+    pub thin_walled: bool,
     /// Wrap lighting / cheap subsurface scattering strength (`0.0..=1.0`, default `0.0`, `C2b`).
     #[serde(default)]
     pub wrap_sss_strength: f32,
@@ -72,6 +75,7 @@ impl PaletteEntry {
             emissive: 0.0,
             transmission: 0.0,
             ior: default_ior(),
+            thin_walled: false,
             wrap_sss_strength: 0.0,
             sss_tint: default_sss_tint(),
             fresnel_fade_power: 0.0,

@@ -11,6 +11,31 @@ var opaque_copy_tex: texture_2d<f32>;
 @group(3) @binding(1)
 var opaque_sampler: sampler;
 
+@group(3) @binding(2)
+var opaque_depth_tex: texture_2d<f32>;
+
+fn decode_depth_rgba8(packed: vec4<f32>) -> f32 {
+    let b = vec4<u32>(round(clamp(packed, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0));
+    let bits = b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u);
+    return select(bitcast<f32>(bits), 1.0, bits == 0u);
+}
+
+fn sample_min_opaque_depth(uv: vec2<f32>) -> f32 {
+    let dims_i = vec2<i32>(textureDimensions(opaque_depth_tex));
+    let max_coord = max(dims_i - vec2<i32>(1), vec2<i32>(0));
+    let fpos = uv * vec2<f32>(dims_i) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(fpos));
+    let p00 = clamp(base, vec2<i32>(0), max_coord);
+    let p10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_coord);
+    let p01 = clamp(base + vec2<i32>(0, 1), vec2<i32>(0), max_coord);
+    let p11 = clamp(base + vec2<i32>(1, 1), vec2<i32>(0), max_coord);
+    let d00 = decode_depth_rgba8(textureLoad(opaque_depth_tex, p00, 0));
+    let d10 = decode_depth_rgba8(textureLoad(opaque_depth_tex, p10, 0));
+    let d01 = decode_depth_rgba8(textureLoad(opaque_depth_tex, p01, 0));
+    let d11 = decode_depth_rgba8(textureLoad(opaque_depth_tex, p11, 0));
+    return min(min(d00, d10), min(d01, d11));
+}
+
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal_ao: vec4<f32>,
@@ -181,7 +206,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         use_lut,
     ) + dissolve_burn_emissive;
     let transmission = clamp(select(material.hdr_flags.z, lut0.a, use_lut), 0.0, 1.0);
-    let ior = clamp(select(material.hdr_flags.w, lut1.r, use_lut), 1.0, 2.5);
+    let lut_ior_raw = lut1.r;
+    let ior = clamp(select(material.hdr_flags.w, abs(lut_ior_raw), use_lut), 1.0, 2.5);
+    let thin_walled = select(material.billboard_params.z > 0.5, lut_ior_raw < 0.0, use_lut);
 
     let view_vec = camera.camera_pos.xyz - in.world_pos;
     let cam_dist = length(view_vec);
@@ -193,6 +220,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let lm_rgb = textureSampleGrad(lightmap_tex, surface_sampler, in.surface_uv, dpdx_surf, dpdy_surf).rgb * max(material.lightmap_params.y, 0.0);
 
     var lit: vec3<f32>;
+    var thin_alpha_scale = 1.0;
     if (material.emissive.w > 0.5) {
         let unlit_base = select(base_color, base_color * lm_rgb, has_lightmap);
         lit = unlit_base + emissive_rgb;
@@ -253,19 +281,52 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         );
         let cam_up = normalize(cross(view_dir, cam_right));
 
+        let glass_depth = in.clip_pos.z;
+        let depth_bias = 2e-4;
         let dims = vec2<f32>(textureDimensions(opaque_copy_tex));
-        let screen_uv = in.clip_pos.xy / max(dims, vec2<f32>(1.0));
+        let screen_uv = clamp(in.clip_pos.xy / max(dims, vec2<f32>(1.0)), vec2<f32>(0.001), vec2<f32>(0.999));
         let dist_atten = 1.0 / max(cam_dist * 0.25, 1.0);
-        let refract_scale = clamp((ior - 1.0) * 0.045 * transmission * dist_atten, 0.0, 0.08);
+        let refract_scale = select(
+            clamp((ior - 1.0) * 0.045 * transmission * dist_atten, 0.0, 0.08),
+            0.0,
+            thin_walled,
+        );
         let refract_offset = vec2<f32>(dot(n, cam_right), -dot(n, cam_up)) * refract_scale;
-        let refract_uv = clamp(screen_uv + refract_offset, vec2<f32>(0.001), vec2<f32>(0.999));
-        let bg_hdr = max(textureSampleLevel(opaque_copy_tex, opaque_sampler, refract_uv, 0.0).rgb, vec3<f32>(0.0));
+        let candidate_uv = clamp(screen_uv + refract_offset, vec2<f32>(0.001), vec2<f32>(0.999));
+        let candidate_depth = sample_min_opaque_depth(candidate_uv);
+        let refract_occluded = !thin_walled && (candidate_depth < (glass_depth - depth_bias));
+        let sample_uv = select(candidate_uv, screen_uv, refract_occluded);
+        var bg_hdr = max(textureSampleLevel(opaque_copy_tex, opaque_sampler, sample_uv, 0.0).rgb, vec3<f32>(0.0));
 
-        // Schlick Fresnel reflection from dielectric IOR
+        // Depth-rejected frosted background diffusion for rough volumetric glass (never bleeds foreground occluders).
+        if (!thin_walled && roughness > 0.12 && transmission > 0.05) {
+            let blur_px = clamp((roughness - 0.12) * 10.0, 0.0, 6.0);
+            let texel = blur_px / max(dims, vec2<f32>(1.0));
+            var accum = bg_hdr * 2.0;
+            var w_sum = 2.0;
+            var tap_offsets = array<vec2<f32>, 4>(
+                vec2<f32>(texel.x, 0.0),
+                vec2<f32>(-texel.x, 0.0),
+                vec2<f32>(0.0, texel.y),
+                vec2<f32>(0.0, -texel.y),
+            );
+            for (var ti = 0u; ti < 4u; ti = ti + 1u) {
+                let tap_uv = clamp(sample_uv + tap_offsets[ti], vec2<f32>(0.001), vec2<f32>(0.999));
+                let tap_depth = sample_min_opaque_depth(tap_uv);
+                if (tap_depth >= (glass_depth - depth_bias)) {
+                    accum = accum + max(textureSampleLevel(opaque_copy_tex, opaque_sampler, tap_uv, 0.0).rgb, vec3<f32>(0.0));
+                    w_sum = w_sum + 1.0;
+                }
+            }
+            bg_hdr = accum / max(w_sum, 1.0);
+        }
+
+        // Physically grounded Schlick Fresnel reflection from dielectric IOR (F0 ~= 0.04 at IOR=1.5)
         let r0_root = (ior - 1.0) / max(ior + 1.0, 1e-4);
-        let f0 = clamp(r0_root * r0_root, 0.02, 0.98);
+        let f0 = clamp(r0_root * r0_root, 0.03, 0.98);
         let ndv = max(dot(n, view_dir), 0.0);
-        let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0), 0.0, 0.92);
+        let grazing_pow = pow(1.0 - ndv, 5.0);
+        let fresnel = clamp(f0 + (1.0 - f0) * grazing_pow, f0, 0.96);
 
         // Transmission tint + smooth shadowed diffuse fallback for partial transmission
         let surface_ao = in.ao * textureSampleGrad(ao_tex, surface_sampler, in.surface_uv, dpdx_surf, dpdy_surf).r;
@@ -291,22 +352,39 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         let live_opaque_diff = base_color * (1.0 - metallic * 0.65) * (hemi_rgb * amb_scale + key_tint * (ndl * 0.68 * key_intensity * shadow_vis));
         let baked_opaque_diff = base_color * (1.0 - metallic * 0.65) * lm_rgb;
         let opaque_diffuse = (select(live_opaque_diff, baked_opaque_diff, has_lightmap) + wrap_sss) * surface_ao;
-        let glass_tint = mix(vec3<f32>(1.0), base_color, 0.35 + 0.40 * (1.0 - transmission));
-        let transmitted = bg_hdr * glass_tint;
-        let body = mix(opaque_diffuse, transmitted, transmission);
+        let glass_tint = mix(vec3<f32>(1.0), base_color, 0.38 + 0.42 * (1.0 - transmission));
 
         let refl_dir = reflect(-view_dir, n);
         let ibl_intensity = max(shadow_map.hemi_ground_ibl.w, 0.0);
-        let sky_refl = sample_reflection_probe(refl_dir, roughness, key_dir) * amb_scale * ibl_intensity;
-        let planar = eval_planar_reflection(in.world_pos, n, roughness, in.clip_pos.xy);
+        // Grazing microfacet alignment keeps rim Fresnel reflections crisp even on frosted architectural glass.
+        let grazing_rough = roughness * mix(1.0, 0.25, pow(1.0 - ndv, 2.5));
+        let refl_scale = max(amb_scale * max(ibl_intensity, 0.65), 0.40);
+        let probe_refl = sample_reflection_probe(refl_dir, grazing_rough, key_dir) * refl_scale;
+        let hemi_refl = eval_hemisphere_light(refl_dir) * max(amb_scale, 0.45) * 0.85;
+        let sky_refl = max(probe_refl, hemi_refl);
+        let planar = eval_planar_reflection(in.world_pos, n, grazing_rough, in.clip_pos.xy);
         let env_refl = mix(sky_refl, planar.rgb, planar.w);
         let refl_fresnel = max(fresnel, planar.w * 0.55);
-        let spec_pow = mix(256.0, 16.0, roughness * roughness);
-        let spec_strength = mix(1.35, 0.25, roughness);
+        let spec_pow = mix(256.0, 24.0, grazing_rough * grazing_rough);
+        let spec_strength = mix(1.55, 0.45, grazing_rough);
         let sun_spec = key_tint * key_intensity * pow(max(dot(n, half_vec), 0.0), spec_pow) * spec_strength * shadow_vis;
-        let multi_glass = eval_multi_lights_glass(in.world_pos, n, view_dir, base_color, metallic, roughness, transmission);
+        let multi_glass = eval_multi_lights_glass(in.world_pos, n, view_dir, base_color, metallic, grazing_rough, transmission);
 
-        lit = mix(body, env_refl + base_color * 0.15, refl_fresnel) + sun_spec + multi_glass + emissive_rgb;
+        if (thin_walled) {
+            // Thin flat architectural glass: zero refraction warping + optical alpha compositing
+            // directly onto live HDR buffer so unlimited glass-behind-glass layers stay visible.
+            let tint_luma = dot(glass_tint, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let transmit_keep = clamp(transmission * (1.0 - refl_fresnel) * (0.55 + 0.45 * tint_luma), 0.0, 0.94);
+            let pane_alpha = clamp(1.0 - transmit_keep, 0.06, 0.98);
+            let body_contrib = opaque_diffuse * (1.0 - transmission) * (1.0 - refl_fresnel);
+            let refl_contrib = env_refl * refl_fresnel + sun_spec + multi_glass + emissive_rgb;
+            lit = body_contrib + refl_contrib;
+            thin_alpha_scale = pane_alpha;
+        } else {
+            let transmitted = bg_hdr * glass_tint;
+            let body = mix(opaque_diffuse, transmitted, transmission);
+            lit = body * (1.0 - refl_fresnel) + env_refl * refl_fresnel + sun_spec + multi_glass + emissive_rgb;
+        }
     }
 
     // Forward Distance & Height Fog (matching mesh_3d.wgsl, 4x MSAA safe)
@@ -314,11 +392,19 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         let dist_over = max(cam_dist - shadow_map.fog_params.y, 0.0);
         let height_atten = exp(-max(in.world_pos.y, 0.0) * shadow_map.fog_params.z);
         let fog_amount = 1.0 - exp(-dist_over * shadow_map.fog_color_density.w * height_atten);
-        lit = mix(lit, shadow_map.fog_color_density.rgb, clamp(fog_amount, 0.0, 1.0));
+        lit = mix(lit, shadow_map.fog_color_density.rgb * thin_alpha_scale, clamp(fog_amount, 0.0, 1.0));
+    }
+
+    if (thin_walled) {
+        lit = lit / max(thin_alpha_scale, 0.06);
     }
 
     let ndv_alpha = max(dot(shade_n, view_dir), 0.0);
-    let out_alpha = eval_fresnel_soft_alpha(sampled_rgba.a * dissolve_alpha, ndv_alpha, fresnel_fade_power);
+    let out_alpha = eval_fresnel_soft_alpha(
+        sampled_rgba.a * dissolve_alpha * thin_alpha_scale,
+        ndv_alpha,
+        fresnel_fade_power,
+    );
 
     let shading_mode = i32(round(shadow_map.npr_params.x));
     if (shading_mode == 3) {

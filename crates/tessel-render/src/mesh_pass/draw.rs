@@ -548,6 +548,26 @@ impl MeshPass {
         draft_mode: bool,
         culling: Option<&CullingFrameResult>,
     ) {
+        self.draw_translucent_range_culled(
+            pass,
+            shading_mode,
+            camera_pos,
+            draft_mode,
+            culling,
+            None,
+        );
+    }
+
+    /// Pass 2.5 Translucent & Glass slice draw for multi-layer iterative glass-behind-glass (`#35`).
+    pub fn draw_translucent_range_culled<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        shading_mode: ViewportShadingMode,
+        camera_pos: glam::Vec3,
+        draft_mode: bool,
+        culling: Option<&CullingFrameResult>,
+        layer_range: Option<std::ops::Range<usize>>,
+    ) {
         let mut scratch = self.translucent_sort_scratch.borrow_mut();
         scratch.clear();
         for (i, d) in self.textured_draws.iter().enumerate() {
@@ -563,10 +583,21 @@ impl MeshPass {
             return;
         }
         scratch.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        let slice = match layer_range {
+            Some(r) => {
+                let start = r.start.min(scratch.len());
+                let end = r.end.min(scratch.len());
+                if start >= end {
+                    return;
+                }
+                &scratch[start..end]
+            }
+            None => &scratch[..],
+        };
         pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
         let mut extra_calls = 0u64;
         let mut extra_instances = 0u64;
-        for &(draw_idx, _) in scratch.iter() {
+        for &(draw_idx, _) in slice.iter() {
             let draw = &self.textured_draws[draw_idx];
             if !draft_mode && draw.is_glass && shading_mode == ViewportShadingMode::Pbr {
                 pass.set_pipeline(&self.glass_pipeline);

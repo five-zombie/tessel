@@ -83,6 +83,7 @@ pub(crate) fn hash_mesh_material_state(m: &MeshMaterial) -> u64 {
     h = fnv1a_f32(h, m.emissive_intensity);
     h = fnv1a_f32(h, m.transmission);
     h = fnv1a_f32(h, m.ior);
+    h = fnv1a_byte(h, u8::from(m.thin_walled));
     h = fnv1a_f32(h, m.wrap_sss_strength);
     for c in m.sss_tint {
         h = fnv1a_f32(h, c);

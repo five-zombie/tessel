@@ -884,6 +884,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "emissive_intensity": { "type": "number", "minimum": 0.0, "maximum": 20.0, "description": "HDR emissive strength multiplier (0.0..=20.0, default 1.0; exports KHR_materials_emissive_strength)" },
                     "transmission": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Glass/dielectric transmission factor (0.0..=1.0, default 0.0; exports KHR_materials_transmission)" },
                     "ior": { "type": "number", "minimum": 1.0, "maximum": 2.5, "description": "Index of Refraction (1.0..=2.5, default 1.5; exports KHR_materials_ior)" },
+                    "thin_walled": { "type": "boolean", "description": "Render transmissive glass as a thin flat architectural pane with zero lens refraction warping and unlimited multi-layer glass-behind-glass compositing (default false)" },
                     "double_sided": { "type": "boolean", "description": "Disable back-face culling on export (glTF doubleSided: true; ideal for thin grass blades, foliage, cloth)" },
                     "cast_shadow": { "type": "boolean", "description": "Whether this mesh casts shadows into the directional shadow map (default true)" },
                     "receive_shadow": { "type": "boolean", "description": "Whether this mesh receives shadows from the directional shadow map (default true)" },

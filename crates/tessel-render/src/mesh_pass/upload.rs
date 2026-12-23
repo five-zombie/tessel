@@ -112,6 +112,7 @@ fn build_material_uniform(
             && mat.emissive == [0.0, 0.0, 0.0]
             && mat.transmission == 0.0
             && (mat.ior - 1.5).abs() < 1e-4
+            && !mat.thin_walled
             && !mat.has_c2b_shading());
 
     MaterialUniform {
@@ -175,7 +176,7 @@ fn build_material_uniform(
             } else {
                 0.0
             },
-            0.0,
+            if mat.thin_walled { 1.0 } else { 0.0 },
             0.0,
         ],
         lightmap_params: [
@@ -273,7 +274,12 @@ impl MeshPass {
             let row1 = (256 + slot) * 4;
             let d_thresh = finite_or(entry.dissolve_threshold, 0.0).clamp(0.0, 1.0);
             let d_scale = finite_or(entry.dissolve_noise_scale, 6.0).clamp(0.5, 64.0);
-            lut_f16[row1] = f32_to_f16_bits(entry.ior.clamp(1.0, 2.5));
+            let signed_ior = if entry.thin_walled {
+                -entry.ior.clamp(1.0, 2.5)
+            } else {
+                entry.ior.clamp(1.0, 2.5)
+            };
+            lut_f16[row1] = f32_to_f16_bits(signed_ior);
             lut_f16[row1 + 1] = f32_to_f16_bits(entry.wrap_sss_strength.clamp(0.0, 1.0));
             lut_f16[row1 + 2] = f32_to_f16_bits(entry.fresnel_fade_power.clamp(0.0, 8.0));
             lut_f16[row1 + 3] = f32_to_f16_bits(d_thresh);
@@ -754,6 +760,7 @@ impl MeshPass {
             base_double_sided: mat.double_sided,
             double_sided: mat.double_sided || item.flipped_winding,
             is_glass,
+            is_thin_glass: is_glass && mat.thin_walled,
             alpha_blend: !is_glass
                 && (mat.alpha_mode == AlphaMode::Blend || c2b.fresnel_fade > 1e-4),
             centroid: item.world_centroid,

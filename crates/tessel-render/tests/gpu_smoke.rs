@@ -7324,3 +7324,424 @@ fn smoke_pv4_voxel_character_view_renderer_proxy() {
         "unexpected wgpu validation error on PV4 VoxelCharacter GPU smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_issue_35_glass_depth_rejection_thin_walled_multi_layer_and_fresnel() {
+    use tessel_core::PrimitiveKind;
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 128, 128);
+    let cam_2d = PixelCamera2D::new();
+
+    let render_rgba = |vp: &mut ViewportRenderer, scene: &SceneState, cam: &OrbitCamera| {
+        vp.sync_scene_with_draft(&device, &queue, scene, None, None, false);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-issue-35-glass"),
+        });
+        vp.render_with_options(
+            &queue,
+            &mut enc,
+            scene,
+            cam,
+            &cam_2d,
+            1.0,
+            tessel_render::ViewportRenderOptions {
+                render_preview: true,
+                draft_mode: false,
+            },
+            scene.light_azimuth,
+            scene.light_elevation,
+        );
+        queue.submit(Some(enc.finish()));
+        let (_w, _h, rgba) = vp
+            .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("Issue #35 glass readback must succeed");
+        rgba
+    };
+    let sample_patch = |rgba: &[u8], cx: u32, cy: u32, half: u32| -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut count = 0.0f32;
+        for y in cy.saturating_sub(half)..=(cy + half).min(127) {
+            for x in cx.saturating_sub(half)..=(cx + half).min(127) {
+                let off = ((y * 128 + x) * 4) as usize;
+                sum[0] += f32::from(rgba[off]);
+                sum[1] += f32::from(rgba[off + 1]);
+                sum[2] += f32::from(rgba[off + 2]);
+                count += 1.0;
+            }
+        }
+        [sum[0] / count, sum[1] / count, sum[2] / count]
+    };
+
+    // 1. Depth rejection: foreground bright magenta pillar standing in front of & beside a thick
+    // curved/volumetric glass mesh over a deep blue background must NOT bleed magenta onto glass.
+    {
+        let mut scene = SceneState::new();
+        scene.shading_mode = ViewportShadingMode::Pbr;
+        scene.environment.show_grid = false;
+        scene.environment.show_ground_shadow = false;
+        scene.post_process.aces_enabled = false;
+        scene.post_process.bloom_enabled = false;
+        scene.post_process.ssao_enabled = false;
+        let blue_idx = PaletteIndex::new(10).unwrap();
+        let magenta_idx = PaletteIndex::new(11).unwrap();
+        let glass_idx = PaletteIndex::new(12).unwrap();
+        scene.palette.set(
+            blue_idx,
+            tessel_core::PaletteEntry::matte("DeepBlue", tessel_core::Rgba8::rgb(20, 45, 190)),
+        );
+        scene.palette.set(
+            magenta_idx,
+            tessel_core::PaletteEntry {
+                emissive: 4.0,
+                ..tessel_core::PaletteEntry::matte(
+                    "FgPillar",
+                    tessel_core::Rgba8::rgb(255, 10, 220),
+                )
+            },
+        );
+        scene.palette.set(
+            glass_idx,
+            tessel_core::PaletteEntry::matte("ClearGlass", tessel_core::Rgba8::rgb(230, 240, 250)),
+        );
+
+        // Background wall at z = -3.0
+        tessel_core::Command::CreatePrimitiveMesh {
+            name: "BgWall".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: blue_idx,
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let bg_id = scene.selected_node.unwrap();
+        tessel_core::Command::SetNodeTransform {
+            node_id: bg_id,
+            transform: Transform {
+                translation: Vec3::new(0.0, 0.0, -3.0),
+                scale: Vec3::new(10.0, 8.0, 0.2),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        // Volumetric glass sphere at z = 0.0 (curved normals create strong screen-space refraction offset)
+        tessel_core::Command::CreatePrimitiveMesh {
+            name: "VolGlass".into(),
+            kind: PrimitiveKind::Sphere,
+            size: 2.0,
+            material: glass_idx,
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let glass_id = scene.selected_node.unwrap();
+        tessel_core::Command::SetNodeTransform {
+            node_id: glass_id,
+            transform: Transform {
+                translation: Vec3::new(0.0, 0.0, 0.0),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+        tessel_core::Command::SetMeshMaterial {
+            node_id: glass_id,
+            material: tessel_core::MeshMaterial {
+                transmission: 0.90,
+                ior: 1.85,
+                roughness: 0.06,
+                thin_walled: false,
+                ..tessel_core::MeshMaterial::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        // Foreground bright magenta pillar right in front of the left side of the glass (z = +1.4, x = -0.55)
+        tessel_core::Command::CreatePrimitiveMesh {
+            name: "FgPillar".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: magenta_idx,
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let pillar_id = scene.selected_node.unwrap();
+        tessel_core::Command::SetNodeTransform {
+            node_id: pillar_id,
+            transform: Transform {
+                translation: Vec3::new(-0.55, 0.0, 1.4),
+                scale: Vec3::new(0.35, 4.0, 0.35),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        let mut cam = OrbitCamera::new();
+        cam.target = Vec3::new(0.0, 0.0, 0.0);
+        cam.distance = 3.5;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+
+        let rgba = render_rgba(&mut viewport, &scene, &cam);
+        // Sample glass pixels immediately to the right of the foreground pillar (near center-left x=56..62, y=64).
+        // Without depth rejection, negative-X sphere normals refract left into the bright magenta pillar (R>>G).
+        // With depth rejection, those glass pixels stay blue-tinted (B > R) with zero magenta halo!
+        let adj_glass = sample_patch(&rgba, 58, 64, 2);
+        assert!(
+            adj_glass[2] > adj_glass[0],
+            "depth rejection must prevent foreground magenta pillar from bleeding onto adjacent glass (got RGB={adj_glass:?})"
+        );
+    }
+
+    // 2 & 3. Glass-behind-glass visibility (tested for BOTH thin_walled AND volumetric 2-layer grab-pass).
+    for thin_walled in [true, false] {
+        let mut scene = SceneState::new();
+        scene.shading_mode = ViewportShadingMode::Pbr;
+        scene.environment.show_grid = false;
+        scene.environment.show_ground_shadow = false;
+        scene.post_process.aces_enabled = false;
+        scene.post_process.bloom_enabled = false;
+        scene.post_process.ssao_enabled = false;
+        let bg_idx = PaletteIndex::new(10).unwrap();
+        let front_idx = PaletteIndex::new(11).unwrap();
+        let rear_idx = PaletteIndex::new(12).unwrap();
+        scene.palette.set(
+            bg_idx,
+            tessel_core::PaletteEntry::matte("NeutralBg", tessel_core::Rgba8::rgb(210, 210, 210)),
+        );
+        scene.palette.set(
+            front_idx,
+            tessel_core::PaletteEntry::matte("FrontGlass", tessel_core::Rgba8::rgb(235, 240, 245)),
+        );
+        scene.palette.set(
+            rear_idx,
+            tessel_core::PaletteEntry {
+                emissive: 1.5,
+                ..tessel_core::PaletteEntry::matte(
+                    "RearOrangeGlass",
+                    tessel_core::Rgba8::rgb(255, 90, 20),
+                )
+            },
+        );
+
+        tessel_core::Command::CreatePrimitiveMesh {
+            name: "Bg".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: bg_idx,
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let bg_id = scene.selected_node.unwrap();
+        tessel_core::Command::SetNodeTransform {
+            node_id: bg_id,
+            transform: Transform {
+                translation: Vec3::new(0.0, 0.0, -4.0),
+                scale: Vec3::new(10.0, 8.0, 0.2),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        // Front pane at z = 0.0
+        tessel_core::Command::CreatePrimitiveMesh {
+            name: "FrontPane".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: front_idx,
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let front_id = scene.selected_node.unwrap();
+        tessel_core::Command::SetNodeTransform {
+            node_id: front_id,
+            transform: Transform {
+                translation: Vec3::new(0.0, 0.0, 0.0),
+                scale: Vec3::new(3.0, 3.0, 0.08),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+        tessel_core::Command::SetMeshMaterial {
+            node_id: front_id,
+            material: tessel_core::MeshMaterial {
+                transmission: 0.85,
+                ior: 1.52,
+                roughness: 0.06,
+                thin_walled,
+                ..tessel_core::MeshMaterial::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        let mut cam = OrbitCamera::new();
+        cam.target = Vec3::new(0.0, 0.0, 0.0);
+        cam.distance = 3.0;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+
+        let rgba_front_only = render_rgba(&mut viewport, &scene, &cam);
+        let center_front_only = sample_patch(&rgba_front_only, 64, 64, 4);
+
+        // Add rear glass pane at z = -1.6 behind FrontPane
+        tessel_core::Command::CreatePrimitiveMesh {
+            name: "RearPane".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: rear_idx,
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let rear_id = scene.selected_node.unwrap();
+        tessel_core::Command::SetNodeTransform {
+            node_id: rear_id,
+            transform: Transform {
+                translation: Vec3::new(0.0, 0.0, -1.6),
+                scale: Vec3::new(2.5, 2.5, 0.08),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+        tessel_core::Command::SetMeshMaterial {
+            node_id: rear_id,
+            material: tessel_core::MeshMaterial {
+                transmission: 0.55,
+                ior: 1.52,
+                roughness: 0.12,
+                emissive: [1.0, 0.35, 0.08],
+                emissive_intensity: 1.5,
+                thin_walled,
+                ..tessel_core::MeshMaterial::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        let rgba_two_panes = render_rgba(&mut viewport, &scene, &cam);
+        let center_two_panes = sample_patch(&rgba_two_panes, 64, 64, 4);
+
+        let red_delta = center_two_panes[0] - center_front_only[0];
+        let warm_shift = (center_two_panes[0] - center_two_panes[2])
+            - (center_front_only[0] - center_front_only[2]);
+        assert!(
+            red_delta > 15.0 || warm_shift > 20.0,
+            "glass-behind-glass (thin_walled={thin_walled}) must remain visible behind front pane (front_only={center_front_only:?}, two_panes={center_two_panes:?})"
+        );
+    }
+
+    // 4. Grazing-angle Schlick Fresnel clarity on clear (roughness=0.06) and frosted (roughness=0.28) glass.
+    for (label, roughness, transmission) in [("clear_smoked", 0.06, 0.88), ("frosted", 0.28, 0.24)]
+    {
+        let mut scene = SceneState::new();
+        scene.shading_mode = ViewportShadingMode::Pbr;
+        scene.environment.show_grid = false;
+        scene.environment.show_ground_shadow = false;
+        scene.post_process.aces_enabled = false;
+        scene.post_process.bloom_enabled = false;
+        scene.post_process.ssao_enabled = false;
+        let dark_bg = PaletteIndex::new(10).unwrap();
+        let smoked_idx = PaletteIndex::new(11).unwrap();
+        scene.palette.set(
+            dark_bg,
+            tessel_core::PaletteEntry::matte("DarkRoom", tessel_core::Rgba8::rgb(12, 14, 18)),
+        );
+        scene.palette.set(
+            smoked_idx,
+            tessel_core::PaletteEntry::matte("SmokedGlass", tessel_core::Rgba8::rgb(28, 32, 38)),
+        );
+
+        // Dark backdrop behind the glass pane so reflection readability stands out clearly
+        tessel_core::Command::CreatePrimitiveMesh {
+            name: "Backdrop".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: dark_bg,
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let bd_id = scene.selected_node.unwrap();
+        tessel_core::Command::SetNodeTransform {
+            node_id: bd_id,
+            transform: Transform {
+                translation: Vec3::new(0.0, 0.0, -3.0),
+                scale: Vec3::new(20.0, 12.0, 0.2),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        tessel_core::Command::CreatePrimitiveMesh {
+            name: "ArchPane".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: smoked_idx,
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let pane_id = scene.selected_node.unwrap();
+        tessel_core::Command::SetNodeTransform {
+            node_id: pane_id,
+            transform: Transform {
+                translation: Vec3::new(0.0, 0.0, 0.0),
+                scale: Vec3::new(4.0, 3.0, 0.08),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+        tessel_core::Command::SetMeshMaterial {
+            node_id: pane_id,
+            material: tessel_core::MeshMaterial {
+                transmission,
+                ior: 1.52,
+                roughness,
+                thin_walled: true,
+                ..tessel_core::MeshMaterial::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        let mut cam_normal = OrbitCamera::new();
+        cam_normal.target = Vec3::new(0.0, 0.0, 0.0);
+        cam_normal.distance = 2.6;
+        cam_normal.yaw = 0.0;
+        cam_normal.pitch = 0.0;
+        let normal_rgb = sample_patch(&render_rgba(&mut viewport, &scene, &cam_normal), 64, 64, 4);
+        let normal_luma = 0.2126 * normal_rgb[0] + 0.7152 * normal_rgb[1] + 0.0722 * normal_rgb[2];
+
+        let mut cam_grazing = OrbitCamera::new();
+        cam_grazing.target = Vec3::new(0.0, 0.0, 0.0);
+        cam_grazing.distance = 2.6;
+        cam_grazing.yaw = 76.0_f32.to_radians();
+        cam_grazing.pitch = 0.0;
+        let grazing_rgb =
+            sample_patch(&render_rgba(&mut viewport, &scene, &cam_grazing), 64, 64, 4);
+        let grazing_luma =
+            0.2126 * grazing_rgb[0] + 0.7152 * grazing_rgb[1] + 0.0722 * grazing_rgb[2];
+
+        assert!(
+            grazing_luma > normal_luma + 15.0,
+            "{label} architectural glass must exhibit crisp grazing-angle Fresnel reflection (normal_luma={normal_luma:.1}, grazing_luma={grazing_luma:.1})"
+        );
+    }
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on Issue #35 glass GPU smoke test: {validation_err:?}"
+    );
+}

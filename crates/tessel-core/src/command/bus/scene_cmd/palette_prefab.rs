@@ -47,6 +47,7 @@ pub(super) fn try_apply(
                 emissive: entry.emissive.clamp(0.0, 20.0),
                 transmission: entry.transmission.clamp(0.0, 1.0),
                 ior: entry.ior.clamp(1.0, 2.5),
+                thin_walled: entry.thin_walled,
                 wrap_sss_strength: entry.wrap_sss_strength.clamp(0.0, 1.0),
                 sss_tint: [
                     entry.sss_tint[0].clamp(0.0, 1.0),

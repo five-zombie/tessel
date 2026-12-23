@@ -465,6 +465,15 @@ pub(super) fn execute(
                 }
                 mat.ior = ior;
             }
+            match args.get("thin_walled") {
+                None | Some(Value::Null) => {}
+                Some(Value::Bool(tw)) => mat.thin_walled = *tw,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'thin_walled' must be a boolean".into(),
+                    ));
+                }
+            }
             if let Some(v) =
                 crate::translator::scene::read_opt_bounded_f32(args, "wrap_sss_strength", 0.0, 1.0)?
             {
@@ -567,7 +576,7 @@ pub(super) fn execute(
                 .lowpoly_meshes
                 .get(&node_id)
                 .is_some_and(|m| m.lightmap.is_some());
-            Ok(json!({
+            let mut resp = json!({
                 "ok": true,
                 "node_id": node_id.0,
                 "preset": applied_preset.map(tessel_core::PbrMaterialPreset::as_str),
@@ -593,7 +602,11 @@ pub(super) fn execute(
                 "billboard_mode": mat.billboard_mode.as_str(),
                 "lightmap_intensity": mat.lightmap_intensity,
                 "has_lightmap": has_lightmap
-            }))
+            });
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("thin_walled".into(), json!(mat.thin_walled));
+            }
+            Ok(resp)
         }
         "mesh_set_vertex_colors" => {
             let node_id = args

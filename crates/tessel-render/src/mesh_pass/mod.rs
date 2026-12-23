@@ -217,6 +217,7 @@ pub(super) struct TexturedMeshDraw {
     pub(super) base_double_sided: bool,
     pub(super) double_sided: bool,
     pub(super) is_glass: bool,
+    pub(super) is_thin_glass: bool,
     pub(super) alpha_blend: bool,
     pub(super) centroid: [f32; 3],
 }
@@ -276,6 +277,8 @@ pub struct MeshPass {
     pub(super) bgl: wgpu::BindGroupLayout,
     pub(super) glass_opaque_bgl: wgpu::BindGroupLayout,
     pub(super) glass_opaque_sampler: wgpu::Sampler,
+    pub(super) _default_glass_depth_texture: wgpu::Texture,
+    pub(super) default_glass_depth_view: wgpu::TextureView,
     pub(super) glass_opaque_bg: wgpu::BindGroup,
     pub(super) camera_buffer: wgpu::Buffer,
     pub(super) clay_uniform_buffer: wgpu::Buffer,
@@ -570,11 +573,24 @@ impl MeshPass {
         device: &wgpu::Device,
         opaque_copy_view: &wgpu::TextureView,
     ) {
+        let fallback_depth = self.default_glass_depth_view.clone();
+        self.rebind_glass_opaque_and_depth(device, opaque_copy_view, &fallback_depth);
+    }
+
+    /// Rebinds `opaque_copy_view` and packed opaque depth (`ssao_pass.depth_color_view()`) for
+    /// Pass 2.5 depth-rejected screen-space glass refraction (`#35`).
+    pub fn rebind_glass_opaque_and_depth(
+        &mut self,
+        device: &wgpu::Device,
+        opaque_copy_view: &wgpu::TextureView,
+        opaque_depth_view: &wgpu::TextureView,
+    ) {
         self.glass_opaque_bg = init::create_glass_opaque_bind_group(
             device,
             &self.glass_opaque_bgl,
             opaque_copy_view,
             &self.glass_opaque_sampler,
+            opaque_depth_view,
         );
     }
 
@@ -646,6 +662,49 @@ impl MeshPass {
                 && d.instance_count > 0
                 && culling_allows_visible(culling, &d.arena_key)
         })
+    }
+
+    /// Computes a back-to-front split `(split_idx, total_len)` when `>= 2` volumetric (non-thin-walled)
+    /// glass draws are visible so Pass 2.5 can execute a 2-layer iterative grab-pass and keep
+    /// glass-behind-glass visible (`#35`).
+    pub fn volumetric_glass_split_index(
+        &self,
+        camera_pos: glam::Vec3,
+        culling: Option<&CullingFrameResult>,
+    ) -> Option<(usize, usize)> {
+        let mut scratch = self.translucent_sort_scratch.borrow_mut();
+        scratch.clear();
+        for (i, d) in self.textured_draws.iter().enumerate() {
+            if (d.is_glass || d.alpha_blend)
+                && d.instance_count > 0
+                && culling_allows_visible(culling, &d.arena_key)
+            {
+                let c = glam::Vec3::from_array(d.centroid);
+                scratch.push((i, c.distance_squared(camera_pos)));
+            }
+        }
+        let total = scratch.len();
+        if total < 2 {
+            return None;
+        }
+        scratch.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        let vol_positions: Vec<usize> = scratch
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &(idx, _))| {
+                let d = &self.textured_draws[idx];
+                (d.is_glass && !d.is_thin_glass).then_some(pos)
+            })
+            .collect();
+        if vol_positions.len() < 2 {
+            return None;
+        }
+        let split = vol_positions[vol_positions.len() / 2];
+        if split > 0 && split < total {
+            Some((split, total))
+        } else {
+            None
+        }
     }
 
     pub fn update_camera(&self, queue: &wgpu::Queue, uniform: &CameraUniform) {

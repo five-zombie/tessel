@@ -525,6 +525,11 @@ impl ViewportRenderer {
         ctx: &Render3DContext<'_>,
     ) {
         let scene = ctx.scene;
+        let need_glass_depth = !ctx.flags.structural_clay_only
+            && !ctx.flags.draft_mode
+            && self
+                .mesh_pass
+                .has_translucent_draws_culled(ctx.culling.as_ref());
         if ctx.flags.run_ssao {
             self.ssao_pass.execute(
                 queue,
@@ -537,6 +542,7 @@ impl ViewportRenderer {
         } else if ctx.flags.run_dof
             || !ctx.active_decals.is_empty()
             || (ctx.flags.draw_ref_planes && self.sample_count > 1)
+            || need_glass_depth
         {
             self.ssao_pass.execute_depth_prepass_only(
                 queue,
@@ -680,8 +686,8 @@ impl ViewportRenderer {
                 .mesh_pass
                 .has_translucent_draws_culled(ctx.culling.as_ref())
         {
-            if !ctx.flags.draft_mode {
-                encoder.copy_texture_to_texture(
+            let copy_hdr_to_opaque = |enc: &mut wgpu::CommandEncoder| {
+                enc.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &self.hdr_color_texture,
                         mip_level: 0,
@@ -700,35 +706,113 @@ impl ViewportRenderer {
                         depth_or_array_layers: 1,
                     },
                 );
-            }
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("tessel-3d-glass-translucent-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: hdr_target,
-                    resolve_target,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
+            };
+            let multi_layer_split = if !ctx.flags.draft_mode
+                && scene.shading_mode == tessel_core::ViewportShadingMode::Pbr
+            {
+                self.mesh_pass
+                    .volumetric_glass_split_index(ctx.cam_pos, ctx.culling.as_ref())
+            } else {
+                None
+            };
+            if let Some((split, total)) = multi_layer_split {
+                copy_hdr_to_opaque(encoder);
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("tessel-3d-glass-translucent-far-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: hdr_target,
+                            resolve_target,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        occlusion_query_set: None,
+                        timestamp_writes: None,
+                    });
+                    self.mesh_pass.draw_translucent_range_culled(
+                        &mut pass,
+                        scene.shading_mode,
+                        ctx.cam_pos,
+                        ctx.flags.draft_mode,
+                        ctx.culling.as_ref(),
+                        Some(0..split),
+                    );
+                }
+                copy_hdr_to_opaque(encoder);
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("tessel-3d-glass-translucent-near-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: hdr_target,
+                            resolve_target,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        occlusion_query_set: None,
+                        timestamp_writes: None,
+                    });
+                    self.mesh_pass.draw_translucent_range_culled(
+                        &mut pass,
+                        scene.shading_mode,
+                        ctx.cam_pos,
+                        ctx.flags.draft_mode,
+                        ctx.culling.as_ref(),
+                        Some(split..total),
+                    );
+                }
+            } else {
+                if !ctx.flags.draft_mode {
+                    copy_hdr_to_opaque(encoder);
+                }
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("tessel-3d-glass-translucent-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: hdr_target,
+                        resolve_target,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
                     }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
-            self.mesh_pass.draw_translucent_culled(
-                &mut pass,
-                scene.shading_mode,
-                ctx.cam_pos,
-                ctx.flags.draft_mode,
-                ctx.culling.as_ref(),
-            );
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                });
+                self.mesh_pass.draw_translucent_culled(
+                    &mut pass,
+                    scene.shading_mode,
+                    ctx.cam_pos,
+                    ctx.flags.draft_mode,
+                    ctx.culling.as_ref(),
+                );
+            }
         }
 
         let effective_pp = if ctx.flags.draft_mode || ctx.flags.structural_clay_only {

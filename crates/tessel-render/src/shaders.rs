@@ -350,6 +350,14 @@ mod tests {
         }
 
         assert!(
+            glass.contains("opaque_depth_tex")
+                && glass.contains("decode_depth_rgba8")
+                && glass.contains("sample_min_opaque_depth")
+                && glass.contains("thin_walled"),
+            "glass_3d.wgsl must include packed depth rejection and thin_walled support (#35)"
+        );
+
+        assert!(
             !PIXEL_2D_WGSL.contains("textureSample(")
                 && PIXEL_2D_WGSL.contains("textureSampleLevel("),
             "pixel_2d.wgsl must use textureSampleLevel after non-uniform border return"

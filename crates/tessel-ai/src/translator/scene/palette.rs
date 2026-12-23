@@ -162,6 +162,15 @@ pub(super) fn execute(
                 }
                 entry.ior = ior;
             }
+            match args.get("thin_walled") {
+                None | Some(Value::Null) => {}
+                Some(Value::Bool(tw)) => entry.thin_walled = *tw,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'thin_walled' must be a boolean".into(),
+                    ));
+                }
+            }
             if let Some(v) = read_opt_bounded_f32(args, "wrap_sss_strength", 0.0, 1.0)? {
                 entry.wrap_sss_strength = v;
             }
@@ -190,6 +199,7 @@ pub(super) fn execute(
                 "emissive": out_entry.emissive,
                 "transmission": out_entry.transmission,
                 "ior": out_entry.ior,
+                "thin_walled": out_entry.thin_walled,
                 "wrap_sss_strength": out_entry.wrap_sss_strength,
                 "sss_tint": out_entry.sss_tint,
                 "fresnel_fade_power": out_entry.fresnel_fade_power,
@@ -236,6 +246,15 @@ pub(super) fn execute(
             if let Some(v) = read_opt_bounded_f32(args, "ior", 1.0, 2.5)? {
                 entry.ior = v;
             }
+            match args.get("thin_walled") {
+                None | Some(Value::Null) => {}
+                Some(Value::Bool(tw)) => entry.thin_walled = *tw,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'thin_walled' must be a boolean".into(),
+                    ));
+                }
+            }
             if let Some(v) = read_opt_bounded_f32(args, "wrap_sss_strength", 0.0, 1.0)? {
                 entry.wrap_sss_strength = v;
             }
@@ -262,6 +281,7 @@ pub(super) fn execute(
                 "emissive": out_entry.emissive,
                 "transmission": out_entry.transmission,
                 "ior": out_entry.ior,
+                "thin_walled": out_entry.thin_walled,
                 "wrap_sss_strength": out_entry.wrap_sss_strength,
                 "sss_tint": out_entry.sss_tint,
                 "fresnel_fade_power": out_entry.fresnel_fade_power,

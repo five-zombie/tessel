@@ -93,6 +93,8 @@ struct ShadowPipelines {
 struct GlassResources {
     opaque_bgl: wgpu::BindGroupLayout,
     opaque_sampler: wgpu::Sampler,
+    default_depth_texture: wgpu::Texture,
+    default_depth_view: wgpu::TextureView,
     opaque_bg: wgpu::BindGroup,
     pipeline: wgpu::RenderPipeline,
 }
@@ -185,6 +187,8 @@ pub(super) fn build_mesh_pass(args: MeshPassInitArgs<'_>) -> MeshPass {
         bgl: surfaces.bgl,
         glass_opaque_bgl: glass.opaque_bgl,
         glass_opaque_sampler: glass.opaque_sampler,
+        _default_glass_depth_texture: glass.default_depth_texture,
+        default_glass_depth_view: glass.default_depth_view,
         glass_opaque_bg: glass.opaque_bg,
         camera_buffer: surfaces.camera_buffer,
         clay_uniform_buffer: clay.clay_uniform_buffer,
@@ -994,6 +998,7 @@ fn create_glass_resources(args: GlassInitArgs<'_>) -> GlassResources {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            tex_2d_entry(2, false),
         ],
     });
     let opaque_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1004,8 +1009,20 @@ fn create_glass_resources(args: GlassInitArgs<'_>) -> GlassResources {
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
-    let opaque_bg =
-        create_glass_opaque_bind_group(device, &opaque_bgl, args.opaque_copy_view, &opaque_sampler);
+    let (default_depth_texture, default_depth_view) = create_2d_texture(
+        device,
+        "tessel-glass-default-depth-1x1",
+        1,
+        1,
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let opaque_bg = create_glass_opaque_bind_group(
+        device,
+        &opaque_bgl,
+        args.opaque_copy_view,
+        &opaque_sampler,
+        &default_depth_view,
+    );
 
     let glass_shader_src = shaders::glass_3d_wgsl();
     let glass_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1046,6 +1063,8 @@ fn create_glass_resources(args: GlassInitArgs<'_>) -> GlassResources {
     GlassResources {
         opaque_bgl,
         opaque_sampler,
+        default_depth_texture,
+        default_depth_view,
         opaque_bg,
         pipeline,
     }
@@ -1247,6 +1266,7 @@ pub(super) fn create_glass_opaque_bind_group(
     layout: &wgpu::BindGroupLayout,
     opaque_copy_view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
+    opaque_depth_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("tessel-glass-opaque-bg"),
@@ -1259,6 +1279,10 @@ pub(super) fn create_glass_opaque_bind_group(
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(opaque_depth_view),
             },
         ],
     })

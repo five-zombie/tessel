@@ -207,6 +207,11 @@ impl ViewportRenderer {
             mesh_pass.model_bgl(),
             mesh_pass.mesh_bgl(),
         );
+        mesh_pass.rebind_glass_opaque_and_depth(
+            device,
+            &opaque_copy_view,
+            ssao_pass.depth_color_view(),
+        );
         mesh_pass.rebind_reflections_and_ssao(
             device,
             reflection_pass.cubemap_view(),
@@ -661,6 +666,11 @@ impl ViewportRenderer {
             self.mesh_pass.model_bgl(),
             self.mesh_pass.mesh_bgl(),
         );
+        self.mesh_pass.rebind_glass_opaque_and_depth(
+            device,
+            &self.opaque_copy_view,
+            self.ssao_pass.depth_color_view(),
+        );
         self.mesh_pass.rebind_reflections_and_ssao(
             device,
             self.reflection_pass.cubemap_view(),
@@ -711,8 +721,11 @@ impl ViewportRenderer {
         self.depth_view = dview;
         self.reflection_pass.resize(device, next);
         self.ssao_pass.resize(device, next);
-        self.mesh_pass
-            .rebind_opaque_copy(device, &self.opaque_copy_view);
+        self.mesh_pass.rebind_glass_opaque_and_depth(
+            device,
+            &self.opaque_copy_view,
+            self.ssao_pass.depth_color_view(),
+        );
         self.mesh_pass.rebind_reflections_and_ssao(
             device,
             self.reflection_pass.cubemap_view(),

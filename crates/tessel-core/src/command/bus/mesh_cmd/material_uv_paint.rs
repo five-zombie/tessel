@@ -92,6 +92,7 @@ pub(super) fn try_apply(
                 emissive_intensity: material.emissive_intensity.clamp(0.0, 20.0),
                 transmission: material.transmission.clamp(0.0, 1.0),
                 ior: material.ior.clamp(1.0, 2.5),
+                thin_walled: material.thin_walled,
                 wrap_sss_strength: material.wrap_sss_strength.clamp(0.0, 1.0),
                 sss_tint: [
                     material.sss_tint[0].clamp(0.0, 1.0),
