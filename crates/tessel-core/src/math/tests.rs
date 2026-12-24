@@ -2222,9 +2222,11 @@ fn r3_im24_to_im29_m4_m5_math_regressions() {
         f.uvs.clear();
     }
     let uv_missing = analyze_mesh_uv_texel_density(&stripped, 512);
+    assert!(!uv_missing.has_uvs);
+    assert_eq!(uv_missing.missing_uv_face_count, stripped.faces.len());
     assert_eq!(uv_missing.uniformity_ratio, 0.0);
     assert_eq!(uv_missing.max_stretch_ratio, 0.0);
-    assert_eq!(uv_missing.out_of_bounds_face_count, stripped.faces.len());
+    assert_eq!(uv_missing.out_of_bounds_face_count, 0);
 
     // IM-25a: Balanced CoM strictly inside support polygon must have signed_margin_m > 0.0.
     let bal = evaluate_center_of_mass_balance(

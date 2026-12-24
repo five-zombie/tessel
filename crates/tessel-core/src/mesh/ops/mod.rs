@@ -10,6 +10,7 @@ mod lod;
 mod loop_cut;
 mod primitives;
 mod spatial_select;
+pub(crate) mod surface_nets;
 mod symmetry;
 mod topology;
 mod voxel_remesh;

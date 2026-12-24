@@ -419,7 +419,7 @@ pub(super) fn execute_tessel_change(
     let mut touched_groups: BTreeSet<GroupPath> = BTreeSet::new();
     let mut touched_nodes: BTreeSet<NodeId> = BTreeSet::new();
     let mut disk_side_effects: Vec<String> = Vec::new();
-    let mut pending_history_turns: Vec<(usize, usize, Option<GroupPath>)> = Vec::new();
+    let mut pending_history_turns: Vec<(u64, u64, Option<GroupPath>)> = Vec::new();
     let mut succeeded = 0usize;
     let mut next_idx = cursor;
     let mut timed_out = false;
@@ -707,7 +707,7 @@ pub(super) fn execute_tessel_change(
         }
 
         let before_step_ids: BTreeSet<NodeId> = scene.nodes.keys().copied().collect();
-        let undo_len_before = history.undo_len();
+        let seq_before = history.execute_seq();
         let target_node_hint =
             resolve_optional_single_node_id(&sub_args, "node_id", "node_name", scene)
                 .ok()
@@ -760,11 +760,11 @@ pub(super) fn execute_tessel_change(
                     .or_else(|| synced_groups.first().cloned());
                 // Coalesce multi-command targets (e.g. CreateInStudioChildGroup + SetNodeTransform)
                 // into 1 atomic undo step so both project(undo) and tessel_change(history, undo)
-                // revert the entire target in steps=1 (#31).
-                history.coalesce_undo_range(undo_len_before);
-                let undo_len_after = history.undo_len();
-                if undo_len_after > undo_len_before {
-                    pending_history_turns.push((undo_len_before, undo_len_after, history_group));
+                // revert the entire target in steps=1 (#31, #12).
+                history.coalesce_undo_since_seq(seq_before);
+                let seq_after = history.execute_seq();
+                if seq_after > seq_before {
+                    pending_history_turns.push((seq_before, seq_after, history_group));
                 }
                 for gp in synced_groups {
                     touched_groups.insert(gp);
@@ -823,23 +823,16 @@ pub(super) fn execute_tessel_change(
         return Err(err);
     }
 
-    let pre_commit_undo_len = history.undo_len();
     if using_delta_journal {
         history.commit_rollback_batch(scene)?;
     } else {
         history.end_diff_batch(scene);
     }
-    let evicted_prefix = pre_commit_undo_len.saturating_sub(history.undo_len());
 
-    // Mirror committed page entries into per-group `TesselChangeHistory` (`AR5`, `#31`).
+    // Mirror committed page entries into per-group `TesselChangeHistory` (`AR5`, `#31`, `#12`).
     let ts_ms = now_epoch_ms();
-    for (start_idx, end_idx, gp) in pending_history_turns {
-        if end_idx <= evicted_prefix {
-            continue;
-        }
-        let adj_start = start_idx.saturating_sub(evicted_prefix);
-        let adj_end = end_idx.saturating_sub(evicted_prefix);
-        history.record_undo_range_to_tessel_change(adj_start, adj_end, gp, ts_ms);
+    for (start_seq, end_seq, gp) in pending_history_turns {
+        history.record_undo_since_seq_to_tessel_change(start_seq, end_seq, gp, ts_ms);
     }
 
     let next_cursor_opt = (next_idx < total_targets).then_some(next_idx);

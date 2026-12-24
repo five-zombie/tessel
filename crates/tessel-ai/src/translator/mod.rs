@@ -244,6 +244,23 @@ pub(crate) fn execute_tool_call_with_runtime(
         None
     };
 
+    let should_mirror_direct_history = !history.is_in_diff_batch()
+        && !matches!(
+            name,
+            "tessel_change"
+                | "scene_batch"
+                | "tessel_change_history"
+                | "project_undo"
+                | "project_redo"
+                | "history_undo"
+                | "history_redo"
+                | "project_new"
+                | "project_open"
+                | "project_restore"
+                | "project_convert_legacy"
+        );
+    let seq_before = history.execute_seq();
+
     let result = if name == "tessel_change" {
         tessel_change::execute_tessel_change(
             args,
@@ -365,14 +382,43 @@ pub(crate) fn execute_tool_call_with_runtime(
         }
     };
 
+    let mut synced_groups = Vec::new();
     if result.is_ok() && should_sync_refs {
-        let _ = guards::sync_render_refs_after_tool(
+        synced_groups = guards::sync_render_refs_after_tool(
             name,
             scene,
             &before_ids,
             target_group.as_ref(),
             touched_node_hint,
         );
+    }
+    if let Ok(ref val) = result {
+        if should_mirror_direct_history && !history.is_in_diff_batch() {
+            let seq_after = history.execute_seq();
+            if seq_after > seq_before {
+                history.coalesce_undo_since_seq(seq_before);
+                let inferred_group = target_group
+                    .clone()
+                    .or_else(|| synced_groups.first().cloned())
+                    .or_else(|| {
+                        let nid = val
+                            .get("node_id")
+                            .and_then(Value::as_u64)
+                            .map(NodeId)
+                            .or(touched_node_hint)?;
+                        scene.group_path_for_node(nid).cloned()
+                    });
+                let ts_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                history.record_undo_since_seq_to_tessel_change(
+                    seq_before,
+                    seq_after,
+                    inferred_group,
+                    ts_ms,
+                );
+            }
+        }
     }
 
     // GS4: Self-healing validation errors attach the compact action signature and describe pointer.
@@ -771,6 +817,7 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         if let Some(groups) = groups_json {
             out["groups"] = json!(groups);
         }
+        sanitize_f32_json_value(&mut out);
         return out;
     }
 
@@ -831,7 +878,46 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
     if let Some(groups) = groups_json {
         out["groups"] = json!(groups);
     }
+    sanitize_f32_json_value(&mut out);
     out
+}
+
+/// Replaces `f32 -> f64` binary-cast float noise (e.g. `0.11999999731779099` for `0.12_f32`)
+/// with the shortest exact decimal representation of the originating `f32` (`0.12`), eliminating
+/// JSON payload bloat while preserving exact `f32` roundtrip fidelity (`#12`).
+pub(crate) fn sanitize_f32_json_value(val: &mut Value) {
+    match val {
+        Value::Number(num) => {
+            if !num.is_i64() && !num.is_u64() {
+                if let Some(f) = num.as_f64() {
+                    if f.is_finite() {
+                        let f32_val = f as f32;
+                        if f64::from(f32_val) == f {
+                            let clean = if f32_val == 0.0 {
+                                0.0_f64
+                            } else {
+                                f32_val.to_string().parse::<f64>().unwrap_or(f)
+                            };
+                            if let Some(clean_num) = serde_json::Number::from_f64(clean) {
+                                *num = clean_num;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sanitize_f32_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                sanitize_f32_json_value(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn palette_summary_json(scene: &SceneState) -> Value {
@@ -843,13 +929,26 @@ pub fn palette_summary_json(scene: &SceneState) -> Value {
                 "index": idx.get(),
                 "name": e.name,
                 "hex": format!("#{:02X}{:02X}{:02X}", e.color.r, e.color.g, e.color.b),
+                "alpha": e.color.a,
+                "rgba": [e.color.r, e.color.g, e.color.b, e.color.a],
                 "roughness": e.roughness,
                 "metallic": e.metallic,
                 "emissive": e.emissive,
                 "transmission": e.transmission,
-                "ior": e.ior
+                "ior": e.ior,
+                "thin_walled": e.thin_walled,
+                "wrap_sss_strength": e.wrap_sss_strength,
+                "sss_tint": e.sss_tint,
+                "fresnel_fade_power": e.fresnel_fade_power,
+                "dissolve_noise_scale": e.dissolve_noise_scale,
+                "dissolve_threshold": e.dissolve_threshold,
+                "dissolve_edge_width": e.dissolve_edge_width,
+                "dissolve_edge_color": e.dissolve_edge_color,
+                "dissolve_edge_intensity": e.dissolve_edge_intensity
             })
         })
         .collect();
-    json!({ "colors": colors })
+    let mut out = json!({ "colors": colors });
+    sanitize_f32_json_value(&mut out);
+    out
 }

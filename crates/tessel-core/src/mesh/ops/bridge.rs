@@ -163,6 +163,7 @@ pub struct MeshBridgeResult {
     pub non_manifold_edges: usize,
     pub boundary_edges: usize,
     pub is_watertight: bool,
+    pub warnings: Vec<String>,
 }
 
 #[inline]
@@ -963,6 +964,7 @@ fn bridge_edge_loops_internal(
         non_manifold_edges: report.non_manifold_edges,
         boundary_edges: boundary,
         is_watertight: report.non_manifold_edges == 0 && boundary == 0,
+        warnings: Vec::new(),
     })
 }
 
@@ -1125,10 +1127,17 @@ impl SdfMeshBvh {
         {
             return false;
         }
-        // Fast skew ray parity; fall back to exact solid angle if a ray grazes an edge.
-        let dir = Vec3::new(0.577_350_3, 0.713_192_5, 0.397_782).normalize();
-        if let Some(hits) = self.ray_parity_clean(p, dir) {
-            return hits % 2 == 1;
+        // Cast two independent irrational skew rays; fall back to exact solid-angle winding
+        // number whenever either ray grazes an edge/vertex/near-zero plane or they disagree.
+        let dir0 = Vec3::new(0.577_350_3, 0.713_192_5, 0.397_782).normalize();
+        let dir1 = Vec3::new(-0.312_418_3, 0.449_127_5, 0.837_065_8).normalize();
+        if let (Some(h0), Some(h1)) = (
+            self.ray_parity_clean(p, dir0),
+            self.ray_parity_clean(p, dir1),
+        ) {
+            if (h0 % 2) == (h1 % 2) {
+                return h0 % 2 == 1;
+            }
         }
         // Exact Van Oosterom & Strackee winding number fallback
         let pd = p.as_dvec3();
@@ -1186,8 +1195,11 @@ impl SdfMeshBvh {
                         continue;
                     }
                     let t = e2.dot(qv) * inv_det;
-                    if t <= 1e-6 {
+                    if t <= -1e-4 {
                         continue;
+                    }
+                    if t <= 1e-4 {
+                        return None;
                     }
                     let w = 1.0 - u - v;
                     if u < MARGIN || v < MARGIN || w < MARGIN {
@@ -1293,20 +1305,32 @@ fn smin_union(a: f32, b: f32, k: f32) -> (f32, bool) {
     (d, b < a)
 }
 
-/// Local SDF Smooth-Min Union + Naive Surface Nets pure-quad remesh (`D2a`).
-fn bridge_voxel_remesh_internal(
-    mesh_a: &PolyMesh,
-    mesh_b: &PolyMesh,
-    rel_b: Mat4,
-    params: &MeshBridgeParams,
-) -> Result<MeshBridgeResult, CoreError> {
-    let local_b = transform_mesh_copy(mesh_b, rel_b)?;
-    let bvh_a = SdfMeshBvh::from_mesh(mesh_a);
-    let bvh_b = SdfMeshBvh::from_mesh(&local_b);
-    if bvh_a.tris.is_empty() || bvh_b.tris.is_empty() {
-        return Err(CoreError::OutOfBounds);
+fn component_min_axis_extent(mesh: &PolyMesh, face_indices: &[usize]) -> f32 {
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for &fi in face_indices {
+        let Some(face) = mesh.faces.get(fi) else {
+            continue;
+        };
+        for &vi in &face.vertices {
+            if let Some(&p) = mesh.vertices.get(vi) {
+                bmin = bmin.min(p);
+                bmax = bmax.max(p);
+            }
+        }
     }
+    if bmin.is_finite() && bmax.is_finite() {
+        (bmax - bmin).min_element()
+    } else {
+        0.0
+    }
+}
 
+fn compute_voxel_remesh_grid_params(
+    mesh_a: &PolyMesh,
+    local_b: &PolyMesh,
+    params: &MeshBridgeParams,
+) -> (Vec3, Vec3, usize, usize, usize, Vec3) {
     let (amin, amax) = mesh_a.bounds();
     let (bmin, bmax) = local_b.bounds();
     let umin = amin.min(bmin);
@@ -1332,14 +1356,120 @@ fn bridge_voxel_remesh_internal(
         span.y / (ny - 1) as f32,
         span.z / (nz - 1) as f32,
     );
+    (grid_min, grid_max, nx, ny, nz, step)
+}
+
+fn collect_voxel_remesh_warnings(
+    mesh_a: &PolyMesh,
+    local_b: &PolyMesh,
+    step: Vec3,
+    resolution: u32,
+    inside_samples_a: Option<usize>,
+    inside_samples_b: Option<usize>,
+    result_mesh: &PolyMesh,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let h = step.max_element();
+    let nyquist_min = 2.0 * h;
+
+    let comps_a = super::surface_nets::mesh_connected_face_components(mesh_a);
+    let comps_b = super::surface_nets::mesh_connected_face_components(local_b);
+    let mut thinnest = f32::INFINITY;
+    for comp in &comps_a {
+        thinnest = thinnest.min(component_min_axis_extent(mesh_a, comp));
+    }
+    for comp in &comps_b {
+        thinnest = thinnest.min(component_min_axis_extent(local_b, comp));
+    }
+    if thinnest.is_finite() && thinnest < nyquist_min {
+        warnings.push(format!(
+            "voxel_remesh: input geometry has thin features (min thickness {:.4}m) below 2x voxel grid step ({:.4}m at resolution={}); thin details may collapse or detach — increase resolution or remesh smaller sub-regions separately",
+            thinnest, h, resolution
+        ));
+    }
+    if inside_samples_a == Some(0) || inside_samples_b == Some(0) {
+        warnings.push(format!(
+            "voxel_remesh: at least one input operand fell completely below voxel grid resolution (cell step {:.4}m at resolution={}) and had zero interior SDF samples",
+            h, resolution
+        ));
+    }
+
+    let out_comps = super::surface_nets::mesh_connected_face_components(result_mesh);
+    let in_comp_total = comps_a.len().saturating_add(comps_b.len()).max(1);
+    let stray_tiny = if out_comps.len() > 1 {
+        out_comps.iter().filter(|c| c.len() < 24).count()
+    } else {
+        0
+    };
+    if out_comps.len() > in_comp_total || stray_tiny > 0 {
+        warnings.push(format!(
+            "voxel_remesh: output fragmented into {} connected component(s) ({} small <24-face fragment(s)) due to thin features near voxel cell size ({:.4}m)",
+            out_comps.len(),
+            stray_tiny,
+            h
+        ));
+    }
+    warnings
+}
+
+/// Evaluates thin-feature resolution and stray-fragmentation warnings for a completed
+/// `mesh_bridge(mode="voxel_remesh")` without re-running SDF extraction (`#12`).
+pub fn evaluate_bridge_voxel_warnings(
+    mesh_a: &PolyMesh,
+    world_a: Mat4,
+    mesh_b: &PolyMesh,
+    world_b: Mat4,
+    params: &MeshBridgeParams,
+    result_mesh: &PolyMesh,
+) -> Vec<String> {
+    if params.mode != MeshBridgeMode::VoxelRemesh {
+        return Vec::new();
+    }
+    if world_a.determinant().abs() <= 1e-8 || !world_a.is_finite() || !world_b.is_finite() {
+        return Vec::new();
+    }
+    let rel_b = world_a.inverse() * world_b;
+    let Ok(local_b) = transform_mesh_copy(mesh_b, rel_b) else {
+        return Vec::new();
+    };
+    let (_, _, _, _, _, step) = compute_voxel_remesh_grid_params(mesh_a, &local_b, params);
+    collect_voxel_remesh_warnings(
+        mesh_a,
+        &local_b,
+        step,
+        params.resolution,
+        None,
+        None,
+        result_mesh,
+    )
+}
+
+/// Local SDF Smooth-Min Union + Manifold Surface Nets pure-quad remesh (`D2a`, `#12`).
+fn bridge_voxel_remesh_internal(
+    mesh_a: &PolyMesh,
+    mesh_b: &PolyMesh,
+    rel_b: Mat4,
+    params: &MeshBridgeParams,
+) -> Result<MeshBridgeResult, CoreError> {
+    let local_b = transform_mesh_copy(mesh_b, rel_b)?;
+    let bvh_a = SdfMeshBvh::from_mesh(mesh_a);
+    let bvh_b = SdfMeshBvh::from_mesh(&local_b);
+    if bvh_a.tris.is_empty() || bvh_b.tris.is_empty() {
+        return Err(CoreError::OutOfBounds);
+    }
+
+    let (grid_min, _grid_max, nx, ny, nz, step) =
+        compute_voxel_remesh_grid_params(mesh_a, &local_b, params);
     let grid_idx = |x: usize, y: usize, z: usize| -> usize { (z * ny + y) * nx + x };
 
     let total_pts = nx * ny * nz;
     let mut sdf = vec![1.0_f32; total_pts];
     let mut mat_grid = vec![PaletteIndex::DEFAULT_ACTIVE; total_pts];
+    let mut inside_samples_a = 0usize;
+    let mut inside_samples_b = 0usize;
 
     // Evaluate smooth-minimum union SDF at every grid corner.
-    // Force outer boundary ring strictly positive so Surface Nets never hits the grid border.
+    // Force outer boundary ring strictly positive so Manifold Surface Nets never hits the grid border.
     for z in 0..nz {
         let pz = grid_min.z + (z as f32) * step.z;
         for y in 0..ny {
@@ -1353,6 +1483,12 @@ fn bridge_voxel_remesh_internal(
                 let p = Vec3::new(grid_min.x + (x as f32) * step.x, py, pz);
                 let (da, ma) = bvh_a.signed_distance(p);
                 let (db, mb) = bvh_b.signed_distance(p);
+                if da < 0.0 {
+                    inside_samples_a += 1;
+                }
+                if db < 0.0 {
+                    inside_samples_b += 1;
+                }
                 let (d, pick_b) = smin_union(da, db, params.blend_radius);
                 sdf[gi] = d;
                 mat_grid[gi] = params.material.unwrap_or(if pick_b { mb } else { ma });
@@ -1360,198 +1496,25 @@ fn bridge_voxel_remesh_internal(
         }
     }
 
-    // Naive Surface Nets Step 1: place 1 dual vertex in each sign-changing cell `(x, y, z)`.
-    const CELL_CORNERS: [[usize; 3]; 8] = [
-        [0, 0, 0],
-        [1, 0, 0],
-        [0, 1, 0],
-        [1, 1, 0],
-        [0, 0, 1],
-        [1, 0, 1],
-        [0, 1, 1],
-        [1, 1, 1],
-    ];
-    const CELL_EDGES: [(usize, usize); 12] = [
-        (0, 1),
-        (2, 3),
-        (4, 5),
-        (6, 7),
-        (0, 2),
-        (1, 3),
-        (4, 6),
-        (5, 7),
-        (0, 4),
-        (1, 5),
-        (2, 6),
-        (3, 7),
-    ];
-
-    let cx = nx - 1;
-    let cy = ny - 1;
-    let cz = nz - 1;
-    let cell_idx = |x: usize, y: usize, z: usize| -> usize { (z * cy + y) * cx + x };
-    let mut cell_vert: Vec<Option<usize>> = vec![None; cx * cy * cz];
-    let mut vertices: Vec<Vec3> = Vec::new();
-
-    for z in 0..cz {
-        for y in 0..cy {
-            for x in 0..cx {
-                let mut vals = [0.0_f32; 8];
-                let mut neg = 0u32;
-                for (ci, &[dx, dy, dz]) in CELL_CORNERS.iter().enumerate() {
-                    let v = sdf[grid_idx(x + dx, y + dy, z + dz)];
-                    vals[ci] = v;
-                    if v < 0.0 {
-                        neg += 1;
-                    }
-                }
-                if neg == 0 || neg == 8 {
-                    continue;
-                }
-                let mut accum = DVec3::ZERO;
-                let mut cross_count = 0u32;
-                for &(c0, c1) in &CELL_EDGES {
-                    let v0 = vals[c0];
-                    let v1 = vals[c1];
-                    if (v0 < 0.0) == (v1 < 0.0) {
-                        continue;
-                    }
-                    let denom = v0 - v1;
-                    let t = if denom.abs() > 1e-8 {
-                        (v0 / denom).clamp(0.0, 1.0)
-                    } else {
-                        0.5
-                    };
-                    let o0 = CELL_CORNERS[c0];
-                    let o1 = CELL_CORNERS[c1];
-                    let p0 = DVec3::new(o0[0] as f64, o0[1] as f64, o0[2] as f64);
-                    let p1 = DVec3::new(o1[0] as f64, o1[1] as f64, o1[2] as f64);
-                    accum += p0.lerp(p1, f64::from(t));
-                    cross_count += 1;
-                }
-                if cross_count == 0 {
-                    continue;
-                }
-                let local_avg = (accum / f64::from(cross_count)).as_vec3();
-                let world_p = Vec3::new(
-                    grid_min.x + (x as f32 + local_avg.x) * step.x,
-                    grid_min.y + (y as f32 + local_avg.y) * step.y,
-                    grid_min.z + (z as f32 + local_avg.z) * step.z,
-                );
-                let vid = vertices.len();
-                vertices.push(world_p);
-                cell_vert[cell_idx(x, y, z)] = Some(vid);
+    let grid = super::surface_nets::SurfaceNetsGrid {
+        nx,
+        ny,
+        nz,
+        phi: &sdf,
+        mat_grid: &mat_grid,
+        origin: grid_min,
+        step,
+    };
+    let (vertices, faces) =
+        super::surface_nets::extract_manifold_surface_nets(&grid, |_, _, _, crossings| {
+            let mut accum = DVec3::ZERO;
+            for &(pos, _) in crossings {
+                accum += pos.as_dvec3();
             }
-        }
-    }
+            (accum / (crossings.len().max(1) as f64)).as_vec3()
+        });
 
-    if vertices.is_empty() {
-        return Err(CoreError::OutOfBounds);
-    }
-
-    // Naive Surface Nets Step 2: emit 1 outward CCW quad per sign-changing interior grid edge.
-    let mut faces: Vec<Face> = Vec::new();
-
-    // X-directed edges `(x, y, z) -> (x+1, y, z)`
-    for z in 1..cz {
-        for y in 1..cy {
-            for x in 0..cx {
-                let d0 = sdf[grid_idx(x, y, z)];
-                let d1 = sdf[grid_idx(x + 1, y, z)];
-                if (d0 < 0.0) == (d1 < 0.0) {
-                    continue;
-                }
-                let (Some(v0), Some(v1), Some(v2), Some(v3)) = (
-                    cell_vert[cell_idx(x, y - 1, z - 1)],
-                    cell_vert[cell_idx(x, y, z - 1)],
-                    cell_vert[cell_idx(x, y, z)],
-                    cell_vert[cell_idx(x, y - 1, z)],
-                ) else {
-                    continue;
-                };
-                let mat = if d0 < 0.0 {
-                    mat_grid[grid_idx(x, y, z)]
-                } else {
-                    mat_grid[grid_idx(x + 1, y, z)]
-                };
-                if d0 < 0.0 {
-                    // Outward +X: (+Y) x (+Z) = +X
-                    faces.push(Face::new(vec![v0, v1, v2, v3], mat));
-                } else {
-                    // Outward -X
-                    faces.push(Face::new(vec![v0, v3, v2, v1], mat));
-                }
-            }
-        }
-    }
-
-    // Y-directed edges `(x, y, z) -> (x, y+1, z)`
-    for z in 1..cz {
-        for y in 0..cy {
-            for x in 1..cx {
-                let d0 = sdf[grid_idx(x, y, z)];
-                let d1 = sdf[grid_idx(x, y + 1, z)];
-                if (d0 < 0.0) == (d1 < 0.0) {
-                    continue;
-                }
-                let (Some(v0), Some(v1), Some(v2), Some(v3)) = (
-                    cell_vert[cell_idx(x - 1, y, z - 1)],
-                    cell_vert[cell_idx(x - 1, y, z)],
-                    cell_vert[cell_idx(x, y, z)],
-                    cell_vert[cell_idx(x, y, z - 1)],
-                ) else {
-                    continue;
-                };
-                let mat = if d0 < 0.0 {
-                    mat_grid[grid_idx(x, y, z)]
-                } else {
-                    mat_grid[grid_idx(x, y + 1, z)]
-                };
-                if d0 < 0.0 {
-                    // Outward +Y: (+Z) x (+X) = +Y
-                    faces.push(Face::new(vec![v0, v1, v2, v3], mat));
-                } else {
-                    // Outward -Y
-                    faces.push(Face::new(vec![v0, v3, v2, v1], mat));
-                }
-            }
-        }
-    }
-
-    // Z-directed edges `(x, y, z) -> (x, y, z+1)`
-    for z in 0..cz {
-        for y in 1..cy {
-            for x in 1..cx {
-                let d0 = sdf[grid_idx(x, y, z)];
-                let d1 = sdf[grid_idx(x, y, z + 1)];
-                if (d0 < 0.0) == (d1 < 0.0) {
-                    continue;
-                }
-                let (Some(v0), Some(v1), Some(v2), Some(v3)) = (
-                    cell_vert[cell_idx(x - 1, y - 1, z)],
-                    cell_vert[cell_idx(x, y - 1, z)],
-                    cell_vert[cell_idx(x, y, z)],
-                    cell_vert[cell_idx(x - 1, y, z)],
-                ) else {
-                    continue;
-                };
-                let mat = if d0 < 0.0 {
-                    mat_grid[grid_idx(x, y, z)]
-                } else {
-                    mat_grid[grid_idx(x, y, z + 1)]
-                };
-                if d0 < 0.0 {
-                    // Outward +Z: (+X) x (+Y) = +Z
-                    faces.push(Face::new(vec![v0, v1, v2, v3], mat));
-                } else {
-                    // Outward -Z
-                    faces.push(Face::new(vec![v0, v3, v2, v1], mat));
-                }
-            }
-        }
-    }
-
-    if faces.is_empty() {
+    if vertices.is_empty() || faces.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
 
@@ -1586,9 +1549,26 @@ fn bridge_voxel_remesh_internal(
     };
 
     if params.smooth_iterations > 0 {
-        apply_taubin_smoothing(&mut out, None, params.smooth_iterations);
+        super::surface_nets::apply_sliver_safe_taubin_smoothing(
+            &mut out,
+            None,
+            params.smooth_iterations,
+            0.5,
+            true,
+        );
+    } else {
+        super::surface_nets::optimize_quad_diagonals(&mut out);
     }
 
+    let warnings = collect_voxel_remesh_warnings(
+        mesh_a,
+        &local_b,
+        step,
+        params.resolution,
+        Some(inside_samples_a),
+        Some(inside_samples_b),
+        &out,
+    );
     let report = validate_mesh_topology(&out);
     let boundary = count_boundary_edges(&out);
     Ok(MeshBridgeResult {
@@ -1600,6 +1580,7 @@ fn bridge_voxel_remesh_internal(
         non_manifold_edges: report.non_manifold_edges,
         boundary_edges: boundary,
         is_watertight: report.non_manifold_edges == 0 && boundary == 0,
+        warnings,
     })
 }
 
@@ -1735,5 +1716,79 @@ mod tests {
         // Material preservation from both input meshes
         assert!(res.mesh.faces.iter().any(|f| f.material == head_mat));
         assert!(res.mesh.faces.iter().any(|f| f.material == neck_mat));
+    }
+
+    #[test]
+    fn issue12_voxel_remesh_concave_joint_and_thin_features_stay_manifold_and_warn() {
+        // Concave L-shaped arm joint with tight blend radius (analog of Arm_R_Seamless in #12).
+        let mat = PaletteIndex::new(2).unwrap();
+        let upper = create_primitive(PrimitiveKind::Capsule, 0.4, mat);
+        let forearm = create_primitive(PrimitiveKind::Capsule, 0.36, mat);
+        let world_forearm =
+            Mat4::from_translation(Vec3::new(0.14, 0.25, 0.0)) * Mat4::from_rotation_z(-1.15);
+
+        let params = MeshBridgeParams {
+            mode: MeshBridgeMode::VoxelRemesh,
+            resolution: 32,
+            blend_radius: 0.015,
+            smooth_iterations: 4,
+            ..MeshBridgeParams::default()
+        };
+        let res = bridge_meshes(
+            &upper,
+            Mat4::IDENTITY,
+            Some((&forearm, world_forearm)),
+            &params,
+        )
+        .unwrap();
+        let topo = validate_mesh_topology(&res.mesh);
+        assert_eq!(
+            topo.non_manifold_edges, 0,
+            "expected 0 non-manifold edges: {topo:?}"
+        );
+        assert_eq!(res.boundary_edges, 0, "expected watertight output");
+        assert_eq!(topo.sliver_triangles, 0, "expected 0 slivers: {topo:?}");
+        assert_eq!(
+            topo.degenerate_normals, 0,
+            "expected 0 degenerate normals: {topo:?}"
+        );
+        assert!(topo.is_clean, "expected is_clean == true: {topo:?}");
+
+        // Thin toe capsule well below 2x voxel grid step must stay manifold AND emit a resolution warning.
+        let foot = create_primitive(PrimitiveKind::Cube, 1.0, mat);
+        let mut thin_toe = create_primitive(PrimitiveKind::Capsule, 0.04, mat);
+        for v in &mut thin_toe.vertices {
+            v.x *= 0.25;
+            v.z *= 0.25;
+        }
+        thin_toe.invalidate_bounds();
+        let world_toe = Mat4::from_translation(Vec3::new(0.0, 0.02, 0.52));
+        let thin_params = MeshBridgeParams {
+            mode: MeshBridgeMode::VoxelRemesh,
+            resolution: 24,
+            blend_radius: 0.005,
+            smooth_iterations: 2,
+            ..MeshBridgeParams::default()
+        };
+        let thin_res = bridge_meshes(
+            &foot,
+            Mat4::IDENTITY,
+            Some((&thin_toe, world_toe)),
+            &thin_params,
+        )
+        .unwrap();
+        let thin_topo = validate_mesh_topology(&thin_res.mesh);
+        assert_eq!(
+            thin_topo.non_manifold_edges, 0,
+            "thin remesh must stay manifold: {thin_topo:?}"
+        );
+        assert!(
+            thin_topo.is_clean,
+            "thin remesh must be clean: {thin_topo:?}"
+        );
+        assert!(
+            !thin_res.warnings.is_empty(),
+            "expected thin-feature resolution warning when input falls below 2x voxel step"
+        );
     }
 }

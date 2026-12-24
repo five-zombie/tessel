@@ -582,6 +582,8 @@ pub struct FaceUvQuality {
     pub stretch_ratio: f32,
     pub flipped: bool,
     pub out_of_bounds: bool,
+    #[serde(default)]
+    pub has_uvs: bool,
 }
 
 /// Aggregate UV Texel Density & Stretch report for pre-export `.glb` validation (`§2.6`).
@@ -589,6 +591,10 @@ pub struct FaceUvQuality {
 pub struct MeshUvTexelReport {
     pub texture_resolution: u32,
     pub face_count: usize,
+    #[serde(default)]
+    pub has_uvs: bool,
+    #[serde(default)]
+    pub missing_uv_face_count: usize,
     pub min_texels_per_meter: f32,
     pub max_texels_per_meter: f32,
     pub mean_texels_per_meter: f32,
@@ -602,7 +608,7 @@ pub struct MeshUvTexelReport {
 }
 
 /// Evaluates UV Texel Density (`sqrt(A_uv / A_world) * tex_res`), Jacobian stretch distortion,
-/// flipped UVs, and `[0, 1]` bounds across all faces of `mesh`.
+/// flipped UVs, missing UVs, and `[0, 1]` bounds across all faces of `mesh`.
 pub fn analyze_mesh_uv_texel_density(
     mesh: &PolyMesh,
     texture_resolution: u32,
@@ -615,6 +621,7 @@ pub fn analyze_mesh_uv_texel_density(
     let mut max_stretch = 0.0f32;
     let mut flipped_count = 0usize;
     let mut oob_count = 0usize;
+    let mut missing_uv_count = 0usize;
 
     for (fi, face) in mesh.faces.iter().enumerate() {
         let len = face.vertices.len();
@@ -644,7 +651,7 @@ pub fn analyze_mesh_uv_texel_density(
                 }
             }
         } else {
-            oob = true;
+            missing_uv_count += 1;
         }
 
         let u0 = if has_uvs {
@@ -720,6 +727,7 @@ pub fn analyze_mesh_uv_texel_density(
             stretch_ratio: face_stretch,
             flipped,
             out_of_bounds: oob,
+            has_uvs,
         });
     }
 
@@ -744,10 +752,13 @@ pub fn analyze_mesh_uv_texel_density(
     } else {
         0.0
     };
+    let mesh_has_uvs = faces.len() > missing_uv_count;
 
     MeshUvTexelReport {
         texture_resolution: texture_resolution.clamp(16, 16384),
         face_count: faces.len(),
+        has_uvs: mesh_has_uvs,
+        missing_uv_face_count: missing_uv_count,
         min_texels_per_meter: min_td,
         max_texels_per_meter: max_td,
         mean_texels_per_meter: mean_td,

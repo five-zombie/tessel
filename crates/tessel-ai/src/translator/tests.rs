@@ -644,15 +644,20 @@ fn ai_tool_rig_introspection_and_small_batch() {
     let mut history = HistoryStack::new();
     let dir = std::env::temp_dir();
 
-    // No rig yet: introspection fails closed.
-    assert!(execute_tool_call(
+    // No rig yet: returns clean empty read-only response (#12).
+    let empty_listed = execute_tool_call(
         "character_list_bones",
         &json!({}),
         &mut scene,
         &mut history,
-        &dir
+        &dir,
     )
-    .is_err());
+    .unwrap();
+    assert_eq!(empty_listed["ok"], json!(true));
+    assert_eq!(empty_listed["has_rig"], json!(false));
+    assert_eq!(empty_listed["count"], json!(0));
+    assert_eq!(empty_listed["bone_count"], json!(0));
+    assert_eq!(empty_listed["bones"], json!([]));
 
     execute_tool_call(
         "character_apply_biped_rig",
@@ -12283,8 +12288,8 @@ fn issue_31_restore_unified_undo_atomic_apply_and_mesh_import_roundtrip() {
     .unwrap();
     assert_eq!(
         insp["active_turns"],
-        json!(4),
-        "each positioned primitive target must be 1 atomic turn, not 2: {insp}"
+        json!(5),
+        "PreBox (1 direct turn) + 4 positioned primitive targets must be 5 atomic turns, not 9: {insp}"
     );
 
     // 2. Single-step history undo removes RT_Page4 atomically (not half-undone at [0,0,0]).
@@ -13683,6 +13688,276 @@ fn issue18_live_mcp_inner_action_history_blade_uv_and_mirror_regression() {
             >= 0.80,
         "expected blade uniformity >= 0.80 after normalize_texel_density, got: {}",
         uv_diag["uv_texel_density"]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue12_live_http_mcp_defects_regression_suite() {
+    let dir = std::env::temp_dir().join("tessel_issue12_mcp_regression");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. character_rig(action="list_bones") without rig returns clean empty response (not INVALID_ARGUMENTS).
+    let no_rig = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "list_bones" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("list_bones without rig must succeed");
+    assert_eq!(no_rig["ok"], json!(true));
+    assert_eq!(no_rig["has_rig"], json!(false));
+    assert_eq!(no_rig["bones"], json!([]));
+    assert_eq!(no_rig["count"], json!(0));
+    assert_eq!(no_rig["bone_count"], json!(0));
+
+    // 2. Setup a mid-high-poly TesselStudio workspace and configure palette slot with SSS, alpha, Fresnel & dissolve.
+    execute_tool_call(
+        "project",
+        &json!({
+            "action": "new",
+            "workspace_kind": "tesselstudio",
+            "type_file": "mid-high-poly",
+            "group_name": "char_studio",
+            "child_group_name": "body"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("init mid-high-poly studio");
+
+    execute_tool_call(
+        "palette",
+        &json!({
+            "action": "set_color",
+            "palette_index": 1,
+            "name": "Skin_Base",
+            "hex": "#F2C4A1",
+            "roughness": 0.8,
+            "wrap_sss_strength": 0.55,
+            "sss_tint": [0.98, 0.42, 0.28]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("set Skin_Base");
+
+    execute_tool_call(
+        "palette",
+        &json!({
+            "action": "set_color",
+            "palette_index": 19,
+            "name": "Sweat_Drop",
+            "hex": "#D8F3FF",
+            "alpha": 210,
+            "roughness": 0.06,
+            "transmission": 0.62,
+            "ior": 1.33,
+            "fresnel_fade_power": 2.4,
+            "dissolve_threshold": 0.12
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("set Sweat_Drop");
+
+    // 3. tessel://palette/current exposes full alpha/rgba/SSS/Fresnel/dissolve fields with clean f32 JSON rounding.
+    let pal = palette_summary_json(&scene);
+    let pal_text = pal.to_string();
+    assert!(
+        !pal_text.contains("0.8000000119") && !pal_text.contains("1.3300000429"),
+        "palette summary must not contain f32->f64 float bloat: {pal_text}"
+    );
+    let colors = pal["colors"].as_array().unwrap();
+    let skin = colors.iter().find(|c| c["index"] == json!(1)).unwrap();
+    assert_eq!(skin["alpha"], json!(255));
+    assert_eq!(skin["wrap_sss_strength"], json!(0.55));
+    assert_eq!(skin["sss_tint"], json!([0.98, 0.42, 0.28]));
+    let sweat = colors.iter().find(|c| c["index"] == json!(19)).unwrap();
+    assert_eq!(sweat["alpha"], json!(210));
+    assert_eq!(sweat["rgba"], json!([216, 243, 255, 210]));
+    assert_eq!(sweat["roughness"], json!(0.06));
+    assert_eq!(sweat["transmission"], json!(0.62));
+    assert_eq!(sweat["ior"], json!(1.33));
+    assert_eq!(sweat["fresnel_fade_power"], json!(2.4));
+    assert_eq!(sweat["dissolve_threshold"], json!(0.12));
+
+    // 4. tessel://scene/summary serializes f32 values cleanly without f32->f64 bloat.
+    let summary_text = scene_summary_json(&scene).to_string();
+    assert!(
+        !summary_text.contains("0.1199999973") && !summary_text.contains("0.4000000059"),
+        "scene summary must not contain f32->f64 float noise: {summary_text}"
+    );
+
+    // 5. structural_clay_only exposed via viewport(action="set_shading_mode").
+    let clay_toggle = execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_shading_mode", "structural_clay_only": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("toggle structural_clay_only");
+    assert_eq!(clay_toggle["structural_clay_only"], json!(false));
+    assert_eq!(
+        scene_summary_json(&scene)["studio_render_config"]["structural_clay_only"],
+        json!(false)
+    );
+
+    // 6. mesh_bridge(mode="voxel_remesh") -> manifold, clean, and warns when thin feature falls below 2x cell step.
+    let body_res = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "primitive",
+            "name": "FootBlock",
+            "kind": "cube",
+            "size": [0.8, 0.8, 0.8],
+            "palette_index": 1
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create FootBlock");
+    let body_id = body_res["node_id"].as_u64().unwrap();
+
+    let toe_res = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "primitive",
+            "name": "ThinToe",
+            "kind": "capsule",
+            "size": [0.015, 0.05, 0.015],
+            "position": [0.0, 0.05, 0.41],
+            "palette_index": 1
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create ThinToe");
+    let toe_id = toe_res["node_id"].as_u64().unwrap();
+
+    let bridged = execute_tool_call(
+        "mesh_edit",
+        &json!({
+            "action": "bridge",
+            "mode": "voxel_remesh",
+            "target_node_id": body_id,
+            "other_node_id": toe_id,
+            "resolution": 24,
+            "blend_radius": 0.008,
+            "smooth_iterations": 2,
+            "output_name": "Remeshed_Foot"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("voxel_remesh bridge");
+    assert_eq!(bridged["non_manifold_edges"], json!(0));
+    assert_eq!(bridged["sliver_triangles"], json!(0));
+    assert_eq!(bridged["is_clean"], json!(true));
+    assert_eq!(bridged["is_watertight"], json!(true));
+    assert!(
+        bridged["warnings"]
+            .as_array()
+            .is_some_and(|w| !w.is_empty()),
+        "expected voxel_remesh thin-feature resolution warning: {bridged}"
+    );
+    let remeshed_id = bridged["node_id"].as_u64().unwrap();
+
+    // 7. analyze_curvature_uv on unwrapped-free remeshed mesh reports has_uvs=false, missing_uv_face_count > 0, and out_of_bounds_face_count=0.
+    let uv_report = execute_tool_call(
+        "mesh_material",
+        &json!({ "action": "analyze_curvature_uv", "node_id": remeshed_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("analyze_curvature_uv");
+    let uv_td = &uv_report["uv_texel_density"];
+    assert_eq!(uv_td["has_uvs"], json!(false));
+    assert_eq!(uv_td["missing_uv_face_count"], uv_td["face_count"]);
+    assert_eq!(uv_td["out_of_bounds_face_count"], json!(0));
+
+    // 8. preflight exposes budget.poly_triangles matching budget.lowpoly_triangles.
+    let preflight = execute_tool_call(
+        "mesh_material",
+        &json!({ "action": "preflight" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("preflight");
+    assert_eq!(
+        preflight["budget"]["poly_triangles"],
+        preflight["budget"]["lowpoly_triangles"]
+    );
+
+    // 9. tessel_change(action="batch") + saturated undo stack (max_depth=4, continue_on_error=true)
+    //    must still record turns into tessel_change(action="history") without ever dropping them!
+    let mut small_scene = SceneState::new();
+    let mut small_history = HistoryStack::with_limits(4, 16 * 1024 * 1024);
+    for i in 0..6 {
+        execute_tool_call(
+            "mesh_create",
+            &json!({ "action": "primitive", "name": format!("SatCube_{i}"), "kind": "cube" }),
+            &mut small_scene,
+            &mut small_history,
+            &dir,
+        )
+        .expect("create saturated cube");
+    }
+    assert_eq!(small_history.undo_len(), 4);
+    let turns_before = execute_tool_call(
+        "tessel_change",
+        &json!({ "action": "history", "history_action": "inspect" }),
+        &mut small_scene,
+        &mut small_history,
+        &dir,
+    )
+    .unwrap()["active_turns"]
+        .as_u64()
+        .unwrap();
+    assert!(turns_before >= 4, "direct tools must populate history");
+
+    execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "batch",
+            "continue_on_error": true,
+            "calls": [
+                { "name": "mesh_create_primitive", "arguments": { "name": "PostSat_A", "kind": "cube" } },
+                { "name": "mesh_create_primitive", "arguments": { "name": "PostSat_B", "kind": "cube" } }
+            ]
+        }),
+        &mut small_scene,
+        &mut small_history,
+        &dir,
+    )
+    .expect("continue_on_error batch at saturated undo stack");
+    let turns_after = execute_tool_call(
+        "tessel_change",
+        &json!({ "action": "history", "history_action": "inspect" }),
+        &mut small_scene,
+        &mut small_history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(turns_after["can_undo"], json!(true));
+    assert!(
+        turns_after["active_turns"].as_u64().unwrap() >= turns_before + 2,
+        "saturated undo stack continue_on_error batch must still record history turns: {turns_after}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -134,6 +134,8 @@ pub struct PreflightHeavyNode {
 pub struct SceneBudgetReport {
     pub total_triangles: usize,
     pub lowpoly_triangles: usize,
+    #[serde(default)]
+    pub poly_triangles: usize,
     pub voxel_triangles: usize,
     pub total_vertices: usize,
     pub visible_node_count: usize,
@@ -709,6 +711,7 @@ pub fn preflight_check_scene_with_options(
         budget: SceneBudgetReport {
             total_triangles,
             lowpoly_triangles,
+            poly_triangles: lowpoly_triangles,
             voxel_triangles,
             total_vertices,
             visible_node_count,

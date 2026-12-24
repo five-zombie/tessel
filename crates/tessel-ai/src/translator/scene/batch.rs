@@ -86,7 +86,7 @@ pub(super) fn execute(
             let mut errors: Vec<Value> = Vec::new();
             let mut succeeded = 0usize;
             let mut disk_side_effects: Vec<String> = Vec::new();
-            let mut pending_history_turns: Vec<(usize, usize, Option<tessel_core::GroupPath>)> =
+            let mut pending_history_turns: Vec<(u64, u64, Option<tessel_core::GroupPath>)> =
                 Vec::new();
 
             let abort_or_record = |idx: usize,
@@ -347,7 +347,7 @@ pub(super) fn execute(
                     succeeded += 1;
                     continue;
                 }
-                let undo_len_before = work_history.undo_len();
+                let seq_before = work_history.execute_seq();
                 let explicit_group = item
                     .get("group_path")
                     .and_then(Value::as_str)
@@ -373,9 +373,9 @@ pub(super) fn execute(
                 ) {
                     Ok(val) => {
                         if !dry_run {
-                            work_history.coalesce_undo_range(undo_len_before);
-                            let undo_len_after = work_history.undo_len();
-                            if undo_len_after > undo_len_before {
+                            work_history.coalesce_undo_since_seq(seq_before);
+                            let seq_after = work_history.execute_seq();
+                            if seq_after > seq_before {
                                 let inferred_group = explicit_group.or_else(|| {
                                     let nid = val
                                         .get("node_id")
@@ -384,11 +384,7 @@ pub(super) fn execute(
                                         .or(target_node_hint)?;
                                     work_scene.group_path_for_node(nid).cloned()
                                 });
-                                pending_history_turns.push((
-                                    undo_len_before,
-                                    undo_len_after,
-                                    inferred_group,
-                                ));
+                                pending_history_turns.push((seq_before, seq_after, inferred_group));
                             }
                         }
                         if !dry_run && is_disk_write_tool(sub_name) {
@@ -462,24 +458,18 @@ pub(super) fn execute(
                 }
                 return Err(err);
             }
-            let pre_commit_undo_len = work_history.undo_len();
             if using_delta_journal {
                 work_history.commit_rollback_batch(work_scene)?;
             } else {
                 work_history.end_diff_batch(work_scene);
             }
             if !dry_run && !pending_history_turns.is_empty() {
-                let evicted_prefix = pre_commit_undo_len.saturating_sub(work_history.undo_len());
                 let ts_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis() as u64);
-                for (start_idx, end_idx, gp) in pending_history_turns {
-                    if end_idx <= evicted_prefix {
-                        continue;
-                    }
-                    let adj_start = start_idx.saturating_sub(evicted_prefix);
-                    let adj_end = end_idx.saturating_sub(evicted_prefix);
-                    work_history.record_undo_range_to_tessel_change(adj_start, adj_end, gp, ts_ms);
+                for (start_seq, end_seq, gp) in pending_history_turns {
+                    work_history
+                        .record_undo_since_seq_to_tessel_change(start_seq, end_seq, gp, ts_ms);
                 }
             }
 

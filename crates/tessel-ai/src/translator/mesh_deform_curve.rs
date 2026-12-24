@@ -580,6 +580,8 @@ pub(super) fn execute_analyze_curvature_uv(
         "uv_texel_density": {
             "texture_resolution": uv.texture_resolution,
             "face_count": uv.face_count,
+            "has_uvs": uv.has_uvs,
+            "missing_uv_face_count": uv.missing_uv_face_count,
             "min_texels_per_meter": uv.min_texels_per_meter,
             "max_texels_per_meter": uv.max_texels_per_meter,
             "mean_texels_per_meter": uv.mean_texels_per_meter,

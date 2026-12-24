@@ -405,7 +405,7 @@ pub(super) fn character_tools() -> Vec<Value> {
         }),
         json!({
             "name": "character_list_bones",
-            "description": "List all bones of the character rig (id, name, parent, local_rest_position, world_rest_position, and coordinate_space). Fails when the scene has no rig.",
+            "description": "List all bones of the character rig (id, name, parent, local_rest_position, world_rest_position, and coordinate_space). Returns ok=true with has_rig=false, bones=[], and count=0 when the scene has no rig.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({

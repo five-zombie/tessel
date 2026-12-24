@@ -1,13 +1,14 @@
 use serde_json::{json, Value};
 use tessel_core::{
-    audit_mesh_uvs, evaluate_bridge_remesh_guard, expand_faces_mirror_x, validate_mesh_topology,
-    AlphaMode, AutoUnwrapParams, BillboardParams, BillboardStyle, BillboardTexturePreset, Command,
-    CsgOperation, HistoryStack, MeshBridgeMode, MeshBridgeParams, NodeId, PaletteIndex,
-    PolyGuardReport, PrimitiveAnchor, SceneState, Transform, ABSOLUTE_POLYGUARD_MAX_TRIANGLES,
-    DEFAULT_AUTO_UNWRAP_ANGLE_DEG, DEFAULT_AUTO_UNWRAP_MARGIN, DEFAULT_BILLBOARD_TEX_SIZE,
-    MAX_AUTO_UNWRAP_ANGLE_DEG, MAX_AUTO_UNWRAP_MARGIN, MAX_BILLBOARD_TEX_SIZE,
-    MAX_BRIDGE_REMESH_RESOLUTION, MAX_BRIDGE_SEGMENTS, MAX_BRIDGE_SMOOTH_ITERATIONS,
-    MIN_AUTO_UNWRAP_ANGLE_DEG, MIN_BILLBOARD_TEX_SIZE, MIN_BRIDGE_REMESH_RESOLUTION,
+    audit_mesh_uvs, evaluate_bridge_remesh_guard, evaluate_bridge_voxel_warnings,
+    expand_faces_mirror_x, validate_mesh_topology, AlphaMode, AutoUnwrapParams, BillboardParams,
+    BillboardStyle, BillboardTexturePreset, Command, CsgOperation, HistoryStack, MeshBridgeMode,
+    MeshBridgeParams, NodeId, PaletteIndex, PolyGuardReport, PrimitiveAnchor, SceneState,
+    Transform, ABSOLUTE_POLYGUARD_MAX_TRIANGLES, DEFAULT_AUTO_UNWRAP_ANGLE_DEG,
+    DEFAULT_AUTO_UNWRAP_MARGIN, DEFAULT_BILLBOARD_TEX_SIZE, MAX_AUTO_UNWRAP_ANGLE_DEG,
+    MAX_AUTO_UNWRAP_MARGIN, MAX_BILLBOARD_TEX_SIZE, MAX_BRIDGE_REMESH_RESOLUTION,
+    MAX_BRIDGE_SEGMENTS, MAX_BRIDGE_SMOOTH_ITERATIONS, MIN_AUTO_UNWRAP_ANGLE_DEG,
+    MIN_BILLBOARD_TEX_SIZE, MIN_BRIDGE_REMESH_RESOLUTION,
 };
 
 use super::helpers::{
@@ -171,7 +172,7 @@ pub(super) fn execute_boolean(
         target_node_id
     };
 
-    let (verts, faces, tris, non_manifold, boundary) = scene
+    let (verts, faces, tris, non_manifold, boundary, slivers, is_clean) = scene
         .lowpoly_meshes
         .get(&result_node_id)
         .map(|m| {
@@ -183,9 +184,11 @@ pub(super) fn execute_boolean(
                 rep.triangle_count,
                 rep.non_manifold_edges,
                 bnd,
+                rep.sliver_triangles,
+                rep.is_clean,
             )
         })
-        .unwrap_or((0, 0, 0, 0, 0));
+        .unwrap_or((0, 0, 0, 0, 0, 0, false));
 
     Ok(json!({
         "ok": true,
@@ -199,6 +202,8 @@ pub(super) fn execute_boolean(
         "triangles": tris,
         "non_manifold_edges": non_manifold,
         "boundary_edges": boundary,
+        "sliver_triangles": slivers,
+        "is_clean": is_clean,
         "is_watertight": non_manifold == 0 && boundary == 0
     }))
 }
@@ -322,12 +327,24 @@ pub(super) fn execute_bridge(
             .into_result()?
     };
 
+    let voxel_warn_inputs = if mode == MeshBridgeMode::VoxelRemesh {
+        other_node_id.and_then(|oid| {
+            let tm = scene.lowpoly_meshes.get(&target_node_id)?.clone();
+            let om = scene.lowpoly_meshes.get(&oid)?.clone();
+            let tw = scene.node_world_matrix(target_node_id);
+            let ow = scene.node_world_matrix(oid);
+            Some((tm, tw, om, ow))
+        })
+    } else {
+        None
+    };
+
     history.execute(
         scene,
         Command::BridgeLowPolyMeshes {
             target_node_id,
             other_node_id,
-            params,
+            params: params.clone(),
             delete_other,
             output_name: output_name.clone(),
         },
@@ -338,21 +355,30 @@ pub(super) fn execute_bridge(
     } else {
         target_node_id
     };
-    let (verts, faces, tris, non_manifold, boundary) = scene
+    let (verts, faces, tris, non_manifold, boundary, slivers, is_clean, voxel_warnings) = scene
         .lowpoly_meshes
         .get(&result_node_id)
         .map(|m| {
             let rep = validate_mesh_topology(m);
             let bnd = count_mesh_boundary_edges(m);
+            let vw = match voxel_warn_inputs.as_ref() {
+                Some((tm, tw, om, ow)) => {
+                    evaluate_bridge_voxel_warnings(tm, *tw, om, *ow, &params, m)
+                }
+                None => Vec::new(),
+            };
             (
                 m.vertices.len(),
                 m.faces.len(),
                 rep.triangle_count,
                 rep.non_manifold_edges,
                 bnd,
+                rep.sliver_triangles,
+                rep.is_clean,
+                vw,
             )
         })
-        .unwrap_or((0, 0, 0, 0, 0));
+        .unwrap_or((0, 0, 0, 0, 0, 0, false, Vec::new()));
 
     let mut out = json!({
         "ok": true,
@@ -366,11 +392,24 @@ pub(super) fn execute_bridge(
         "triangles": tris,
         "non_manifold_edges": non_manifold,
         "boundary_edges": boundary,
+        "sliver_triangles": slivers,
+        "is_clean": is_clean,
         "is_watertight": non_manifold == 0 && boundary == 0,
         "polyguard": polyguard_summary_json(&guard_report)
     });
-    if !guard_report.warnings.is_empty() {
-        out["warnings"] = json!(guard_report.warnings);
+    let mut all_warnings: Vec<Value> = guard_report
+        .warnings
+        .iter()
+        .filter_map(|w| serde_json::to_value(w).ok())
+        .collect();
+    for msg in voxel_warnings {
+        all_warnings.push(json!({
+            "code": "VOXEL_REMESH_RESOLUTION",
+            "message": msg
+        }));
+    }
+    if !all_warnings.is_empty() {
+        out["warnings"] = Value::Array(all_warnings);
     }
     Ok(out)
 }

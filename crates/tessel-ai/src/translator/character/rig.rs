@@ -578,10 +578,16 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "bone_id": bone_id.0 }))
         }
         "character_list_bones" => {
-            let rig = scene
-                .character_rig
-                .as_ref()
-                .ok_or_else(|| AiError::InvalidArguments("no character rig in scene".into()))?;
+            let Some(rig) = scene.character_rig.as_ref() else {
+                return Ok(json!({
+                    "ok": true,
+                    "has_rig": false,
+                    "coordinate_space": "local_rest_position is parent-relative; world_rest_position is rig world space",
+                    "bone_count": 0,
+                    "count": 0,
+                    "bones": []
+                }));
+            };
             let world_rest = rig.world_rest_matrices();
             let bones: Vec<Value> = rig
                 .bones
@@ -603,10 +609,13 @@ pub(super) fn execute(
                     })
                 })
                 .collect();
+            let count = bones.len();
             Ok(json!({
                 "ok": true,
+                "has_rig": true,
                 "coordinate_space": "local_rest_position is parent-relative; world_rest_position is rig world space",
-                "bone_count": bones.len(),
+                "bone_count": count,
+                "count": count,
                 "bones": bones
             }))
         }

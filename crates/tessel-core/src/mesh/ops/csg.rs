@@ -77,6 +77,7 @@ enum SolidClassification {
 #[derive(Debug, Clone, Copy)]
 struct InputTri {
     verts: [usize; 3],
+    orig_face: usize,
     normal: DVec3,
     d: f64,
     aabb_min: DVec3,
@@ -619,9 +620,12 @@ fn extract_input_triangles(
     rel_mat: DMat4,
     flip_winding: bool,
     pool: &mut VertexPool,
+    orig_to_pool: &mut Vec<usize>,
 ) -> Result<Vec<InputTri>, CoreError> {
+    orig_to_pool.clear();
+    orig_to_pool.resize(mesh.vertices.len(), usize::MAX);
     let mut tris = Vec::new();
-    for face in &mesh.faces {
+    for (fi, face) in mesh.faces.iter().enumerate() {
         let len = face.vertices.len();
         if len < 3 {
             continue;
@@ -647,15 +651,19 @@ fn extract_input_triangles(
                 return Err(CoreError::OutOfBounds);
             }
             let p0 = rel_mat.transform_point3(raw0.as_dvec3());
-            let (p1, p2) = if flip_winding {
+            let (p1, p2, o1, o2) = if flip_winding {
                 (
                     rel_mat.transform_point3(raw2.as_dvec3()),
                     rel_mat.transform_point3(raw1.as_dvec3()),
+                    i2,
+                    i1,
                 )
             } else {
                 (
                     rel_mat.transform_point3(raw1.as_dvec3()),
                     rel_mat.transform_point3(raw2.as_dvec3()),
+                    i1,
+                    i2,
                 )
             };
             let cross = (p1 - p0).cross(p2 - p0);
@@ -666,6 +674,9 @@ fn extract_input_triangles(
             let v0 = pool.snap_or_insert(p0);
             let v1 = pool.snap_or_insert(p1);
             let v2 = pool.snap_or_insert(p2);
+            orig_to_pool[i0] = v0;
+            orig_to_pool[o1] = v1;
+            orig_to_pool[o2] = v2;
             if v0 == v1 || v1 == v2 || v2 == v0 {
                 continue;
             }
@@ -680,6 +691,7 @@ fn extract_input_triangles(
             let d = normal.dot(q0);
             tris.push(InputTri {
                 verts: [v0, v1, v2],
+                orig_face: fi,
                 normal,
                 d,
                 aabb_min: q0.min(q1).min(q2),
@@ -1527,6 +1539,364 @@ fn count_boundary_edges(mesh: &PolyMesh) -> usize {
     super::topology::count_mesh_boundary_edges(mesh)
 }
 
+fn tri_quality_d(a: DVec3, b: DVec3, c: DVec3) -> f64 {
+    let area2 = (b - a).cross(c - a).length();
+    if !area2.is_finite() || area2 <= 1e-14 {
+        return 0.0;
+    }
+    let perim = a.distance(b) + b.distance(c) + c.distance(a);
+    if perim > 1e-12 {
+        (0.5 * area2) / (perim * perim)
+    } else {
+        0.0
+    }
+}
+
+/// Eliminates sliver triangles along the CSG intersection seam using manifold-safe edge flips
+/// (for obtuse cap slivers) and link-conditioned short-edge collapses (for needle slivers), while
+/// keeping all vertices and boundary edges of preserved untouched faces strictly pinned (`#12`).
+fn cleanup_csg_slivers(
+    positions: &[DVec3],
+    seam_tris: &mut Vec<([usize; 3], PaletteIndex)>,
+    preserved_edges: &BTreeSet<(usize, usize)>,
+    pinned_verts: &BTreeSet<usize>,
+) {
+    const SLIVER_THRESH: f64 = 1.5e-3;
+    if seam_tris.len() < 2 {
+        return;
+    }
+
+    let has_any_sliver = |tris: &[([usize; 3], PaletteIndex)]| -> bool {
+        tris.iter().any(|(v, _)| {
+            tri_quality_d(positions[v[0]], positions[v[1]], positions[v[2]]) < SLIVER_THRESH
+        })
+    };
+    if !has_any_sliver(seam_tris) {
+        return;
+    }
+
+    // Build full static adjacency for preserved faces (immutable during seam cleanup).
+    let mut preserved_adj: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for &(u, v) in preserved_edges {
+        preserved_adj.entry(u).or_default().insert(v);
+        preserved_adj.entry(v).or_default().insert(u);
+    }
+
+    // Pass A: Manifold-safe edge flips on obtuse cap slivers.
+    type SeamEdgeIncidence = Vec<(usize, usize, usize)>;
+    for _pass in 0..4 {
+        let mut edge_map: BTreeMap<(usize, usize), SeamEdgeIncidence> = BTreeMap::new();
+        for (ti, (v, _)) in seam_tris.iter().enumerate() {
+            for k in 0..3 {
+                let a = v[k];
+                let b = v[(k + 1) % 3];
+                edge_map
+                    .entry(canon_edge(a, b))
+                    .or_default()
+                    .push((ti, a, b));
+            }
+        }
+        let mut flipped_any = false;
+        let mut touched: BTreeSet<usize> = BTreeSet::new();
+        let n = seam_tris.len();
+        for ti in 0..n {
+            if touched.contains(&ti) {
+                continue;
+            }
+            let (v0, mat0) = seam_tris[ti];
+            let q0 = tri_quality_d(positions[v0[0]], positions[v0[1]], positions[v0[2]]);
+            if q0 >= SLIVER_THRESH {
+                continue;
+            }
+            // Pick the longest edge of the sliver triangle as flip candidate.
+            let mut best_k = 0usize;
+            let mut best_len_sq = -1.0_f64;
+            for k in 0..3 {
+                let l2 = positions[v0[k]].distance_squared(positions[v0[(k + 1) % 3]]);
+                if l2 > best_len_sq {
+                    best_len_sq = l2;
+                    best_k = k;
+                }
+            }
+            let a = v0[best_k];
+            let b = v0[(best_k + 1) % 3];
+            let opp0 = v0[(best_k + 2) % 3];
+            let ce = canon_edge(a, b);
+            if preserved_edges.contains(&ce) {
+                continue;
+            }
+            let Some(inc) = edge_map.get(&ce) else {
+                continue;
+            };
+            if inc.len() != 2 {
+                continue;
+            }
+            let other = if inc[0].0 == ti { inc[1] } else { inc[0] };
+            let (tj, oa, ob) = other;
+            if touched.contains(&tj) || tj == ti || !(oa == b && ob == a) {
+                continue;
+            }
+            let (v1, mat1) = seam_tris[tj];
+            if mat0 != mat1 {
+                continue;
+            }
+            let Some(&opp1) = v1.iter().find(|&&vi| vi != a && vi != b) else {
+                continue;
+            };
+            if opp0 == opp1 {
+                continue;
+            }
+            let new_ce = canon_edge(opp0, opp1);
+            if preserved_edges.contains(&new_ce) || edge_map.contains_key(&new_ce) {
+                continue;
+            }
+            let q1 = tri_quality_d(positions[v1[0]], positions[v1[1]], positions[v1[2]]);
+            let n1_raw =
+                (positions[v1[1]] - positions[v1[0]]).cross(positions[v1[2]] - positions[v1[0]]);
+            let n1_len = n1_raw.length();
+            if n1_len <= 1e-12 {
+                continue;
+            }
+            let n_ref = n1_raw / n1_len;
+
+            // Flipped pair preserving CCW orientation of (a,b,opp0) + (b,a,opp1):
+            // (a, opp1, opp0) and (opp1, b, opp0).
+            let nt0 = [a, opp1, opp0];
+            let nt1 = [opp1, b, opp0];
+            let nn0 = (positions[nt0[1]] - positions[nt0[0]])
+                .cross(positions[nt0[2]] - positions[nt0[0]]);
+            let nn1 = (positions[nt1[1]] - positions[nt1[0]])
+                .cross(positions[nt1[2]] - positions[nt1[0]]);
+            let nl0 = nn0.length();
+            let nl1 = nn1.length();
+            if nl0 <= 1e-12 || nl1 <= 1e-12 {
+                continue;
+            }
+            if (nn0 / nl0).dot(n_ref) < 0.35 || (nn1 / nl1).dot(n_ref) < 0.35 {
+                continue;
+            }
+            let nq0 = tri_quality_d(positions[nt0[0]], positions[nt0[1]], positions[nt0[2]]);
+            let nq1 = tri_quality_d(positions[nt1[0]], positions[nt1[1]], positions[nt1[2]]);
+            if nq0.min(nq1) > q0.min(q1) + 1e-4 {
+                seam_tris[ti].0 = nt0;
+                seam_tris[tj].0 = nt1;
+                touched.insert(ti);
+                touched.insert(tj);
+                flipped_any = true;
+            }
+        }
+        if !flipped_any {
+            break;
+        }
+    }
+
+    // Pass B: Link-conditioned short-edge collapse for needle slivers.
+    for _pass in 0..8 {
+        if !has_any_sliver(seam_tris) {
+            break;
+        }
+        let mut collapsed_any = false;
+        let mut ti = 0usize;
+        while ti < seam_tris.len() {
+            let (v, _) = seam_tris[ti];
+            let q = tri_quality_d(positions[v[0]], positions[v[1]], positions[v[2]]);
+            if q >= SLIVER_THRESH {
+                ti += 1;
+                continue;
+            }
+            // Pick shortest edge of the sliver triangle.
+            let mut edges_by_len = [
+                (
+                    positions[v[0]].distance_squared(positions[v[1]]),
+                    v[0],
+                    v[1],
+                ),
+                (
+                    positions[v[1]].distance_squared(positions[v[2]]),
+                    v[1],
+                    v[2],
+                ),
+                (
+                    positions[v[2]].distance_squared(positions[v[0]]),
+                    v[2],
+                    v[0],
+                ),
+            ];
+            edges_by_len.sort_by(|x, y| x.0.total_cmp(&y.0));
+
+            let mut did_collapse = false;
+            for &(_, a, b) in &edges_by_len {
+                let ce = canon_edge(a, b);
+                if preserved_edges.contains(&ce) {
+                    continue;
+                }
+                let a_pinned = pinned_verts.contains(&a);
+                let b_pinned = pinned_verts.contains(&b);
+                if a_pinned && b_pinned {
+                    continue;
+                }
+
+                // Collect all seam triangles incident to edge (a, b) and full neighbor sets of a & b.
+                let mut inc_edge_tris = Vec::new();
+                let mut nbr_a: BTreeSet<usize> = preserved_adj.get(&a).cloned().unwrap_or_default();
+                let mut nbr_b: BTreeSet<usize> = preserved_adj.get(&b).cloned().unwrap_or_default();
+                let mut inc_a_tris = Vec::new();
+                let mut inc_b_tris = Vec::new();
+
+                for (idx, (tv, _)) in seam_tris.iter().enumerate() {
+                    let has_a = tv.contains(&a);
+                    let has_b = tv.contains(&b);
+                    if has_a {
+                        inc_a_tris.push(idx);
+                        for &u in tv {
+                            if u != a {
+                                nbr_a.insert(u);
+                            }
+                        }
+                    }
+                    if has_b {
+                        inc_b_tris.push(idx);
+                        for &u in tv {
+                            if u != b {
+                                nbr_b.insert(u);
+                            }
+                        }
+                    }
+                    if has_a && has_b {
+                        inc_edge_tris.push(idx);
+                    }
+                }
+                if inc_edge_tris.len() != 2 {
+                    continue;
+                }
+                let t0_idx = inc_edge_tris[0];
+                let t1_idx = inc_edge_tris[1];
+                let opp0 = seam_tris[t0_idx]
+                    .0
+                    .iter()
+                    .copied()
+                    .find(|&u| u != a && u != b);
+                let opp1 = seam_tris[t1_idx]
+                    .0
+                    .iter()
+                    .copied()
+                    .find(|&u| u != a && u != b);
+                let (Some(c), Some(d)) = (opp0, opp1) else {
+                    continue;
+                };
+                if c == d {
+                    continue;
+                }
+                // Exact manifold link condition: common neighbors of a and b must be EXACTLY {c, d}.
+                let common: BTreeSet<usize> = nbr_a.intersection(&nbr_b).copied().collect();
+                if common.len() != 2 || !common.contains(&c) || !common.contains(&d) {
+                    continue;
+                }
+
+                // Candidate collapse directions: (keep, drop).
+                let candidates: Vec<(usize, usize)> = if a_pinned {
+                    vec![(a, b)]
+                } else if b_pinned {
+                    vec![(b, a)]
+                } else {
+                    vec![(a, b), (b, a)]
+                };
+
+                let mut chosen: Option<(usize, usize, f64)> = None;
+                for (keep, drop) in candidates {
+                    let drop_tris = if drop == a { &inc_a_tris } else { &inc_b_tris };
+                    let mut valid = true;
+                    let mut worst_new_q = f64::INFINITY;
+                    let mut new_sorted_keys: BTreeSet<[usize; 3]> = BTreeSet::new();
+                    for &idx in drop_tris {
+                        if idx == t0_idx || idx == t1_idx {
+                            continue;
+                        }
+                        let old_v = seam_tris[idx].0;
+                        let new_v = [
+                            if old_v[0] == drop { keep } else { old_v[0] },
+                            if old_v[1] == drop { keep } else { old_v[1] },
+                            if old_v[2] == drop { keep } else { old_v[2] },
+                        ];
+                        if new_v[0] == new_v[1] || new_v[1] == new_v[2] || new_v[2] == new_v[0] {
+                            valid = false;
+                            break;
+                        }
+                        let mut key = new_v;
+                        key.sort_unstable();
+                        if !new_sorted_keys.insert(key) {
+                            valid = false;
+                            break;
+                        }
+                        let old_n = (positions[old_v[1]] - positions[old_v[0]])
+                            .cross(positions[old_v[2]] - positions[old_v[0]]);
+                        let new_n = (positions[new_v[1]] - positions[new_v[0]])
+                            .cross(positions[new_v[2]] - positions[new_v[0]]);
+                        let old_len = old_n.length();
+                        let new_len = new_n.length();
+                        if new_len <= 1e-12 {
+                            valid = false;
+                            break;
+                        }
+                        let old_q = tri_quality_d(
+                            positions[old_v[0]],
+                            positions[old_v[1]],
+                            positions[old_v[2]],
+                        );
+                        let new_q = tri_quality_d(
+                            positions[new_v[0]],
+                            positions[new_v[1]],
+                            positions[new_v[2]],
+                        );
+                        if old_q >= SLIVER_THRESH
+                            && old_len > 1e-12
+                            && (new_n / new_len).dot(old_n / old_len) < 0.25
+                        {
+                            valid = false;
+                            break;
+                        }
+                        if new_q < SLIVER_THRESH && new_q < old_q {
+                            valid = false;
+                            break;
+                        }
+                        worst_new_q = worst_new_q.min(new_q);
+                    }
+                    if valid && chosen.is_none_or(|(_, _, best_q)| worst_new_q > best_q) {
+                        chosen = Some((keep, drop, worst_new_q));
+                    }
+                }
+
+                if let Some((keep, drop, _)) = chosen {
+                    // Remove the 2 collapsed triangles and remap `drop -> keep` on all other seam tris.
+                    let (hi, lo) = if t0_idx > t1_idx {
+                        (t0_idx, t1_idx)
+                    } else {
+                        (t1_idx, t0_idx)
+                    };
+                    seam_tris.swap_remove(hi);
+                    seam_tris.swap_remove(lo);
+                    for (tv, _) in seam_tris.iter_mut() {
+                        for slot in tv.iter_mut() {
+                            if *slot == drop {
+                                *slot = keep;
+                            }
+                        }
+                    }
+                    collapsed_any = true;
+                    did_collapse = true;
+                    break;
+                }
+            }
+            if !did_collapse {
+                ti += 1;
+            }
+        }
+        if !collapsed_any {
+            break;
+        }
+    }
+}
+
 fn run_csg_pass(
     mesh_a: &PolyMesh,
     mesh_b: &PolyMesh,
@@ -1535,9 +1905,17 @@ fn run_csg_pass(
 ) -> Result<PolyMesh, CoreError> {
     let flip_b = b_to_a.determinant() < 0.0;
     let mut pool = VertexPool::new(WELD_TOL);
+    let mut orig_to_pool_a: Vec<usize> = Vec::new();
+    let mut orig_to_pool_b: Vec<usize> = Vec::new();
 
-    let tris_a = extract_input_triangles(mesh_a, DMat4::IDENTITY, false, &mut pool)?;
-    let tris_b = extract_input_triangles(mesh_b, b_to_a, flip_b, &mut pool)?;
+    let tris_a = extract_input_triangles(
+        mesh_a,
+        DMat4::IDENTITY,
+        false,
+        &mut pool,
+        &mut orig_to_pool_a,
+    )?;
+    let tris_b = extract_input_triangles(mesh_b, b_to_a, flip_b, &mut pool, &mut orig_to_pool_b)?;
     if tris_a.is_empty() || tris_b.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
@@ -1593,7 +1971,7 @@ fn run_csg_pass(
                          cons: &[TriConstraints],
                          edge_splits: &mut BTreeMap<(usize, usize), BTreeSet<usize>>,
                          pool_mut: &mut VertexPool|
-     -> Vec<([usize; 3], DVec3, PaletteIndex)> {
+     -> Vec<(usize, [usize; 3], DVec3, PaletteIndex)> {
         let mut results: Vec<Vec<[usize; 3]>> = Vec::with_capacity(tris.len());
         for _pass in 0..4 {
             results.clear();
@@ -1621,7 +1999,7 @@ fn run_csg_pass(
         for (ti, subs) in results.into_iter().enumerate() {
             let tri = &tris[ti];
             for verts in subs {
-                flat.push((verts, tri.normal, tri.material));
+                flat.push((ti, verts, tri.normal, tri.material));
             }
         }
         flat
@@ -1630,11 +2008,56 @@ fn run_csg_pass(
     let subs_a = subdivide_all(&tris_a, &cons_a, &mut edge_splits_a, &mut pool);
     let subs_b = subdivide_all(&tris_b, &cons_b, &mut edge_splits_b, &mut pool);
 
+    // Identify original faces of `mesh_a` that were 100% untouched by intersection constraints and
+    // boundary edge splits so unaffected curved regions preserve their original quad topology,
+    // UVs, and smooth vertex normals without patchy diagonal triangulation (`#12`).
+    let mut face_a_untouched = vec![true; mesh_a.faces.len()];
+    let mut face_a_tri_total = vec![0usize; mesh_a.faces.len()];
+    for (ti, tri) in tris_a.iter().enumerate() {
+        let fi = tri.orig_face;
+        face_a_tri_total[fi] += 1;
+        if !cons_a[ti].segments.is_empty() || !cons_a[ti].points.is_empty() {
+            face_a_untouched[fi] = false;
+        }
+    }
+    for (fi, face) in mesh_a.faces.iter().enumerate() {
+        if !face_a_untouched[fi] || face.vertices.len() < 3 {
+            continue;
+        }
+        // Only preserve polygons whose vertices all map cleanly to distinct pool vertices
+        // and none of whose perimeter edges were split by neighboring triangles.
+        let mut mapped_ok = true;
+        let n = face.vertices.len();
+        for k in 0..n {
+            let va = orig_to_pool_a
+                .get(face.vertices[k])
+                .copied()
+                .unwrap_or(usize::MAX);
+            let vb = orig_to_pool_a
+                .get(face.vertices[(k + 1) % n])
+                .copied()
+                .unwrap_or(usize::MAX);
+            if va == usize::MAX || vb == usize::MAX || va == vb {
+                mapped_ok = false;
+                break;
+            }
+            if edge_splits_a.contains_key(&canon_edge(va, vb)) {
+                mapped_ok = false;
+                break;
+            }
+        }
+        if !mapped_ok {
+            face_a_untouched[fi] = false;
+        }
+    }
+
     // Classify every sub-triangle and collect kept triangles.
     let mut query_buf = Vec::new();
-    let mut kept_tris: Vec<([usize; 3], PaletteIndex)> = Vec::new();
+    let mut kept_a_tris: Vec<(usize, [usize; 3], PaletteIndex, bool)> = Vec::new();
+    let mut face_a_kept_unflipped = vec![0usize; mesh_a.faces.len()];
+    let mut kept_b_tris: Vec<([usize; 3], PaletteIndex)> = Vec::new();
 
-    for (verts, normal, mat) in subs_a {
+    for (ti, verts, normal, mat) in subs_a {
         let centroid =
             (pool.positions[verts[0]] + pool.positions[verts[1]] + pool.positions[verts[2]]) / 3.0;
         let class = classify_point_against_solid(
@@ -1651,11 +2074,15 @@ fn run_csg_pass(
             } else {
                 verts
             };
-            kept_tris.push((out_v, mat));
+            let orig_fi = tris_a[ti].orig_face;
+            if !flip {
+                face_a_kept_unflipped[orig_fi] += 1;
+            }
+            kept_a_tris.push((orig_fi, out_v, mat, flip));
         }
     }
 
-    for (verts, normal, mat) in subs_b {
+    for (_ti, verts, normal, mat) in subs_b {
         let centroid =
             (pool.positions[verts[0]] + pool.positions[verts[1]] + pool.positions[verts[2]]) / 3.0;
         let class = classify_point_against_solid(
@@ -1672,23 +2099,62 @@ fn run_csg_pass(
             } else {
                 verts
             };
-            kept_tris.push((out_v, mat));
+            kept_b_tris.push((out_v, mat));
         }
     }
 
-    if kept_tris.is_empty() || kept_tris.len() > MAX_CSG_OUTPUT_TRIANGLES {
+    // Separate completely preserved untouched faces of `mesh_a` from CSG seam triangles.
+    type PreservedPoolFace = (Vec<usize>, PaletteIndex, Vec<[f32; 2]>);
+    let mut preserved_face_ids = vec![false; mesh_a.faces.len()];
+    let mut preserved_faces_pool: Vec<PreservedPoolFace> = Vec::new();
+    let mut preserved_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut pinned_verts: BTreeSet<usize> = BTreeSet::new();
+
+    for (fi, face) in mesh_a.faces.iter().enumerate() {
+        if face_a_untouched[fi]
+            && face_a_tri_total[fi] > 0
+            && face_a_kept_unflipped[fi] == face_a_tri_total[fi]
+        {
+            let pool_verts: Vec<usize> =
+                face.vertices.iter().map(|&vi| orig_to_pool_a[vi]).collect();
+            let n = pool_verts.len();
+            for k in 0..n {
+                let a = pool_verts[k];
+                let b = pool_verts[(k + 1) % n];
+                preserved_edges.insert(canon_edge(a, b));
+                pinned_verts.insert(a);
+            }
+            preserved_face_ids[fi] = true;
+            preserved_faces_pool.push((pool_verts, face.material, face.uvs.clone()));
+        }
+    }
+
+    let mut seam_tris_raw: Vec<([usize; 3], PaletteIndex)> = Vec::new();
+    for (orig_fi, v, mat, _) in kept_a_tris {
+        if !preserved_face_ids[orig_fi] {
+            seam_tris_raw.push((v, mat));
+        }
+    }
+    seam_tris_raw.extend(kept_b_tris);
+
+    let total_est_tris = seam_tris_raw.len()
+        + preserved_faces_pool
+            .iter()
+            .map(|(v, _, _)| v.len().saturating_sub(2))
+            .sum::<usize>();
+    if total_est_tris == 0 || total_est_tris > MAX_CSG_OUTPUT_TRIANGLES {
         return Err(CoreError::OutOfBounds);
     }
 
-    // Deduplicate identical / exact-opposite triangles cleanly.
+    // Deduplicate identical / exact-opposite seam triangles cleanly.
     let mut seen_sorted: BTreeMap<[usize; 3], usize> = BTreeMap::new();
-    let mut deduped: Vec<Option<([usize; 3], PaletteIndex)>> = Vec::with_capacity(kept_tris.len());
-    for (v, mat) in kept_tris {
+    let mut deduped: Vec<Option<([usize; 3], PaletteIndex)>> =
+        Vec::with_capacity(seam_tris_raw.len());
+    for (v, mat) in seam_tris_raw {
         let mut key = v;
         key.sort_unstable();
         if let Some(&prev_idx) = seen_sorted.get(&key) {
             if let Some((prev_v, _)) = deduped[prev_idx] {
-                // Check orientation parity: if opposite winding, cancel both; if same winding, drop duplicate.
                 let same_orient = (prev_v[0] == v[0] && prev_v[1] == v[1])
                     || (prev_v[1] == v[0] && prev_v[2] == v[1])
                     || (prev_v[2] == v[0] && prev_v[0] == v[1]);
@@ -1702,65 +2168,125 @@ fn run_csg_pass(
         seen_sorted.insert(key, idx);
         deduped.push(Some((v, mat)));
     }
+    let seam_tris: Vec<([usize; 3], PaletteIndex)> = deduped.into_iter().flatten().collect();
 
-    // Compact used vertices deterministically into output `PolyMesh`.
-    let mut vert_remap: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut out_vertices: Vec<Vec3> = Vec::new();
-    let mut out_faces: Vec<Face> = Vec::new();
+    let build_mesh_from_parts = |pool_pos: &[DVec3],
+                                 preserved: &[PreservedPoolFace],
+                                 seam: &[([usize; 3], PaletteIndex)]|
+     -> Result<PolyMesh, CoreError> {
+        let mut vert_remap: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut out_vertices: Vec<Vec3> = Vec::new();
+        let mut out_faces: Vec<Face> = Vec::with_capacity(preserved.len() + seam.len());
 
-    for item in deduped.into_iter().flatten() {
-        let (v, mat) = item;
-        let mut mapped = [0usize; 3];
-        for (slot, &old_vi) in v.iter().enumerate() {
-            let new_vi = *vert_remap.entry(old_vi).or_insert_with(|| {
+        let mut map_v = |old_vi: usize| -> usize {
+            *vert_remap.entry(old_vi).or_insert_with(|| {
                 let id = out_vertices.len();
-                out_vertices.push(pool.positions[old_vi].as_vec3());
+                out_vertices.push(pool_pos[old_vi].as_vec3());
                 id
-            });
-            mapped[slot] = new_vi;
-        }
-        let p0 = out_vertices[mapped[0]];
-        let p1 = out_vertices[mapped[1]];
-        let p2 = out_vertices[mapped[2]];
-        if (p1 - p0).cross(p2 - p0).length_squared() > 1e-12 {
-            out_faces.push(Face::new(mapped.to_vec(), mat));
-        }
-    }
+            })
+        };
 
-    if out_faces.is_empty() {
-        return Err(CoreError::OutOfBounds);
-    }
+        for (pv, mat, uvs) in preserved {
+            let mapped: Vec<usize> = pv.iter().map(|&old_vi| map_v(old_vi)).collect();
+            if uvs.len() == mapped.len() {
+                out_faces.push(Face::with_uvs(mapped, *mat, uvs.clone()));
+            } else {
+                out_faces.push(Face::new(mapped, *mat));
+            }
+        }
+        for &(v, mat) in seam {
+            let p0 = pool_pos[v[0]].as_vec3();
+            let p1 = pool_pos[v[1]].as_vec3();
+            let p2 = pool_pos[v[2]].as_vec3();
+            if (p1 - p0).cross(p2 - p0).length_squared() > 1e-12 {
+                let mapped = [map_v(v[0]), map_v(v[1]), map_v(v[2])];
+                out_faces.push(Face::new(mapped.to_vec(), mat));
+            }
+        }
+        if out_faces.is_empty() {
+            return Err(CoreError::OutOfBounds);
+        }
 
-    let mut out_mesh = PolyMesh {
-        vertices: out_vertices,
-        faces: out_faces,
-        texture: mesh_a.texture.clone(),
-        normal_map: mesh_a.normal_map.clone(),
-        ao_map: mesh_a.ao_map.clone(),
-        roughness_map: mesh_a.roughness_map.clone(),
-        lightmap: None,
-        matcap_map: mesh_a.matcap_map.clone(),
-        face_sdf_map: mesh_a.face_sdf_map.clone(),
-        hatching_ramp_map: mesh_a.hatching_ramp_map.clone(),
-        paint_layers: mesh_a.paint_layers.clone(),
-        active_paint_layer: mesh_a.active_paint_layer,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        primitive_segments: None,
-        version: Default::default(),
-        cached_local_bounds: Default::default(),
-        cached_bvh: Default::default(),
-        smooth_shading: mesh_a.smooth_shading,
-        auto_smooth_angle_deg: mesh_a.auto_smooth_angle_deg,
-        material: mesh_a.material,
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
+        // Preserve explicit proxy normals for surviving original vertices of `mesh_a`.
+        let mut out_proxy_normals = BTreeMap::new();
+        for (&orig_vi, &nrm) in &mesh_a.proxy_normals {
+            if let Some(&out_vi) = orig_to_pool_a
+                .get(orig_vi)
+                .copied()
+                .filter(|&pv| pv != usize::MAX)
+                .and_then(|pv| vert_remap.get(&pv))
+            {
+                out_proxy_normals.insert(out_vi, nrm);
+            }
+        }
+
+        let mut out_mesh = PolyMesh {
+            vertices: out_vertices,
+            faces: out_faces,
+            texture: mesh_a.texture.clone(),
+            normal_map: mesh_a.normal_map.clone(),
+            ao_map: mesh_a.ao_map.clone(),
+            roughness_map: mesh_a.roughness_map.clone(),
+            lightmap: None,
+            matcap_map: mesh_a.matcap_map.clone(),
+            face_sdf_map: mesh_a.face_sdf_map.clone(),
+            hatching_ramp_map: mesh_a.hatching_ramp_map.clone(),
+            paint_layers: mesh_a.paint_layers.clone(),
+            active_paint_layer: mesh_a.active_paint_layer,
+            vertex_colors: BTreeMap::new(),
+            crease_edges: Vec::new(),
+            uv_seams: Vec::new(),
+            proxy_normals: out_proxy_normals,
+            modifiers: Vec::new(),
+            primitive_segments: None,
+            version: Default::default(),
+            cached_local_bounds: Default::default(),
+            cached_bvh: Default::default(),
+            smooth_shading: mesh_a.smooth_shading,
+            auto_smooth_angle_deg: mesh_a.auto_smooth_angle_deg,
+            material: mesh_a.material,
+            skin_weights: BTreeMap::new(),
+            morphs: Default::default(),
+        };
+        let _ = remerge_coplanar_quads(&mut out_mesh);
+        Ok(out_mesh)
     };
-    let _ = remerge_coplanar_quads(&mut out_mesh);
-    Ok(out_mesh)
+
+    let baseline_mesh = build_mesh_from_parts(&pool.positions, &preserved_faces_pool, &seam_tris)?;
+    let base_rep = validate_mesh_topology(&baseline_mesh);
+    if base_rep.sliver_triangles > 0 {
+        let base_bnd = count_boundary_edges(&baseline_mesh);
+        let mut cleaned_seam = seam_tris.clone();
+        cleanup_csg_slivers(
+            &pool.positions,
+            &mut cleaned_seam,
+            &preserved_edges,
+            &pinned_verts,
+        );
+        if let Ok(cleaned_mesh) =
+            build_mesh_from_parts(&pool.positions, &preserved_faces_pool, &cleaned_seam)
+        {
+            let clean_rep = validate_mesh_topology(&cleaned_mesh);
+            let clean_bnd = count_boundary_edges(&cleaned_mesh);
+            if clean_rep.non_manifold_edges <= base_rep.non_manifold_edges
+                && clean_bnd <= base_bnd
+                && (
+                    clean_rep.non_manifold_edges,
+                    clean_bnd,
+                    clean_rep.sliver_triangles,
+                    clean_rep.degenerate_normals,
+                ) < (
+                    base_rep.non_manifold_edges,
+                    base_bnd,
+                    base_rep.sliver_triangles,
+                    base_rep.degenerate_normals,
+                )
+            {
+                return Ok(cleaned_mesh);
+            }
+        }
+    }
+    Ok(baseline_mesh)
 }
 
 /// Dissolves unnecessary interior triangulation diagonals shared by coplanar, same-material
@@ -1975,7 +2501,7 @@ pub fn boolean_meshes(
         Ok(mesh) => {
             let report = validate_mesh_topology(&mesh);
             let boundary = count_boundary_edges(&mesh);
-            if report.non_manifold_edges == 0 && boundary == 0 {
+            if report.non_manifold_edges == 0 && boundary == 0 && report.sliver_triangles == 0 {
                 return Ok(CsgBooleanResult {
                     mesh,
                     operation,
@@ -1985,12 +2511,16 @@ pub fn boolean_meshes(
                     used_perturbation_retry: false,
                 });
             }
-            // Retry once with deterministic micro-perturbation to break pathological grazing degeneracies.
+            // Retry once with deterministic micro-perturbation to break pathological grazing degeneracies or slivers.
             let jitter = DMat4::from_translation(DVec3::new(3.1e-5, 4.7e-5, 2.3e-5));
             if let Ok(retried) = run_csg_pass(mesh_a, mesh_b, jitter * b_to_a, operation) {
                 let r_report = validate_mesh_topology(&retried);
                 let r_boundary = count_boundary_edges(&retried);
-                if (r_report.non_manifold_edges, r_boundary) < (report.non_manifold_edges, boundary)
+                if (
+                    r_report.non_manifold_edges,
+                    r_boundary,
+                    r_report.sliver_triangles,
+                ) < (report.non_manifold_edges, boundary, report.sliver_triangles)
                 {
                     return Ok(CsgBooleanResult {
                         mesh: retried,
@@ -2180,6 +2710,68 @@ mod tests {
         assert!(
             quad_count >= 4,
             "coplanar quad re-merging must dissolve flat CSG diagonals into clean quads (got {quad_count} quads)"
+        );
+    }
+
+    #[test]
+    fn issue12_csg_difference_on_curved_remeshed_head_avoids_slivers_and_preserves_unaffected_quads(
+    ) {
+        use crate::mesh::ops::{bridge_meshes, MeshBridgeMode, MeshBridgeParams};
+        let skin = PaletteIndex::new(1).unwrap();
+        let socket_mat = PaletteIndex::new(3).unwrap();
+        let cranium = create_primitive(PrimitiveKind::Sphere, 1.0, skin);
+        let jaw = create_primitive(PrimitiveKind::Sphere, 0.75, skin);
+        let jaw_world = Mat4::from_translation(Vec3::new(0.0, -0.35, 0.15));
+        let mut head = bridge_meshes(
+            &cranium,
+            Mat4::IDENTITY,
+            Some((&jaw, jaw_world)),
+            &MeshBridgeParams {
+                mode: MeshBridgeMode::VoxelRemesh,
+                resolution: 22,
+                blend_radius: 0.08,
+                smooth_iterations: 2,
+                ..MeshBridgeParams::default()
+            },
+        )
+        .unwrap()
+        .mesh;
+        head.smooth_shading = true;
+        head.auto_smooth_angle_deg = Some(52.0);
+        let orig_quad_count = head.faces.iter().filter(|f| f.vertices.len() == 4).count();
+        assert!(orig_quad_count > 100);
+
+        let eye_cutter = create_primitive(PrimitiveKind::Sphere, 0.28, socket_mat);
+        let cutter_world = Mat4::from_translation(Vec3::new(0.18, 0.55, 0.44));
+        let res = boolean_meshes(
+            &head,
+            Mat4::IDENTITY,
+            &eye_cutter,
+            cutter_world,
+            CsgOperation::Difference,
+        )
+        .unwrap();
+        let topo = validate_mesh_topology(&res.mesh);
+        assert_eq!(
+            topo.non_manifold_edges, 0,
+            "expected 0 non-manifold edges: {topo:?}"
+        );
+        assert_eq!(res.boundary_edges, 0, "expected watertight result");
+        assert_eq!(
+            topo.sliver_triangles, 0,
+            "expected 0 sliver triangles: {topo:?}"
+        );
+        assert!(topo.is_clean, "expected clean CSG mesh: {topo:?}");
+
+        let preserved_quads = res
+            .mesh
+            .faces
+            .iter()
+            .filter(|f| f.vertices.len() == 4)
+            .count();
+        assert!(
+            preserved_quads * 10 >= orig_quad_count * 7,
+            "unaffected curved cranium quads must remain intact (orig={orig_quad_count}, after={preserved_quads})"
         );
     }
 }
