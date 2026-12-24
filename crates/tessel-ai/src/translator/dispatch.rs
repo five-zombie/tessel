@@ -2196,6 +2196,53 @@ pub fn resolve_grouped_tool_call(
     Ok(Some((entry.legacy_name, Value::Object(patched))))
 }
 
+/// Normalizes grouped `inner_action_key` aliases (`checkpoint_action`, `preset_action`,
+/// `history_action`, `clip_action`, `sub_action`) and [`GROUPED_PARAM_ALIASES`] when a legacy tool
+/// name is invoked directly or inside `tessel_change(action="batch" | "apply")` (`#18`).
+///
+/// Returns `Some(patched_args)` only when at least one key was rewritten.
+pub fn normalize_legacy_tool_args(legacy_name: &str, args: &Value) -> Option<Value> {
+    let obj = args.as_object()?;
+    let mut patched: Option<Map<String, Value>> = None;
+
+    if let Some(entry) = GROUPED_TOOL_DISPATCH
+        .iter()
+        .find(|e| e.legacy_name == legacy_name && e.inner_action_key.is_some())
+    {
+        let inner_key = entry.inner_action_key?;
+        let has_action = obj.get("action").is_some_and(|v| !v.is_null());
+        if !has_action {
+            let has_inner = obj.get(inner_key).is_some_and(|v| !v.is_null());
+            let has_sub = obj.get("sub_action").is_some_and(|v| !v.is_null());
+            if has_inner || has_sub {
+                let map = patched.get_or_insert_with(|| obj.clone());
+                let forwarded = map
+                    .remove(inner_key)
+                    .filter(|v| !v.is_null())
+                    .or_else(|| map.remove("sub_action").filter(|v| !v.is_null()));
+                if let Some(val) = forwarded {
+                    map.insert("action".to_string(), val);
+                }
+            }
+        }
+    }
+
+    for alias in GROUPED_PARAM_ALIASES {
+        if alias.legacy_name == legacy_name {
+            let has_canonical = obj.get(alias.legacy_key).is_some_and(|v| !v.is_null());
+            let has_grouped = obj.get(alias.grouped_key).is_some_and(|v| !v.is_null());
+            if !has_canonical && has_grouped {
+                let map = patched.get_or_insert_with(|| obj.clone());
+                if let Some(val) = map.remove(alias.grouped_key).filter(|v| !v.is_null()) {
+                    map.insert(alias.legacy_key.to_string(), val);
+                }
+            }
+        }
+    }
+
+    patched.map(Value::Object)
+}
+
 /// Internal `params` key populated by [`normalize_mcp_tools_call_request`] so downstream MCP
 /// mode checks (`MG-02`) and `GS4` self-healing validation hints (`MG-01`) retain the original
 /// grouped `(group, action)` identity across both stdio and HTTP transports.

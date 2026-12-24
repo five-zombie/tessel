@@ -135,8 +135,13 @@ pub(super) fn target_replaces_whole_scene(item: &Value) -> bool {
 }
 
 fn parse_target_group_path(item: &Value) -> Result<Option<GroupPath>, AiError> {
-    match item.get("group_path") {
-        None | Some(Value::Null) => Ok(None),
+    let raw_val = item.get("group_path").filter(|v| !v.is_null()).or_else(|| {
+        item.get("arguments")
+            .and_then(|a| a.get("group_path"))
+            .filter(|v| !v.is_null())
+    });
+    match raw_val {
+        None => Ok(None),
         Some(Value::String(raw)) => Ok(Some(GroupPath::new(raw.trim())?)),
         Some(_) => Err(AiError::InvalidArguments(
             "'group_path' must be a string".into(),
@@ -308,7 +313,11 @@ pub(super) fn execute_tessel_change(
             let (sub_name, sub_args) =
                 match super::dispatch::resolve_grouped_tool_call(sub_name, &sub_args)? {
                     Some((legacy_name, legacy_args)) => (legacy_name, legacy_args),
-                    None => (sub_name, sub_args),
+                    None => {
+                        let norm = super::dispatch::normalize_legacy_tool_args(sub_name, &sub_args)
+                            .unwrap_or(sub_args);
+                        (sub_name, norm)
+                    }
                 };
             if matches!(
                 sub_name,
@@ -588,7 +597,11 @@ pub(super) fn execute_tessel_change(
         let (sub_name, sub_args) =
             match super::dispatch::resolve_grouped_tool_call(sub_name, &sub_args) {
                 Ok(Some((legacy_name, legacy_args))) => (legacy_name, legacy_args),
-                Ok(None) => (sub_name, sub_args),
+                Ok(None) => {
+                    let norm = super::dispatch::normalize_legacy_tool_args(sub_name, &sub_args)
+                        .unwrap_or(sub_args);
+                    (sub_name, norm)
+                }
                 Err(dispatch_err) => {
                     if let Err(e) = abort_or_record(
                         abs_idx,

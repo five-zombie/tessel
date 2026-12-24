@@ -1633,14 +1633,15 @@ fn mcp_v19_batch_atomic_rollback_weld_and_flip_normals() {
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
 
-    // 1. Atomic scene_batch succeeds and returns per-call results
+    // 1. Atomic scene_batch succeeds and returns per-call results (explicitly opting out of
+    //    default mirror seam-welding here so step 2 can exercise standalone mesh_weld_vertices).
     let ok = execute_tool_call(
         "scene_batch",
         &json!({
             "calls": [
                 { "name": "mesh_create_primitive", "arguments": { "name": "Half", "kind": "cube", "size": 1.0, "palette_index": 4, "position": [0.5, 0.0, 0.0] } },
                 { "name": "mesh_apply_transform", "arguments": {} },
-                { "name": "mesh_mirror", "arguments": { "axis": "x", "merge_original": true } }
+                { "name": "mesh_mirror", "arguments": { "axis": "x", "merge_original": true, "weld_seam": false, "remove_internal_faces": false } }
             ]
         }),
         &mut scene,
@@ -13470,6 +13471,219 @@ fn issue15_tesselstudio_mcp_parity_and_geometry_regression() {
     .expect("create blondel_stairs");
     assert_eq!(stairs["orientation"]["ascent_axis"], json!("+Z"));
     assert_eq!(stairs["orientation"]["entry_facing"], json!("-Z"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue18_live_mcp_inner_action_history_blade_uv_and_mirror_regression() {
+    let dir = std::env::temp_dir().join("tessel_issue18_regression");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    execute_tool_call(
+        "project",
+        &json!({
+            "action": "new",
+            "workspace_kind": "tesselstudio",
+            "group_name": "qa_lab",
+            "child_group_name": "mesh_tests",
+            "type_file": "mid-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("init tesselstudio qa_lab/mesh_tests");
+
+    // 1. tessel_change(action="apply") populates tessel_change(action="history") with undoable blocks.
+    let apply_res = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "apply",
+            "targets": [
+                {
+                    "name": "mesh_create_primitive",
+                    "group_path": "group-scenes/qa_lab/mesh_tests",
+                    "arguments": {
+                        "name": "QA_MirrorCube",
+                        "kind": "cube",
+                        "size": 1.0,
+                        "position": [0.5, 0.0, 0.0]
+                    }
+                }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("tessel_change apply");
+    assert_eq!(apply_res["applied_count"], json!(1));
+    let cube_id = apply_res["created_node_ids"][0].as_u64().unwrap();
+
+    let hist_after_apply = execute_tool_call(
+        "tessel_change",
+        &json!({ "action": "history" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("history after apply");
+    assert!(
+        hist_after_apply["active_blocks"].as_u64().unwrap() >= 1,
+        "tessel_change(apply) must record history blocks: {hist_after_apply}"
+    );
+    assert_eq!(hist_after_apply["can_undo"], json!(true));
+
+    // 2. tessel_change(action="batch") populates tessel_change(action="history") AND honors
+    //    inner_action_key aliases (checkpoint_action, preset_action) without silently saving on delete!
+    execute_tool_call(
+        "project",
+        &json!({ "action": "checkpoint", "checkpoint_action": "save", "name": "qa_cp" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("save qa_cp");
+    assert_eq!(history.list_checkpoints().len(), 1);
+
+    // Build a biped rig so character_pose_preset can save a preset inside batch.
+    execute_tool_call(
+        "character_rig",
+        &json!({ "action": "apply_biped_rig", "group_path": "group-scenes/qa_lab/mesh_tests" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("apply biped rig");
+
+    let blocks_before_batch = execute_tool_call(
+        "tessel_change",
+        &json!({ "action": "history" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["active_turns"]
+        .as_u64()
+        .unwrap();
+
+    let batch_res = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "batch",
+            "calls": [
+                {
+                    "name": "project_checkpoint",
+                    "arguments": { "checkpoint_action": "delete", "name": "qa_cp" }
+                },
+                {
+                    "name": "character_pose_preset",
+                    "arguments": { "preset_action": "save", "name": "QA_Pose1" }
+                },
+                {
+                    "name": "mesh_apply_transform",
+                    "arguments": { "node_id": cube_id }
+                },
+                {
+                    "name": "mesh_mirror",
+                    "arguments": { "node_id": cube_id, "axis": "x", "merge_original": true }
+                }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("tessel_change batch with inner_action_key aliases & mirror");
+    assert_eq!(batch_res["ok"], json!(true));
+    assert_eq!(batch_res["results"][0]["action"], json!("delete"));
+    assert_eq!(batch_res["results"][0]["deleted"], json!(true));
+    assert_eq!(
+        history.list_checkpoints().len(),
+        0,
+        "checkpoint_action='delete' inside batch must actually delete qa_cp, never silently save"
+    );
+    assert_eq!(batch_res["results"][1]["ok"], json!(true));
+    assert_eq!(batch_res["results"][3]["faces"], json!(10));
+    assert_eq!(batch_res["results"][3]["vertices"], json!(12));
+
+    let hist_after_batch = execute_tool_call(
+        "tessel_change",
+        &json!({ "action": "history" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("history after batch");
+    assert!(
+        hist_after_batch["active_turns"].as_u64().unwrap() > blocks_before_batch,
+        "tessel_change(batch) must record undoable history turns: {hist_after_batch}"
+    );
+
+    // Unrecognized *_action key on project_checkpoint must be rejected instead of silently saving.
+    let bad_cp = execute_tool_call(
+        "project_checkpoint",
+        &json!({ "wrong_action": "delete", "name": "should_not_save" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(bad_cp.is_err());
+    assert_eq!(history.list_checkpoints().len(), 0);
+
+    // 3. mesh_create_blade(fuller=true, serration=true) + normalize_texel_density -> 0 flipped & high uniformity.
+    let blade = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "blade",
+            "name": "QA_Blade",
+            "group_path": "group-scenes/qa_lab/mesh_tests",
+            "fuller": true,
+            "serration": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create blade");
+    let blade_id = blade["node_id"].as_u64().unwrap();
+
+    execute_tool_call(
+        "mesh_material",
+        &json!({
+            "action": "normalize_texel_density",
+            "node_id": blade_id,
+            "target_px_per_unit": 256,
+            "texture_size": 512
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("normalize blade texel density");
+
+    let uv_diag = execute_tool_call(
+        "mesh_material",
+        &json!({ "action": "analyze_curvature_uv", "node_id": blade_id, "texture_size": 512 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("analyze blade UV");
+    assert_eq!(uv_diag["uv_texel_density"]["flipped_face_count"], json!(0));
+    assert!(
+        uv_diag["uv_texel_density"]["uniformity_ratio"]
+            .as_f64()
+            .unwrap()
+            >= 0.80,
+        "expected blade uniformity >= 0.80 after normalize_texel_density, got: {}",
+        uv_diag["uv_texel_density"]
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -746,7 +746,21 @@ pub(super) fn execute(
             Ok(serde_json::to_value(report)?)
         }
         "project_checkpoint" => {
-            let action = parse_opt_str(args, "action")?.unwrap_or("save");
+            let explicit_action = parse_opt_str(args, "action")?
+                .or(parse_opt_str(args, "checkpoint_action")?)
+                .or(parse_opt_str(args, "sub_action")?);
+            if explicit_action.is_none() {
+                if let Some(bad_key) = args.as_object().and_then(|map| {
+                    map.iter()
+                        .find(|(k, v)| k.ends_with("_action") && !v.is_null())
+                        .map(|(k, _)| k.as_str())
+                }) {
+                    return Err(AiError::InvalidArguments(format!(
+                        "unrecognized action key '{bad_key}' for project_checkpoint; use 'action' (or 'checkpoint_action') with save|list|delete"
+                    )));
+                }
+            }
+            let action = explicit_action.unwrap_or("save");
             match action {
                 "save" => {
                     let raw_name = parse_opt_str(args, "name")?.ok_or_else(|| {

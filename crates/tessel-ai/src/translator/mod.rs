@@ -201,9 +201,14 @@ pub(crate) fn execute_tool_call_with_runtime(
     // Resolve action-dispatched grouped domain tools to their canonical legacy handler name and
     // normalized arguments BEFORE node_name resolution and centralized View Renderer / type_file guards.
     let grouped_buf = dispatch::resolve_grouped_tool_call(name, args)?;
+    let legacy_norm_buf = if grouped_buf.is_none() {
+        dispatch::normalize_legacy_tool_args(name, args)
+    } else {
+        None
+    };
     let (name, args) = match grouped_buf.as_ref() {
         Some((legacy_name, legacy_args)) => (*legacy_name, legacy_args),
-        None => (name, args),
+        None => (name, legacy_norm_buf.as_ref().unwrap_or(args)),
     };
     let resolved_buf = maybe_resolve_node_name_arg(name, args, scene)?;
     let args = resolved_buf.as_ref().unwrap_or(args);

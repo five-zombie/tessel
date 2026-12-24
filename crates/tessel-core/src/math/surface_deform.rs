@@ -887,12 +887,10 @@ pub fn generate_beveled_cube_mesh(params: &BeveledCubeParams) -> Result<PolyMesh
         }
     }
 
-    // Assign clean box-projected UVs in `[0, 1]` on every face so beveled cubes pass UV diagnostics.
-    let inv_ext = Vec3::new(
-        0.5 / params.half_extents.x.max(MATH_EPSILON),
-        0.5 / params.half_extents.y.max(MATH_EPSILON),
-        0.5 / params.half_extents.z.max(MATH_EPSILON),
-    );
+    // Assign positive-winding, isotropic tangent-projected UVs in `[0, 1]` on every face so
+    // beveled cubes (and blade guards/rivets) have 0 flipped faces and uniform texel density (`#18`).
+    let max_span = (params.half_extents.max_element() * 2.0).max(MATH_EPSILON);
+    let uv_scale = 0.9 / max_span;
     for face in &mut faces {
         if face.vertices.len() < 3 {
             continue;
@@ -900,20 +898,29 @@ pub fn generate_beveled_cube_mesh(params: &BeveledCubeParams) -> Result<PolyMesh
         let p0 = vertices[face.vertices[0]];
         let p1 = vertices[face.vertices[1]];
         let p2 = vertices[face.vertices[2]];
-        let fn_abs = (p1 - p0).cross(p2 - p0).abs();
+        let raw_n = (p1 - p0).cross(p2 - p0);
+        let n = if raw_n.length_squared() > 1e-12 {
+            raw_n.normalize()
+        } else {
+            Vec3::Y
+        };
+        let ref_up = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+        let tangent = ref_up.cross(n).normalize_or_zero();
+        let tangent = if tangent.length_squared() > 1e-12 {
+            tangent
+        } else {
+            Vec3::X
+        };
+        let bitangent = n.cross(tangent).normalize_or_zero();
         face.uvs = face
             .vertices
             .iter()
             .map(|&vi| {
                 let rel = vertices[vi] - params.center;
-                let (u, v) = if fn_abs.x >= fn_abs.y && fn_abs.x >= fn_abs.z {
-                    (rel.z * inv_ext.z + 0.5, rel.y * inv_ext.y + 0.5)
-                } else if fn_abs.y >= fn_abs.z {
-                    (rel.x * inv_ext.x + 0.5, rel.z * inv_ext.z + 0.5)
-                } else {
-                    (rel.x * inv_ext.x + 0.5, rel.y * inv_ext.y + 0.5)
-                };
-                [u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)]
+                [
+                    (rel.dot(tangent) * uv_scale + 0.5).clamp(0.0, 1.0),
+                    (rel.dot(bitangent) * uv_scale + 0.5).clamp(0.0, 1.0),
+                ]
             })
             .collect();
     }

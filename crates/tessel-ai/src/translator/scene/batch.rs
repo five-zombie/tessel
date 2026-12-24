@@ -86,6 +86,8 @@ pub(super) fn execute(
             let mut errors: Vec<Value> = Vec::new();
             let mut succeeded = 0usize;
             let mut disk_side_effects: Vec<String> = Vec::new();
+            let mut pending_history_turns: Vec<(usize, usize, Option<tessel_core::GroupPath>)> =
+                Vec::new();
 
             let abort_or_record = |idx: usize,
                                    sub_name: &str,
@@ -223,7 +225,13 @@ pub(super) fn execute(
                         sub_name, &sub_args,
                     ) {
                         Ok(Some((legacy_name, legacy_args))) => (legacy_name, legacy_args),
-                        Ok(None) => (sub_name, sub_args),
+                        Ok(None) => {
+                            let norm = crate::translator::dispatch::normalize_legacy_tool_args(
+                                sub_name, &sub_args,
+                            )
+                            .unwrap_or(sub_args);
+                            (sub_name, norm)
+                        }
                         Err(err) => {
                             if let Err(e) = abort_or_record(
                                 idx,
@@ -339,6 +347,16 @@ pub(super) fn execute(
                     succeeded += 1;
                     continue;
                 }
+                let undo_len_before = work_history.undo_len();
+                let explicit_group = item
+                    .get("group_path")
+                    .and_then(Value::as_str)
+                    .or_else(|| sub_args.get("group_path").and_then(Value::as_str))
+                    .and_then(|s| tessel_core::GroupPath::new(s.trim()).ok());
+                let target_node_hint =
+                    resolve_optional_single_node_id(&sub_args, "node_id", "node_name", work_scene)
+                        .ok()
+                        .flatten();
                 match crate::translator::execute_tool_call_with_runtime(
                     sub_name,
                     &sub_args,
@@ -347,13 +365,32 @@ pub(super) fn execute(
                     allowed_export_dir,
                     tool_modes,
                     active_workspace,
-                    None,
+                    explicit_group.as_ref(),
                     crate::translator::TranslatorRuntime {
                         grouped_call_ctx: sub_grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
                         ..Default::default()
                     },
                 ) {
                     Ok(val) => {
+                        if !dry_run {
+                            work_history.coalesce_undo_range(undo_len_before);
+                            let undo_len_after = work_history.undo_len();
+                            if undo_len_after > undo_len_before {
+                                let inferred_group = explicit_group.or_else(|| {
+                                    let nid = val
+                                        .get("node_id")
+                                        .and_then(Value::as_u64)
+                                        .map(NodeId)
+                                        .or(target_node_hint)?;
+                                    work_scene.group_path_for_node(nid).cloned()
+                                });
+                                pending_history_turns.push((
+                                    undo_len_before,
+                                    undo_len_after,
+                                    inferred_group,
+                                ));
+                            }
+                        }
                         if !dry_run && is_disk_write_tool(sub_name) {
                             if sub_name == "mesh_bake_maps" {
                                 if let Some(files) = val.get("files").and_then(Value::as_object) {
@@ -425,10 +462,25 @@ pub(super) fn execute(
                 }
                 return Err(err);
             }
+            let pre_commit_undo_len = work_history.undo_len();
             if using_delta_journal {
                 work_history.commit_rollback_batch(work_scene)?;
             } else {
                 work_history.end_diff_batch(work_scene);
+            }
+            if !dry_run && !pending_history_turns.is_empty() {
+                let evicted_prefix = pre_commit_undo_len.saturating_sub(work_history.undo_len());
+                let ts_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                for (start_idx, end_idx, gp) in pending_history_turns {
+                    if end_idx <= evicted_prefix {
+                        continue;
+                    }
+                    let adj_start = start_idx.saturating_sub(evicted_prefix);
+                    let adj_end = end_idx.saturating_sub(evicted_prefix);
+                    work_history.record_undo_range_to_tessel_change(adj_start, adj_end, gp, ts_ms);
+                }
             }
 
             let created_node_ids: Vec<u64> = work_scene

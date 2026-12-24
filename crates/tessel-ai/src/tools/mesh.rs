@@ -661,13 +661,16 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_mirror",
-            "description": "Mirror a Poly mesh across axis ('x', 'y', or 'z'), preserving outward normals. Set merge_original=true (default) for symmetrical modeling.",
+            "description": "Mirror a Poly mesh across axis ('x', 'y', or 'z'), preserving outward normals. When merge_original=true (default), welds symmetry-plane seam vertices within merge_threshold and removes duplicate coplanar internal faces on the symmetry plane.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
                     "axis": { "type": "string", "enum": ["x", "y", "z"] },
-                    "merge_original": { "type": "boolean" }
+                    "merge_original": { "type": "boolean" },
+                    "merge_threshold": { "type": "number", "minimum": 0.0, "description": "Symmetry-plane vertex weld epsilon in meters (default 0.0001)" },
+                    "weld_seam": { "type": "boolean", "description": "Weld coincident vertices lying on the symmetry plane when merge_original=true (default true)" },
+                    "remove_internal_faces": { "type": "boolean", "description": "Cull duplicate coplanar interior faces lying strictly on the symmetry plane when merge_original=true (default true)" }
                 }
             }
         }),

@@ -425,10 +425,16 @@ impl TabSession {
         self.scene.dirty_viewport = true;
     }
 
-    /// Swaps in a fresh chunk store atomically (wait-free O(1) on the UI thread) so any
-    /// in-flight background MCP render targeting the previous scene cannot resurrect stale chunks.
+    /// Swaps in a fresh chunk store and change session store atomically (used on workspace
+    /// revocation to enforce cross-workspace isolation `SEC-01`).
     pub fn clear_mcp_chunk_store(&mut self) {
         self.mcp_chunk_store = Arc::new(Mutex::new(tessel_ai::ScreenshotChunkStore::new()));
+        self.mcp_change_sessions = Arc::new(Mutex::new(tessel_ai::TesselChangeSessionStore::new()));
+    }
+
+    /// Clears pending paginated `tessel_change` sessions targeting the replaced scene while
+    /// preserving already-captured immutable screenshot chunks for their full 300s TTL (`#18`).
+    pub fn clear_mcp_change_sessions(&mut self) {
         self.mcp_change_sessions = Arc::new(Mutex::new(tessel_ai::TesselChangeSessionStore::new()));
     }
 
@@ -444,7 +450,7 @@ impl TabSession {
             self.bundle_kind = infer_bundle_kind(&self.scene, self.file_path());
         }
         self.scene_generation = self.scene_generation.wrapping_add(1);
-        self.clear_mcp_chunk_store();
+        self.clear_mcp_change_sessions();
         self.reset_view_state();
         self.character_origin = infer_canvas_origin(&self.scene);
         if clear_recovery {
@@ -460,7 +466,7 @@ impl TabSession {
         self.project_files
             .mark_baseline_revision(self.scene.revision);
         self.scene_generation = self.scene_generation.wrapping_add(1);
-        self.clear_mcp_chunk_store();
+        self.clear_mcp_change_sessions();
         self.reset_view_state();
         self.character_origin = infer_canvas_origin(&self.scene);
         self.project_files.clear_recovery_snapshot();
@@ -1159,5 +1165,47 @@ mod tests {
         assert_eq!(tab.bundle_kind, BundleKind::Asset);
         assert_eq!(tab.character_origin, NewProjectKind::MidHighPoly);
         assert_eq!(tab.inferred_project_kind(), NewProjectKind::MidHighPoly);
+    }
+
+    #[test]
+    fn issue18_scene_replace_preserves_chunk_store_while_detach_workspace_purges_it() {
+        let mut mgr = make_manager();
+        mgr.active_mut().mcp_scope = TabMcpScope::Workspace("ws_qa".to_string());
+        let job_id = {
+            let mut store = mgr.active().mcp_chunk_store.lock().unwrap();
+            let desc = store
+                .insert_image_for_owner(
+                    b"png-bytes",
+                    "image/png",
+                    "png",
+                    16,
+                    16,
+                    4096,
+                    Some("ws_qa"),
+                )
+                .unwrap();
+            desc["job_id"].as_str().unwrap().to_string()
+        };
+
+        // Scene replace (e.g. project_new/open) must NOT wipe active screenshot chunks prematurely.
+        mgr.active_mut().sync_after_external_scene_replace();
+        {
+            let mut store = mgr.active().mcp_chunk_store.lock().unwrap();
+            assert!(
+                store
+                    .read_chunk_for_owner(&job_id, 0, Some("ws_qa"))
+                    .is_ok(),
+                "screenshot chunk job must survive scene replace within its 300s TTL (#18)"
+            );
+        }
+
+        // Workspace revocation MUST still purge the chunk store (SEC-01).
+        mgr.detach_workspace("ws_qa");
+        {
+            let mut store = mgr.active().mcp_chunk_store.lock().unwrap();
+            assert!(store
+                .read_chunk_for_owner(&job_id, 0, Some("ws_qa"))
+                .is_err());
+        }
     }
 }

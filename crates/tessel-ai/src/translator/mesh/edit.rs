@@ -628,18 +628,65 @@ pub(super) fn execute(
                     )));
                 }
             };
-            let merge_original = args
-                .get("merge_original")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            history.execute(
-                scene,
-                Command::MirrorLowPolyMesh {
-                    node_id,
+            let merge_original = parse_opt_bool_default(args, "merge_original", true)?;
+            let weld_seam = parse_opt_bool_default(args, "weld_seam", true)?;
+            let remove_internal_faces =
+                parse_opt_bool_default(args, "remove_internal_faces", true)?;
+            let merge_threshold = parse_opt_f32_finite(
+                args,
+                "merge_threshold",
+                tessel_core::mesh::ops::DEFAULT_MIRROR_MERGE_THRESHOLD,
+            )?;
+            if merge_threshold < 0.0 {
+                return Err(AiError::InvalidArguments(
+                    "'merge_threshold' must be >= 0.0".into(),
+                ));
+            }
+            let use_default_cmd = weld_seam
+                && remove_internal_faces
+                && (merge_threshold - tessel_core::mesh::ops::DEFAULT_MIRROR_MERGE_THRESHOLD).abs()
+                    <= 1e-7;
+            if use_default_cmd {
+                history.execute(
+                    scene,
+                    Command::MirrorLowPolyMesh {
+                        node_id,
+                        axis,
+                        merge_original,
+                    },
+                )?;
+            } else {
+                let current = scene
+                    .lowpoly_meshes
+                    .get(&node_id)
+                    .ok_or(tessel_core::CoreError::LowPolyMeshNotFound(node_id))?
+                    .clone();
+                let next = tessel_core::mesh::ops::mirror_mesh_with_options(
+                    &current,
                     axis,
                     merge_original,
-                },
-            )?;
+                    merge_threshold,
+                    weld_seam,
+                    remove_internal_faces,
+                )?;
+                if merge_original {
+                    let hard_limit = crate::translator::mesh_csg_uv::effective_node_max_triangles(
+                        scene, node_id, None,
+                    );
+                    tessel_core::mesh::check_generated_triangle_limit(
+                        "mirror_lowpoly_mesh",
+                        next.triangle_count(),
+                        hard_limit,
+                    )?;
+                }
+                history.execute(
+                    scene,
+                    Command::ReplaceLowPolyMesh {
+                        node_id,
+                        mesh: Box::new(next),
+                    },
+                )?;
+            }
             let (verts, faces) = scene
                 .lowpoly_meshes
                 .get(&node_id)
@@ -648,7 +695,10 @@ pub(super) fn execute(
                 "ok": true,
                 "node_id": node_id.0,
                 "vertices": verts,
-                "faces": faces
+                "faces": faces,
+                "weld_seam": weld_seam,
+                "remove_internal_faces": remove_internal_faces,
+                "merge_threshold": merge_threshold
             }))
         }
         "mesh_taper" => {

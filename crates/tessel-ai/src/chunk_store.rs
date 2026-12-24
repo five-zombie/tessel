@@ -7,9 +7,9 @@ use serde_json::{json, Value};
 use crate::error::AiError;
 
 /// Maximum number of active chunked screenshot jobs kept in memory at once.
-pub const MAX_CHUNK_JOBS: usize = 16;
+pub const MAX_CHUNK_JOBS: usize = 32;
 /// Maximum number of active chunked screenshot jobs retained per workspace/owner.
-pub const MAX_CHUNK_JOBS_PER_OWNER: usize = 4;
+pub const MAX_CHUNK_JOBS_PER_OWNER: usize = 16;
 /// Maximum raw image payload size allowed in the chunk store (8 MiB).
 pub const MAX_CHUNK_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum aggregate base64 bytes retained across all jobs in memory (32 MiB).
@@ -48,10 +48,28 @@ impl ChunkedImageJob {
     }
 }
 
+/// Maximum number of evicted/expired job diagnostic records retained for clearer error reporting.
+const MAX_EVICTED_HISTORY: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvictionReason {
+    ExpiredAfterTtl,
+    EvictedByCapacity,
+    Cleared,
+}
+
+#[derive(Debug, Clone)]
+struct EvictedJobRecord {
+    owner_workspace_id: Option<String>,
+    reason: EvictionReason,
+    seq: u64,
+}
+
 /// Bounded, TTL-expiring in-memory store for chunked screenshot transfers (`viewport_screenshot_read_chunk`).
 #[derive(Debug)]
 pub struct ScreenshotChunkStore {
     jobs: BTreeMap<String, ChunkedImageJob>,
+    evicted: BTreeMap<String, EvictedJobRecord>,
     next_seq: u64,
     ttl: Duration,
 }
@@ -70,15 +88,49 @@ impl ScreenshotChunkStore {
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             jobs: BTreeMap::new(),
+            evicted: BTreeMap::new(),
             next_seq: 1,
             ttl,
         }
     }
 
+    fn record_eviction(&mut self, job_id: String, owner: Option<String>, reason: EvictionReason) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.evicted.insert(
+            job_id,
+            EvictedJobRecord {
+                owner_workspace_id: owner,
+                reason,
+                seq,
+            },
+        );
+        while self.evicted.len() > MAX_EVICTED_HISTORY {
+            if let Some(oldest_key) = self
+                .evicted
+                .iter()
+                .min_by_key(|(_, rec)| rec.seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.evicted.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn purge_expired(&mut self, now: Instant) {
         let ttl = self.ttl;
-        self.jobs
-            .retain(|_, job| now.saturating_duration_since(job.created_at) <= ttl);
+        let expired: Vec<(String, Option<String>)> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| now.saturating_duration_since(job.created_at) > ttl)
+            .map(|(id, job)| (id.clone(), job.owner_workspace_id.clone()))
+            .collect();
+        for (id, owner) in expired {
+            self.jobs.remove(&id);
+            self.record_eviction(id, owner, EvictionReason::ExpiredAfterTtl);
+        }
     }
 
     fn total_stored_bytes(&self) -> usize {
@@ -87,13 +139,23 @@ impl ScreenshotChunkStore {
 
     /// Evicts all active chunked screenshot jobs (e.g. on project reset or scene replace).
     pub fn clear(&mut self) {
+        let removed: Vec<(String, Option<String>)> = self
+            .jobs
+            .iter()
+            .map(|(id, job)| (id.clone(), job.owner_workspace_id.clone()))
+            .collect();
         self.jobs.clear();
+        for (id, owner) in removed {
+            self.record_eviction(id, owner, EvictionReason::Cleared);
+        }
     }
 
     /// Evicts all active chunked screenshot jobs belonging to `workspace_id` (e.g. on revocation).
     pub fn purge_owner(&mut self, workspace_id: &str) {
         self.jobs
             .retain(|_, job| job.owner_workspace_id.as_deref() != Some(workspace_id));
+        self.evicted
+            .retain(|_, rec| rec.owner_workspace_id.as_deref() != Some(workspace_id));
     }
 
     fn owner_matches(job_owner: Option<&str>, caller_owner: Option<&str>) -> bool {
@@ -180,7 +242,13 @@ impl ScreenshotChunkStore {
                 .min_by_key(|(_, j)| j.seq)
                 .map(|(k, _)| k.clone())
             {
-                self.jobs.remove(&oldest_id);
+                if let Some(removed) = self.jobs.remove(&oldest_id) {
+                    self.record_eviction(
+                        oldest_id,
+                        removed.owner_workspace_id,
+                        EvictionReason::EvictedByCapacity,
+                    );
+                }
             } else {
                 break;
             }
@@ -197,7 +265,13 @@ impl ScreenshotChunkStore {
                 .min_by_key(|(_, j)| j.seq)
                 .map(|(k, _)| k.clone())
             {
-                self.jobs.remove(&oldest_id);
+                if let Some(removed) = self.jobs.remove(&oldest_id) {
+                    self.record_eviction(
+                        oldest_id,
+                        removed.owner_workspace_id,
+                        EvictionReason::EvictedByCapacity,
+                    );
+                }
             } else {
                 break;
             }
@@ -258,15 +332,37 @@ impl ScreenshotChunkStore {
             .filter(|c| !c.is_control())
             .take(64)
             .collect();
-        let job = self
+        let Some(job) = self
             .jobs
             .get(trimmed)
             .filter(|j| Self::owner_matches(j.owner_workspace_id.as_deref(), caller_workspace_id))
-            .ok_or_else(|| {
-                AiError::InvalidArguments(format!(
-                    "screenshot chunk job '{safe_id}' not found or expired; re-run viewport_screenshot with chunked=true"
-                ))
-            })?;
+        else {
+            if let Some(rec) = self.evicted.get(trimmed).filter(|r| {
+                Self::owner_matches(r.owner_workspace_id.as_deref(), caller_workspace_id)
+            }) {
+                let reason_msg = match rec.reason {
+                    EvictionReason::ExpiredAfterTtl => format!(
+                        "screenshot chunk job '{safe_id}' expired after {}s TTL; re-run viewport_screenshot with chunked=true",
+                        self.ttl.as_secs()
+                    ),
+                    EvictionReason::EvictedByCapacity => format!(
+                        "screenshot chunk job '{safe_id}' was evicted by chunk store capacity limit (max {MAX_CHUNK_JOBS_PER_OWNER} per owner / {MAX_CHUNK_JOBS} total / {} MiB); re-run viewport_screenshot with chunked=true",
+                        MAX_TOTAL_CHUNK_STORE_BYTES / (1024 * 1024)
+                    ),
+                    EvictionReason::Cleared => format!(
+                        "screenshot chunk job '{safe_id}' was cleared when its session was reset; re-run viewport_screenshot with chunked=true"
+                    ),
+                };
+                return Err(AiError::InvalidArguments(reason_msg));
+            }
+            return Err(AiError::InvalidArguments(format!(
+                "screenshot chunk job '{safe_id}' not found or expired; re-run viewport_screenshot with chunked=true"
+            )));
+        };
+        let remaining_ttl_secs = self
+            .ttl
+            .saturating_sub(now.saturating_duration_since(job.created_at))
+            .as_secs();
         let total_chunks = job.total_chunks();
         if chunk_index >= total_chunks {
             return Err(AiError::InvalidArguments(format!(
@@ -294,7 +390,8 @@ impl ScreenshotChunkStore {
             "total_bytes": job.total_bytes,
             "data_base64_chunk": slice,
             "chunk_len": slice.len(),
-            "is_last": chunk_index + 1 >= total_chunks
+            "is_last": chunk_index + 1 >= total_chunks,
+            "remaining_ttl_secs": remaining_ttl_secs
         }))
     }
 
@@ -470,5 +567,48 @@ mod tests {
         assert!(store
             .read_chunk_for_owner(&id_a, 0, Some("ws_alpha"))
             .is_err());
+    }
+
+    #[test]
+    fn issue18_chunk_store_retains_jobs_within_ttl_and_reports_distinct_eviction_reasons() {
+        let mut store = ScreenshotChunkStore::new();
+        let mut ids = Vec::new();
+        for i in 0..10u8 {
+            let desc = store
+                .insert_image(&[i; 64], "image/png", "png", 16, 16, 4096)
+                .unwrap();
+            assert_eq!(desc["expires_in_secs"], json!(300));
+            ids.push(desc["job_id"].as_str().unwrap().to_string());
+        }
+        // All 10 jobs remain readable (no premature 4-job eviction) and report remaining_ttl_secs.
+        for id in &ids {
+            let chunk = store.read_chunk(id, 0).expect("chunk must remain readable");
+            assert!(chunk["remaining_ttl_secs"].as_u64().unwrap() > 250);
+        }
+
+        // Capacity eviction reports a distinct capacity reason to the owning caller.
+        for i in 10..=(MAX_CHUNK_JOBS_PER_OWNER as u8 + 1) {
+            store
+                .insert_image(&[i; 64], "image/png", "png", 16, 16, 4096)
+                .unwrap();
+        }
+        let cap_err = store.read_chunk(&ids[0], 0).unwrap_err().to_string();
+        assert!(
+            cap_err.contains("capacity limit"),
+            "expected distinct capacity eviction reason, got: {cap_err}"
+        );
+
+        // TTL expiration reports a distinct TTL reason.
+        let mut short = ScreenshotChunkStore::with_ttl(Duration::from_millis(10));
+        let d = short
+            .insert_image(b"short-lived", "image/png", "png", 4, 4, 4096)
+            .unwrap();
+        let sid = d["job_id"].as_str().unwrap().to_string();
+        std::thread::sleep(Duration::from_millis(25));
+        let ttl_err = short.read_chunk(&sid, 0).unwrap_err().to_string();
+        assert!(
+            ttl_err.contains("expired after"),
+            "expected distinct TTL expiration reason, got: {ttl_err}"
+        );
     }
 }

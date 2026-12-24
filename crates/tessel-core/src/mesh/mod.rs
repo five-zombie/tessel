@@ -121,7 +121,8 @@ pub use texture::{
     MAX_MESH_TEX_SIZE,
 };
 pub use uv_seam::{
-    canonical_edge, normalize_texel_density, unwrap_with_uv_seams, TexelDensityReport,
+    assign_chart_tangent_uvs, canonical_edge, normalize_texel_density, unwrap_with_uv_seams,
+    TexelDensityReport,
 };
 pub use vat::{
     bake_vertex_animation_texture, sample_vat_position, VatBakeParams, VatBakeResult, VatMetadata,

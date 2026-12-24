@@ -660,12 +660,39 @@ pub fn set_face_materials(
     Ok(out)
 }
 
+/// Default symmetry-plane vertex welding epsilon used by [`mirror_mesh`] (`#18`).
+pub const DEFAULT_MIRROR_MERGE_THRESHOLD: f32 = 1e-4;
+
 /// Mirrors `mesh` across `axis` (`0=X`, `1=Y`, `2=Z`), flipping mirrored face winding so normals
-/// remain outward. When `merge_original` is true, appends the mirrored copy to the original mesh.
+/// remain outward. When `merge_original` is true, merges the mirrored copy with the original mesh,
+/// welding symmetry-plane vertices within [`DEFAULT_MIRROR_MERGE_THRESHOLD`] and removing duplicate
+/// internal coplanar faces lying on the symmetry plane (`#18`).
 pub fn mirror_mesh(mesh: &PolyMesh, axis: u8, merge_original: bool) -> Result<PolyMesh, CoreError> {
-    if axis > 2 || mesh.vertices.is_empty() {
+    mirror_mesh_with_options(
+        mesh,
+        axis,
+        merge_original,
+        DEFAULT_MIRROR_MERGE_THRESHOLD,
+        true,
+        true,
+    )
+}
+
+/// Mirrors `mesh` across `axis` (`0=X`, `1=Y`, `2=Z`) with explicit seam-welding and internal
+/// coplanar symmetry-plane face removal controls (`#18`).
+pub fn mirror_mesh_with_options(
+    mesh: &PolyMesh,
+    axis: u8,
+    merge_original: bool,
+    merge_threshold: f32,
+    weld_seam: bool,
+    remove_internal_faces: bool,
+) -> Result<PolyMesh, CoreError> {
+    if axis > 2 || mesh.vertices.is_empty() || !merge_threshold.is_finite() || merge_threshold < 0.0
+    {
         return Err(CoreError::OutOfBounds);
     }
+    let axis_idx = usize::from(axis);
     let flip = |v: Vec3| -> Vec3 {
         match axis {
             0 => Vec3::new(-v.x, v.y, v.z),
@@ -687,18 +714,93 @@ pub fn mirror_mesh(mesh: &PolyMesh, axis: u8, merge_original: bool) -> Result<Po
         return Ok(out);
     }
 
-    let base_v = out.vertices.len();
     let orig_verts = out.vertices.clone();
     let orig_faces = out.faces.clone();
-    out.vertices.extend(orig_verts.into_iter().map(flip));
-    for mut f in orig_faces {
-        for vi in &mut f.vertices {
-            *vi += base_v;
+    let on_plane: Vec<bool> = orig_verts
+        .iter()
+        .map(|v| v[axis_idx].abs() <= merge_threshold)
+        .collect();
+
+    let face_on_plane: Vec<bool> = orig_faces
+        .iter()
+        .map(|f| {
+            !f.vertices.is_empty()
+                && f.vertices
+                    .iter()
+                    .all(|&vi| on_plane.get(vi).copied().unwrap_or(false))
+        })
+        .collect();
+    // Only cull symmetry-plane interior faces if there is non-plane geometry to preserve
+    // (mirroring a pure 2D sheet lying entirely on the plane should not delete the entire mesh).
+    let cull_plane_faces = remove_internal_faces && face_on_plane.iter().any(|&on| !on);
+
+    if weld_seam {
+        for (i, v) in out.vertices.iter_mut().enumerate() {
+            if on_plane[i] {
+                v[axis_idx] = 0.0;
+            }
         }
-        f.vertices.reverse();
-        f.uvs.reverse();
-        out.faces.push(f);
     }
+
+    let mut mirrored_vid = vec![0usize; orig_verts.len()];
+    for (i, &v) in orig_verts.iter().enumerate() {
+        if weld_seam && on_plane[i] {
+            mirrored_vid[i] = i;
+        } else {
+            let new_idx = out.vertices.len();
+            out.vertices.push(flip(v));
+            mirrored_vid[i] = new_idx;
+        }
+    }
+
+    out.faces.clear();
+    for (fi, f) in orig_faces.iter().enumerate() {
+        if cull_plane_faces && face_on_plane[fi] {
+            continue;
+        }
+        out.faces.push(f.clone());
+    }
+    for (fi, f) in orig_faces.into_iter().enumerate() {
+        if cull_plane_faces && face_on_plane[fi] {
+            continue;
+        }
+        let mut mf = f;
+        for vi in &mut mf.vertices {
+            *vi = mirrored_vid[*vi];
+        }
+        mf.vertices.reverse();
+        mf.uvs.reverse();
+        out.faces.push(mf);
+    }
+
+    // Compact any vertices that became unreferenced after culling symmetry-plane interior faces.
+    if cull_plane_faces {
+        let mut used = vec![false; out.vertices.len()];
+        for f in &out.faces {
+            for &vi in &f.vertices {
+                if let Some(flag) = used.get_mut(vi) {
+                    *flag = true;
+                }
+            }
+        }
+        if used.iter().any(|&u| !u) {
+            let mut remap = vec![0usize; out.vertices.len()];
+            let mut compact_verts = Vec::with_capacity(out.vertices.len());
+            for (old_idx, v) in out.vertices.into_iter().enumerate() {
+                if used[old_idx] {
+                    remap[old_idx] = compact_verts.len();
+                    compact_verts.push(v);
+                }
+            }
+            for f in &mut out.faces {
+                for vi in &mut f.vertices {
+                    *vi = remap[*vi];
+                }
+            }
+            out.vertices = compact_verts;
+        }
+    }
+
     Ok(out)
 }
 

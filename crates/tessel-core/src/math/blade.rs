@@ -774,6 +774,9 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<PolyMesh, CoreError> 
         mesh.triangle_count(),
         params.max_triangles,
     )?;
+    // Assign consistently positive-winding, aspect-preserving chart UVs across blade, fuller,
+    // serration, guard, and handle so UV diagnostics report 0 flipped faces and uniform density (`#18`).
+    crate::mesh::assign_chart_tangent_uvs(&mut mesh, 25.0, 0.004);
     mesh.mark_dirty();
     Ok(mesh)
 }
