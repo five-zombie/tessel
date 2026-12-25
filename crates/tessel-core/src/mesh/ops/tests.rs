@@ -1026,3 +1026,197 @@ fn smooth_subdivide_preserves_and_interpolates_face_uvs() {
         "subdivided mesh must retain positive texel density"
     );
 }
+
+#[test]
+fn issue_19_bevel_extrude_and_inset_preserve_and_generate_valid_uvs() {
+    use crate::math::analyze_mesh_uv_texel_density;
+    use crate::mesh::ops::{
+        auto_unwrap_mesh, bevel_mesh, extrude_face, extrude_faces_with_mirror_x, inset_face,
+        inset_faces_with_mirror_x, AutoUnwrapParams,
+    };
+    use crate::mesh::PolyMesh;
+
+    let mat = PaletteIndex::new(4).unwrap();
+    let mut unwrapped = create_primitive(PrimitiveKind::Cube, 1.0, mat);
+    let _ = auto_unwrap_mesh(&mut unwrapped, &AutoUnwrapParams::default()).unwrap();
+    let orig_face0_uvs = unwrapped.faces[0].uvs.clone();
+    assert_eq!(orig_face0_uvs.len(), unwrapped.faces[0].vertices.len());
+
+    let assert_clean_uvs = |label: &str, m: &PolyMesh| {
+        assert!(
+            m.faces
+                .iter()
+                .all(|f| f.uvs.len() == f.vertices.len() && f.uvs.len() >= 3),
+            "{label}: every face must carry per-corner UVs"
+        );
+        let rep = analyze_mesh_uv_texel_density(m, 512);
+        assert_eq!(rep.missing_uv_face_count, 0, "{label}: missing UVs");
+        assert_eq!(rep.out_of_bounds_face_count, 0, "{label}: OOB UVs");
+        assert_eq!(rep.flipped_face_count, 0, "{label}: flipped UVs");
+        assert!(
+            rep.min_texels_per_meter > 0.0,
+            "{label}: expected positive min_texels_per_meter, got {}",
+            rep.min_texels_per_meter
+        );
+    };
+
+    // 1. mesh_bevel
+    let beveled = bevel_mesh(&unwrapped, 0.2).unwrap();
+    assert!(beveled.faces.len() > unwrapped.faces.len());
+    assert_clean_uvs("bevel_mesh", &beveled);
+
+    // 2. mesh_extrude_face (single & mirror_x)
+    let extruded = extrude_face(&unwrapped, FaceId(0), 0.4).unwrap();
+    assert_eq!(
+        extruded.faces[0].uvs, orig_face0_uvs,
+        "extruded cap face must preserve original face UVs"
+    );
+    assert_clean_uvs("extrude_face", &extruded);
+
+    let (extruded_sym, _) =
+        extrude_faces_with_mirror_x(&unwrapped, &[FaceId(0)], 0.4, true).unwrap();
+    assert_clean_uvs("extrude_faces_with_mirror_x", &extruded_sym);
+
+    // 3. mesh_inset_face (single & mirror_x, per #19 follow-up comment)
+    let inset = inset_face(&unwrapped, FaceId(0), 0.3).unwrap();
+    assert_clean_uvs("inset_face", &inset);
+
+    let (inset_sym, _) = inset_faces_with_mirror_x(&unwrapped, &[FaceId(0)], 0.3, true).unwrap();
+    assert_clean_uvs("inset_faces_with_mirror_x", &inset_sym);
+}
+
+#[test]
+fn issue_19_decimate_sphere_manifold_and_create_raw_rejects_degenerate_faces() {
+    use crate::mesh::npr::validate_mesh_topology;
+    use crate::mesh::ops::{
+        create_primitive_with_options, create_raw_mesh, decimate_mesh, decimate_mesh_for_lod,
+        PrimitiveOptions,
+    };
+    use crate::mesh::Face;
+    use crate::scene::GroupTypeFile;
+
+    let mat = PaletteIndex::new(4).unwrap();
+    let sphere = create_primitive_with_options(
+        PrimitiveKind::Sphere,
+        1.0,
+        mat,
+        GroupTypeFile::MidPoly,
+        PrimitiveOptions {
+            segments: Some(24),
+            rings: Some(16),
+            ..Default::default()
+        },
+    );
+    let before_topo = validate_mesh_topology(&sphere);
+    assert_eq!(before_topo.non_manifold_edges, 0);
+
+    let dec = decimate_mesh(&sphere, 0.3).unwrap();
+    let dec_topo = validate_mesh_topology(&dec);
+    assert_eq!(
+        dec_topo.non_manifold_edges, 0,
+        "decimate_mesh on clean sphere(24x16) at ratio 0.3 must produce 0 non-manifold edges (got {dec_topo:?})"
+    );
+    assert!(dec.triangle_count() < sphere.triangle_count());
+    assert!(dec.triangle_count() >= 4);
+
+    let lod = decimate_mesh_for_lod(&sphere, 0.3).unwrap();
+    let lod_topo = validate_mesh_topology(&lod);
+    assert_eq!(
+        lod_topo.non_manifold_edges, 0,
+        "decimate_mesh_for_lod on clean sphere(24x16) must produce 0 non-manifold edges"
+    );
+
+    // create_raw_mesh rejects faces with duplicate vertex indices or < 3 vertices.
+    let verts = vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+    assert!(create_raw_mesh(verts.clone(), vec![Face::new(vec![0, 0, 1], mat)], false).is_err());
+    assert!(create_raw_mesh(verts.clone(), vec![Face::new(vec![0, 1, 2, 1], mat)], false).is_err());
+    assert!(create_raw_mesh(verts.clone(), vec![Face::new(vec![0, 1], mat)], false).is_err());
+    assert!(create_raw_mesh(verts, vec![Face::new(vec![0, 1, 2], mat)], false).is_ok());
+}
+
+#[test]
+fn issue_19_preflight_scopes_child_group_duplicate_names_per_parent() {
+    use crate::command::Command;
+    use crate::mesh::preflight_check_scene;
+    use crate::scene::{GroupPath, GroupTypeFile, SceneState, Transform};
+
+    let mut scene = SceneState::new();
+    scene.studio_workspace = true;
+    for (idx, main_name) in [
+        "converted_voxel",
+        "converted_lowpoly",
+        "converted_lowpoly_2",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let main_gp = GroupPath::new(format!("group-scenes/{main_name}")).unwrap();
+        let child_gp = main_gp.join("items").unwrap();
+        Command::CreateStudioGroup {
+            group_path: main_gp,
+            name: (*main_name).to_string(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        Command::CreateStudioGroup {
+            group_path: child_gp.clone(),
+            name: "items".to_string(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        Command::CreateInStudioChildGroup {
+            child_group_path: child_gp,
+            parent_node: None,
+            command: Box::new(Command::CreatePrimitiveMesh {
+                name: format!("Mesh_{idx}"),
+                kind: PrimitiveKind::Cube,
+                size: 1.0,
+                material: PaletteIndex::DEFAULT_ACTIVE,
+            }),
+        }
+        .apply(&mut scene)
+        .unwrap();
+    }
+
+    let report = preflight_check_scene(&scene, 100_000);
+    assert!(
+        !report
+            .issues
+            .iter()
+            .any(|i| i.code == "DUPLICATE_NODE_NAME"),
+        "distinct MainGroup/items ChildGroups must not trigger DUPLICATE_NODE_NAME: {:?}",
+        report.issues
+    );
+
+    // Adding a duplicate sibling group under the SAME parent MainGroup MUST still warn.
+    let parent_main = scene
+        .render_refs
+        .get(&GroupPath::new("group-scenes/converted_voxel").unwrap())
+        .unwrap()
+        .root_node_id
+        .unwrap();
+    let dup_gid = scene.allocate_node_id();
+    scene.nodes.insert(
+        dup_gid,
+        crate::scene::SceneNode {
+            id: dup_gid,
+            name: "items".into(),
+            kind: crate::scene::NodeKind::Group,
+            visible: true,
+            parent: Some(parent_main),
+            transform: Transform::default(),
+        },
+    );
+    let report_dup = preflight_check_scene(&scene, 100_000);
+    assert!(
+        report_dup
+            .issues
+            .iter()
+            .any(|i| i.code == "DUPLICATE_NODE_NAME"),
+        "duplicate sibling groups under the same parent must still warn DUPLICATE_NODE_NAME"
+    );
+}

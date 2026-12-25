@@ -374,6 +374,7 @@ impl StudioState {
             is_active_tab,
             active_ws_entry.as_ref(),
             poll_ctx.now,
+            dispatch_render,
             outcome,
         );
         let _ = req.reply_tx.send(resp);
@@ -523,6 +524,7 @@ impl StudioState {
         mcp_tool_result_reply(req_id, load_res)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_scene_mcp_tool(
         &mut self,
         req: &tessel_ai::LiveMcpRequest,
@@ -530,6 +532,7 @@ impl StudioState {
         is_active_tab: bool,
         active_ws_entry: Option<&tessel_io::WorkspaceEntry>,
         now: Instant,
+        dispatch_render: &mut impl FnMut(McpRenderJob),
         outcome: &mut McpPollOutcome,
     ) -> Option<serde_json::Value> {
         let effective_export_dir = active_ws_entry
@@ -541,7 +544,81 @@ impl StudioState {
         let prev_rev = target_tab.scene.revision;
         let prev_dirty = target_tab.scene.dirty_viewport;
         let prev_tab_dirty = target_tab.is_dirty();
-        let resp = tessel_ai::dispatch_mcp_message_with_options(
+        let chunk_store = Arc::clone(&target_tab.mcp_chunk_store);
+        let progress_tx = req.progress_tx.clone();
+        let cancelled = Arc::clone(&req.cancelled);
+        let deadline = req.deadline;
+        let mut render_hook = |tool_name: &str,
+                               tool_args: &serde_json::Value,
+                               scene_ref: &SceneState,
+                               export_dir: &std::path::Path,
+                               ws_opt: Option<&tessel_io::WorkspaceEntry>|
+         -> Result<serde_json::Value, tessel_ai::AiError> {
+            let (oneshot_tx, oneshot_rx) = std::sync::mpsc::channel();
+            dispatch_render(McpRenderJob::OffscreenRender {
+                req_id: serde_json::json!(0),
+                tool_name: tool_name.to_string(),
+                scene: Box::new(scene_ref.clone()),
+                export_dir: export_dir.to_path_buf(),
+                args: tool_args.clone(),
+                chunk_store: Arc::clone(&chunk_store),
+                active_ws: ws_opt.cloned(),
+                base_cam: None,
+                reply_tx: oneshot_tx,
+                progress_tx: progress_tx.clone(),
+                cancelled: Arc::clone(&cancelled),
+                deadline,
+            });
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match oneshot_rx.recv_timeout(wait) {
+                Ok(Some(reply)) => {
+                    if let Some(err_obj) = reply.get("error") {
+                        let msg = err_obj
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("live MCP render worker error");
+                        return Err(tessel_ai::AiError::RendererUnavailable(msg.to_string()));
+                    }
+                    let res = reply.get("result").unwrap_or(&serde_json::Value::Null);
+                    let is_err = res
+                        .get("isError")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let text = res
+                        .get("content")
+                        .and_then(serde_json::Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|item| item.get("text"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("{}");
+                    let parsed: serde_json::Value = serde_json::from_str(text)
+                        .unwrap_or_else(|_| serde_json::json!({ "ok": !is_err, "text": text }));
+                    if is_err {
+                        let msg = parsed
+                            .get("error")
+                            .or_else(|| parsed.get("message"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(text);
+                        Err(tessel_ai::AiError::InvalidArguments(msg.to_string()))
+                    } else {
+                        Ok(parsed)
+                    }
+                }
+                Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(tessel_ai::AiError::RendererUnavailable(
+                        "live MCP offscreen render worker is unavailable".into(),
+                    ))
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    Err(tessel_ai::AiError::Timeout {
+                        tool: tool_name.to_string(),
+                        timeout_secs: wait.as_secs(),
+                        hint: "Reduce turntable frames or resolution and retry.".into(),
+                    })
+                }
+            }
+        };
+        let resp = tessel_ai::dispatch_mcp_message_with_renderer(
             &req.payload,
             &mut target_tab.scene,
             &mut target_tab.history,
@@ -555,6 +632,7 @@ impl StudioState {
                 change_sessions: Some(target_tab.mcp_change_sessions.as_ref()),
                 progress_tx: req.progress_tx.as_ref(),
             },
+            Some(&mut render_hook),
         );
         let tool_succeeded = resp
             .as_ref()

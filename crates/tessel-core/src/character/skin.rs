@@ -417,6 +417,8 @@ fn point_to_segment_distance(p: Vec3, a: Vec3, b: Vec3) -> f32 {
 
 #[derive(Debug, Clone, Copy)]
 struct SkinnedVertexSample {
+    node_id: NodeId,
+    scene_visible: bool,
     rest_world_pos: Vec3,
     weights: VertexSkinWeights,
     dominant_joint: u16,
@@ -457,35 +459,48 @@ impl SkinnedBoundsCache {
         let solver = AutoSkinSolver::from_rig(rig, 1.0)?;
         let mut samples = Vec::new();
 
-        let is_skinned_visible = |node_id: NodeId| -> bool {
+        let candidate_scene_visibility = |node_id: NodeId| -> Option<bool> {
             if excluded_nodes.contains(&node_id) {
-                return false;
+                return None;
             }
             if !rig.should_skin_node_in_scene(scene, node_id) {
-                return false;
+                return None;
             }
             if !solver.node_has_skin_influence(node_id) {
-                return false;
+                return None;
             }
-            if rig.node_parent_overrides.contains_key(&node_id) {
-                return false;
+            let scene_visible = crate::is_node_effectively_visible(scene, node_id);
+            let maybe_visible_in_clip = rig.node_visibility.get(&node_id).copied() == Some(true)
+                || rig.animations.iter().any(|c| {
+                    c.visibility_tracks
+                        .iter()
+                        .any(|t| t.node == node_id && t.keys.iter().any(|k| k.visible))
+                });
+            if !scene_visible && !maybe_visible_in_clip {
+                return None;
             }
-            rig.node_visibility
-                .get(&node_id)
-                .copied()
-                .unwrap_or_else(|| scene.nodes.get(&node_id).map(|n| n.visible).unwrap_or(true))
+            Some(scene_visible)
         };
 
         for (&node_id, mesh) in &scene.lowpoly_meshes {
-            if !is_skinned_visible(node_id) || mesh.vertices.is_empty() {
+            let Some(scene_visible) = candidate_scene_visibility(node_id) else {
+                continue;
+            };
+            if mesh.vertices.is_empty() {
                 continue;
             }
             let node_mat = scene.node_rest_world_matrix(node_id);
             samples.reserve(mesh.vertices.len());
-            for &v in &mesh.vertices {
+            for (vi, &v) in mesh.vertices.iter().enumerate() {
                 let wp = node_mat.transform_point3(v);
-                let weights = solver.weights_for_vertex(Some(node_id), wp);
+                let weights = mesh
+                    .skin_weights
+                    .get(&vi)
+                    .copied()
+                    .unwrap_or_else(|| solver.weights_for_vertex(Some(node_id), wp));
                 samples.push(SkinnedVertexSample {
+                    node_id,
+                    scene_visible,
                     rest_world_pos: wp,
                     weights,
                     dominant_joint: weights.joints[0],
@@ -494,7 +509,10 @@ impl SkinnedBoundsCache {
         }
 
         for (&node_id, vol) in &scene.voxel_volumes {
-            if !is_skinned_visible(node_id) || vol.is_empty() {
+            let Some(scene_visible) = candidate_scene_visibility(node_id) else {
+                continue;
+            };
+            if vol.is_empty() {
                 continue;
             }
             let node_mat = scene.node_rest_world_matrix(node_id);
@@ -504,6 +522,8 @@ impl SkinnedBoundsCache {
                 let wp = node_mat.transform_point3(Vec3::from_array(v.position));
                 let weights = solver.weights_for_vertex(Some(node_id), wp);
                 samples.push(SkinnedVertexSample {
+                    node_id,
+                    scene_visible,
                     rest_world_pos: wp,
                     weights,
                     dominant_joint: weights.joints[0],
@@ -540,6 +560,17 @@ impl SkinnedBoundsCache {
         let skin_mats = self.solver.skin_matrices(rig);
         let mut min_pt: Option<Vec3> = None;
         for sample in &self.samples {
+            if rig.node_parent_overrides.contains_key(&sample.node_id) {
+                continue;
+            }
+            let visible_now = rig
+                .node_visibility
+                .get(&sample.node_id)
+                .copied()
+                .unwrap_or(sample.scene_visible);
+            if !visible_now {
+                continue;
+            }
             if !in_sub
                 .get(usize::from(sample.dominant_joint))
                 .copied()

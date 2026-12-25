@@ -1351,8 +1351,11 @@ pub fn create_raw_mesh(
         if face.vertices.len() < 3 {
             return Err(CoreError::OutOfBounds);
         }
-        if face.vertices.iter().any(|&vi| vi >= vlen) {
-            return Err(CoreError::OutOfBounds);
+        let mut seen = std::collections::BTreeSet::new();
+        for &vi in &face.vertices {
+            if vi >= vlen || !seen.insert(vi) {
+                return Err(CoreError::OutOfBounds);
+            }
         }
         if !face.uvs.is_empty()
             && (face.uvs.len() != face.vertices.len()

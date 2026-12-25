@@ -3078,10 +3078,7 @@ fn d10_m4_to_m6_audit_regressions() {
         .iter()
         .find(|c| c.bone_id == hum.bones[0].id)
         .unwrap();
-    assert!(root_ch
-        .keyframes
-        .iter()
-        .all(|k| k.translation.y >= hum.bones[0].rest_local.translation.y - 1e-5));
+    assert!(root_ch.keyframes.iter().all(|k| k.translation.y >= -1e-5));
     assert!(bake_dynamic_action_clip(
         &hum,
         DynamicActionBakeKind::KineticStrike(KineticChainParams {
@@ -3687,4 +3684,272 @@ fn issue24_blade_hollow_tanto_zero_slivers_and_idle_gait_zero_stride() {
     assert_eq!(summary.duty_factor, 1.0);
     assert_eq!(summary.stride_length_m, 0.0);
     assert!(!clip.channels.is_empty());
+}
+
+#[test]
+fn issue_19_gait_and_action_clips_emit_delta_translations_and_clamp_clip_cleanly() {
+    use crate::character::{
+        AnimationClip, BoneChannel, CharacterRig, ClipGroundingRequest, GroundingOptions, Keyframe,
+        KeyframeInterpolation, SkinnedBoundsCache,
+    };
+    use crate::mesh::ops::create_primitive;
+    use crate::mesh::PrimitiveKind;
+    use crate::palette::PaletteIndex;
+    use crate::scene::{NodeKind, SceneNode, SceneState, Transform};
+
+    let base_rig = CharacterRig::humanoid_template();
+    let rest_mats = base_rig.world_pose_matrices();
+    let rest_edge_lengths: Vec<(crate::character::BoneId, f32)> = base_rig
+        .bones
+        .iter()
+        .filter_map(|b| {
+            let pid = b.parent?;
+            let p_child = rest_mats.get(&b.id)?.transform_point3(Vec3::ZERO);
+            let p_parent = rest_mats.get(&pid)?.transform_point3(Vec3::ZERO);
+            Some((b.id, p_child.distance(p_parent)))
+        })
+        .collect();
+
+    // 1. Gait clip (Walk & Idle) and Dynamic Action clips must emit delta translations (not rest_local)
+    //    and unit delta scale so sample_pose preserves exact 1.0x skeleton proportions (never 2.0x).
+    let (walk_clip, _) = bake_rational_gait_clip(
+        &base_rig,
+        AnatomySpecies::Humanoid,
+        1.4,
+        0.9,
+        1.0,
+        24,
+        "Walk",
+    )
+    .unwrap();
+    let (idle_clip, _) = bake_rational_gait_clip(
+        &base_rig,
+        AnatomySpecies::Humanoid,
+        0.0,
+        0.9,
+        1.0,
+        12,
+        "Idle",
+    )
+    .unwrap();
+    let jump_clip = bake_dynamic_action_clip(
+        &base_rig,
+        DynamicActionBakeKind::Jump(JumpBallisticsParams::default()),
+        12,
+        "Jump",
+    )
+    .unwrap();
+    let slide_clip = bake_dynamic_action_clip(
+        &base_rig,
+        DynamicActionBakeKind::PowerSlide(PowerSlideParams::default()),
+        12,
+        "Slide",
+    )
+    .unwrap();
+
+    for clip in [&walk_clip, &idle_clip, &jump_clip, &slide_clip] {
+        for ch in &clip.channels {
+            let bone = base_rig.bones.iter().find(|b| b.id == ch.bone_id).unwrap();
+            let is_root = bone.parent.is_none();
+            for kf in &ch.keyframes {
+                assert!(
+                    (kf.scale - Vec3::ONE).length() < 1e-5,
+                    "clip '{}' bone '{}' keyframe must have unit delta scale, got {:?}",
+                    clip.name,
+                    bone.name,
+                    kf.scale
+                );
+                if !is_root {
+                    assert!(
+                        kf.translation.length() < 1e-5,
+                        "clip '{}' non-root bone '{}' must emit zero translation delta, got {:?}",
+                        clip.name,
+                        bone.name,
+                        kf.translation
+                    );
+                }
+            }
+        }
+
+        let mut test_rig = base_rig.clone();
+        test_rig.animations = vec![clip.clone()];
+        test_rig.active_animation = 0;
+        for t in [0.0, 0.25, 0.5] {
+            test_rig.playback_time = t;
+            test_rig.apply_active_animation();
+            let posed_mats = test_rig.world_pose_matrices();
+            for &(bid, expected_len) in &rest_edge_lengths {
+                let bone = test_rig.bones.iter().find(|b| b.id == bid).unwrap();
+                let pid = bone.parent.unwrap();
+                let p_child = posed_mats.get(&bid).unwrap().transform_point3(Vec3::ZERO);
+                let p_parent = posed_mats.get(&pid).unwrap().transform_point3(Vec3::ZERO);
+                let actual_len = p_child.distance(p_parent);
+                assert!(
+                    (actual_len - expected_len).abs() < 1e-3,
+                    "clip '{}' at t={t} bone '{}' stretched from {expected_len:.4} to {actual_len:.4} (2.0x bug)",
+                    clip.name,
+                    bone.name
+                );
+            }
+        }
+    }
+
+    // Idle gait at t=0.0 must preserve exact rest root/spine/head/leg joint positions (1.0x scale, 0.0 drift)
+    // while elbows keep their natural 5-degree idle flexion.
+    let mut idle_rig = base_rig.clone();
+    idle_rig.animations = vec![idle_clip];
+    idle_rig.active_animation = 0;
+    idle_rig.playback_time = 0.0;
+    idle_rig.apply_active_animation();
+    let idle_mats = idle_rig.world_pose_matrices();
+    for bone in &idle_rig.bones {
+        let lower = bone.name.to_ascii_lowercase();
+        if lower.contains("hand") {
+            continue;
+        }
+        let rest_p = rest_mats[&bone.id].transform_point3(Vec3::ZERO);
+        let idle_p = idle_mats[&bone.id].transform_point3(Vec3::ZERO);
+        assert!(
+            (idle_p - rest_p).length() < 1e-3,
+            "idle bone '{}' drifted from {rest_p:?} to {idle_p:?}",
+            bone.name
+        );
+    }
+
+    // 2. character_clamp_clip_to_floor(floor_y=0.0): static & 24fps gait clips must stay flush at floor_y
+    //    even when clamped at 12fps (zero stale unclamped odd keyframes, zero vertical explosion).
+    let mut scene = SceneState::new();
+    let mat = PaletteIndex::new(1).unwrap();
+    // Character body mesh spanning y = [0.0, 1.8] (Cube is bottom-anchored [0.0, 1.0])
+    let mut hero_mesh = create_primitive(PrimitiveKind::Cube, 1.0, mat);
+    for v in &mut hero_mesh.vertices {
+        v.x *= 0.4;
+        v.y *= 1.8;
+        v.z *= 0.3;
+    }
+    let hero_id = scene.allocate_node_id();
+    scene.nodes.insert(
+        hero_id,
+        SceneNode {
+            id: hero_id,
+            name: "HeroBody".into(),
+            kind: NodeKind::PolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform::default(),
+        },
+    );
+    scene.lowpoly_meshes.insert(hero_id, hero_mesh.share());
+
+    // Distant static prop sitting at x = 66m, y = -1.0m (excluded by skin scope)
+    let prop_id = scene.allocate_node_id();
+    scene.nodes.insert(
+        prop_id,
+        SceneNode {
+            id: prop_id,
+            name: "DistantFloorProp".into(),
+            kind: NodeKind::PolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform {
+                translation: Vec3::new(66.0, -0.5, 0.0),
+                ..Transform::default()
+            },
+        },
+    );
+    scene.lowpoly_meshes.insert(
+        prop_id,
+        create_primitive(PrimitiveKind::Cube, 1.0, mat).share(),
+    );
+
+    let mut rig = base_rig;
+    rig.configure_scene_auto_skin_scope(&scene, None, Some(&[hero_id]), true, false);
+
+    // Static clip with explicit zero deltas (QA_ManualKF_Zero)
+    let mut static_clip = AnimationClip::new_empty("QA_ManualKF_Zero", 1.0);
+    static_clip.stepped_fps = Some(6.0);
+    static_clip.channels.push(BoneChannel {
+        bone_id: rig.bones[0].id,
+        keyframes: vec![
+            Keyframe {
+                time_secs: 0.0,
+                translation: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+                interpolation: KeyframeInterpolation::Linear,
+            },
+            Keyframe {
+                time_secs: 1.0,
+                translation: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+                interpolation: KeyframeInterpolation::Linear,
+            },
+        ],
+    });
+    rig.animations = vec![static_clip, walk_clip];
+    let bounds = SkinnedBoundsCache::from_scene(&scene, &rig).unwrap();
+
+    // Clamp static clip -> feet stay at y=0.0 and stepped_fps is preserved
+    let opts = GroundingOptions::default();
+    let clamped_static = rig
+        .clamp_clip_to_surface_with(ClipGroundingRequest {
+            clip_index: 0,
+            bone_prefix: "",
+            fallback_floor_y: 0.0,
+            fps: 12.0,
+            bounds: Some(&bounds),
+            surface: None,
+            options: &opts,
+        })
+        .unwrap();
+    assert_eq!(clamped_static.stepped_fps, Some(6.0));
+    let mut check_rig = rig.clone();
+    check_rig.animations[0] = clamped_static;
+    check_rig.active_animation = 0;
+    for step in 0..=12 {
+        check_rig.playback_time = step as f32 / 12.0;
+        check_rig.apply_active_animation();
+        let min_y = bounds.sub_skeleton_min_y(&check_rig, "").unwrap();
+        assert!(
+            min_y.abs() < 1e-2,
+            "clamped static clip step {step} min_y must be flush at 0.0, got {min_y}"
+        );
+        let static_delta = check_rig.bones[0].pose_local.translation.y
+            - check_rig.bones[0].rest_local.translation.y;
+        assert!(
+            static_delta.abs() < 1e-2,
+            "clamped static clip step {step} root Y delta must stay near 0.0 (not +1.0m drift), got {static_delta}"
+        );
+    }
+
+    // Clamp 24fps walk clip at 12fps -> every 24fps timestamp (including odd keys) stays flush at 0.0
+    let clamped_walk = rig
+        .clamp_clip_to_surface_with(ClipGroundingRequest {
+            clip_index: 1,
+            bone_prefix: "",
+            fallback_floor_y: 0.0,
+            fps: 12.0,
+            bounds: Some(&bounds),
+            surface: None,
+            options: &opts,
+        })
+        .unwrap();
+    check_rig.animations[1] = clamped_walk;
+    check_rig.active_animation = 1;
+    for step in 0..=24 {
+        check_rig.playback_time = step as f32 / 24.0;
+        check_rig.apply_active_animation();
+        let min_y = bounds.sub_skeleton_min_y(&check_rig, "").unwrap();
+        assert!(
+            min_y.abs() < 0.02,
+            "clamped 24fps gait clip at frame {step}/24 min_y drifted to {min_y}"
+        );
+        let root_y_delta = check_rig.bones[0].pose_local.translation.y
+            - check_rig.bones[0].rest_local.translation.y;
+        assert!(
+            root_y_delta.abs() < 0.25,
+            "clamped gait root Y delta must stay small (<0.25m, not +15m explosion), got {root_y_delta}"
+        );
+    }
 }

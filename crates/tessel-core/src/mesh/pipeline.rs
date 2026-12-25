@@ -378,7 +378,8 @@ pub fn preflight_check_scene_with_options(
     let mut total_vertices = 0usize;
     let mut visible_node_count = 0usize;
     let mut total_instance_count = 0usize;
-    let mut seen_names: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
+    let mut seen_object_names: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
+    let mut seen_group_names: BTreeMap<(Option<NodeId>, String), Vec<NodeId>> = BTreeMap::new();
     let mut unique_tex_bytes: BTreeMap<(u32, u32, u64), usize> = BTreeMap::new();
     let mut unique_palette_slots: BTreeSet<u8> = BTreeSet::new();
     let mut unique_custom_draw_keys: BTreeSet<u64> = BTreeSet::new();
@@ -387,15 +388,38 @@ pub fn preflight_check_scene_with_options(
     let mut heavy_nodes: Vec<PreflightHeavyNode> = Vec::new();
 
     for (&nid, node) in &scene.nodes {
-        seen_names.entry(node.name.clone()).or_default().push(nid);
+        if node.kind == crate::scene::NodeKind::Group {
+            seen_group_names
+                .entry((node.parent, node.name.clone()))
+                .or_default()
+                .push(nid);
+        } else {
+            seen_object_names
+                .entry(node.name.clone())
+                .or_default()
+                .push(nid);
+        }
     }
-    for (name, ids) in &seen_names {
+    for (name, ids) in &seen_object_names {
         if ids.len() > 1 {
             issues.push(PreflightIssue {
                 severity: PreflightSeverity::Warn,
                 code: "DUPLICATE_NODE_NAME".into(),
                 node_id: ids.first().map(|n| n.0),
                 message: format!("duplicate node name '{name}' used {} times", ids.len()),
+            });
+        }
+    }
+    for ((_, name), ids) in &seen_group_names {
+        if ids.len() > 1 {
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Warn,
+                code: "DUPLICATE_NODE_NAME".into(),
+                node_id: ids.first().map(|n| n.0),
+                message: format!(
+                    "duplicate sibling group name '{name}' used {} times",
+                    ids.len()
+                ),
             });
         }
     }
@@ -582,7 +606,12 @@ pub fn preflight_check_scene_with_options(
                 ),
             });
         }
-        if mesh.texture.is_some() && mesh.faces.iter().any(|f| f.uvs.len() != f.vertices.len()) {
+        let has_uv_maps = mesh.texture.is_some()
+            || mesh.normal_map.is_some()
+            || mesh.ao_map.is_some()
+            || mesh.roughness_map.is_some()
+            || mesh.lightmap.is_some();
+        if has_uv_maps && mesh.faces.iter().any(|f| f.uvs.len() != f.vertices.len()) {
             issues.push(PreflightIssue {
                 severity: PreflightSeverity::Warn,
                 code: "MISSING_UVS".into(),

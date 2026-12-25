@@ -169,6 +169,12 @@ pub(super) fn try_apply(
             root_transform,
             overwrite_palette,
         } => {
+            if scene.is_studio_workspace() && !scene.bypass_studio_create_guard {
+                return Err(CoreError::StudioHierarchyViolation(
+                    "TesselStudio requires loading prefabs into a registered Child Group ('group-scenes/<main>/<child>')"
+                        .into(),
+                ));
+            }
             if nodes.is_empty() || nodes.len() > 2048 {
                 return Err(CoreError::OutOfBounds);
             }

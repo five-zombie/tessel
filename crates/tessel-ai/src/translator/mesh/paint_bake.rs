@@ -381,7 +381,36 @@ pub(super) fn execute(
                 max_triangles,
             )
             .into_result()?;
-            let baked = bake_mesh_maps_in_scene(scene, node_id, &params, &gi_params)?;
+            let bakes_uv_maps = params
+                .maps
+                .iter()
+                .any(|k| !matches!(k, BakeMapKind::VertexGi));
+            let needs_uv = bakes_uv_maps
+                && scene
+                    .lowpoly_meshes
+                    .get(&node_id)
+                    .is_some_and(|m| mesh_needs_auto_uvs(m));
+            // Bake using the exact UVs that Command::ProjectMeshUvs(Box) will persist so baked
+            // texels and stored face UVs stay 1:1 aligned even on non-planar quads/n-gons.
+            let baked = if needs_uv {
+                let original_arc = scene
+                    .lowpoly_meshes
+                    .get(&node_id)
+                    .cloned()
+                    .ok_or(tessel_core::CoreError::LowPolyMeshNotFound(node_id))?;
+                let projected = tessel_core::mesh::ops::project_uvs(
+                    &original_arc,
+                    tessel_core::mesh::UvProjection::Box,
+                )?;
+                scene
+                    .lowpoly_meshes
+                    .insert(node_id, std::sync::Arc::new(projected));
+                let res = bake_mesh_maps_in_scene(scene, node_id, &params, &gi_params);
+                scene.lowpoly_meshes.insert(node_id, original_arc);
+                res?
+            } else {
+                bake_mesh_maps_in_scene(scene, node_id, &params, &gi_params)?
+            };
 
             // Pre-validate all output paths and encode PNG bytes BEFORE mutating scene or writing disk
             // so any validation/command failure leaves zero orphaned files and zero partial mutations.
@@ -411,15 +440,6 @@ pub(super) fn execute(
             let mut lightmap_attached = false;
             let mut vertex_gi_attached = false;
             let vertex_gi_vertices = baked.vertex_gi.as_ref().map_or(0, |m| m.len());
-            let bakes_uv_maps = params
-                .maps
-                .iter()
-                .any(|k| !matches!(k, BakeMapKind::VertexGi));
-            let needs_uv = bakes_uv_maps
-                && scene
-                    .lowpoly_meshes
-                    .get(&node_id)
-                    .is_some_and(|m| mesh_needs_auto_uvs(m));
             if needs_uv {
                 attach_cmds.push(Command::ProjectMeshUvs {
                     node_id,

@@ -105,6 +105,25 @@ pub(super) fn execute(
                     })? as usize;
                     f_verts.push(idx);
                 }
+                if f_verts.len() < 3 {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'faces[{fi}].vertices' must have at least 3 distinct vertex indices"
+                    )));
+                }
+                let mut seen_face_verts = std::collections::BTreeSet::new();
+                for &idx in &f_verts {
+                    if idx >= vertices.len() {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'faces[{fi}].vertices' index {idx} out of bounds for {} vertices",
+                            vertices.len()
+                        )));
+                    }
+                    if !seen_face_verts.insert(idx) {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'faces[{fi}].vertices' contains duplicate vertex index {idx}; faces must have at least 3 distinct vertices"
+                        )));
+                    }
+                }
                 let mat = if item.get("palette_index").is_some() {
                     parse_palette_index(item, default_mat.get())?
                 } else {

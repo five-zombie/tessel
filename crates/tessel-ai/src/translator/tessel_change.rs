@@ -162,6 +162,7 @@ pub(super) fn execute_tessel_change(
     tool_modes: &[ToolMode],
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
     change_sessions: Option<&Mutex<TesselChangeSessionStore>>,
+    mut viewport_render: Option<&mut super::ViewportRenderFn<'_>>,
 ) -> Result<Value, AiError> {
     let owner_ws_id = active_workspace.map(|ws| ws.id.as_str());
     let raw_session_token = match args.get("session_token") {
@@ -724,6 +725,7 @@ pub(super) fn execute_tessel_change(
             explicit_group.as_ref(),
             super::TranslatorRuntime {
                 grouped_call_ctx: sub_grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
+                viewport_render: viewport_render.as_deref_mut(),
                 ..Default::default()
             },
         ) {

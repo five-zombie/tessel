@@ -479,9 +479,108 @@ pub fn decimate_mesh_for_lod(mesh: &PolyMesh, target_ratio: f32) -> Result<PolyM
             continue;
         }
 
+        // Enforce the manifold link condition before accepting edge collapse `(v0, v1)`:
+        // 1. Edge `(v0, v1)` must have 1 (boundary) or 2 (interior) incident alive triangles.
+        // 2. `(N(v0) ∩ N(v1)) \ {v0, v1}` must equal the exact opposite vertices of the shared triangles
+        //    (otherwise merging `v1 -> v0` creates non-manifold edges with >= 3 incident faces).
+        // 3. Do not collapse an interior edge connecting two boundary vertices (boundary pinch).
+        // 4. Every merged edge `(v0, w)` for `w ∈ opp` must keep incident face count `<= 2`, and
+        //    no surviving triangle from `v1` may collide with an existing surviving triangle of `v0`
+        //    (prevents tetrahedron collapse / double-cover faces).
+        let mut shared_tris_idx: Vec<usize> = Vec::with_capacity(2);
+        let mut opp_verts: Vec<usize> = Vec::with_capacity(2);
+        let mut n0_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut n1_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut v0_surviving_sorted: BTreeSet<[usize; 3]> = BTreeSet::new();
+
+        for &ti in &vert_tris[v0] {
+            let tri = &tris[ti];
+            if !tri.alive {
+                continue;
+            }
+            for &nv in &tri.verts {
+                if nv != v0 {
+                    *n0_counts.entry(nv).or_insert(0) += 1;
+                }
+            }
+            if tri.verts.contains(&v1) {
+                shared_tris_idx.push(ti);
+                if let Some(&w) = tri.verts.iter().find(|&&v| v != v0 && v != v1) {
+                    opp_verts.push(w);
+                }
+            } else {
+                let mut key = tri.verts;
+                key.sort_unstable();
+                v0_surviving_sorted.insert(key);
+            }
+        }
+        if shared_tris_idx.is_empty()
+            || shared_tris_idx.len() > 2
+            || opp_verts.len() != shared_tris_idx.len()
+            || (opp_verts.len() == 2 && opp_verts[0] == opp_verts[1])
+        {
+            continue;
+        }
+        let mut duplicate_or_degenerate = false;
+        for &ti in &vert_tris[v1] {
+            let tri = &tris[ti];
+            if !tri.alive {
+                continue;
+            }
+            for &nv in &tri.verts {
+                if nv != v1 {
+                    *n1_counts.entry(nv).or_insert(0) += 1;
+                }
+            }
+            if !tri.verts.contains(&v0) {
+                let mut remapped = [
+                    if tri.verts[0] == v1 { v0 } else { tri.verts[0] },
+                    if tri.verts[1] == v1 { v0 } else { tri.verts[1] },
+                    if tri.verts[2] == v1 { v0 } else { tri.verts[2] },
+                ];
+                remapped.sort_unstable();
+                if remapped[0] == remapped[1]
+                    || remapped[1] == remapped[2]
+                    || v0_surviving_sorted.contains(&remapped)
+                {
+                    duplicate_or_degenerate = true;
+                    break;
+                }
+            }
+        }
+        if duplicate_or_degenerate {
+            continue;
+        }
+
+        // Link condition: every common neighbor of v0 and v1 (excluding v0, v1) must be in opp_verts.
+        let link_violated = n0_counts
+            .keys()
+            .any(|&nv| nv != v1 && n1_counts.contains_key(&nv) && !opp_verts.contains(&nv));
+        if link_violated {
+            continue;
+        }
+
+        // Interior edge connecting two boundary vertices would pinch a non-manifold bow-tie vertex.
+        if shared_tris_idx.len() == 2 {
+            let v0_boundary = n0_counts.values().any(|&c| c == 1);
+            let v1_boundary = n1_counts.values().any(|&c| c == 1);
+            if v0_boundary && v1_boundary {
+                continue;
+            }
+        }
+
+        // Merged edges `(v0, w)` for `w ∈ opp_verts` must remain 2-manifold (`<= 2` incident faces).
+        let opp_non_manifold = opp_verts.iter().any(|&w| {
+            let c0 = n0_counts.get(&w).copied().unwrap_or(0);
+            let c1 = n1_counts.get(&w).copied().unwrap_or(0);
+            c0 + c1 < 2 || c0 + c1 - 2 > 2 || (shared_tris_idx.len() == 2 && c0 == 1 && c1 == 1)
+        });
+        if opp_non_manifold {
+            continue;
+        }
+
         // Verify no surviving adjacent triangle flips its normal or collapses to zero area.
         let mut flips_or_invalid = false;
-        let mut shared_tris = 0usize;
         let mut surviving_tris = 0usize;
         for &ti in vert_tris[v0].iter().chain(vert_tris[v1].iter()) {
             let tri = &tris[ti];
@@ -491,7 +590,6 @@ pub fn decimate_mesh_for_lod(mesh: &PolyMesh, target_ratio: f32) -> Result<PolyM
             let has0 = tri.verts.contains(&v0);
             let has1 = tri.verts.contains(&v1);
             if has0 && has1 {
-                shared_tris += 1;
                 continue;
             }
             surviving_tris += 1;
@@ -528,8 +626,7 @@ pub fn decimate_mesh_for_lod(mesh: &PolyMesh, target_ratio: f32) -> Result<PolyM
                 break;
             }
         }
-        // `shared_tris` was double-counted by chaining v0 and v1 lists.
-        let removed_tris = shared_tris / 2;
+        let removed_tris = shared_tris_idx.len();
         if flips_or_invalid || removed_tris == 0 || surviving_tris == 0 {
             continue;
         }

@@ -615,11 +615,12 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "project_prefab_load",
-            "description": "Load a local .tesselprefab.json prefab from exports/ (or active workspace root) into the active scene as a fresh node subtree (undoable), with optional root position, rotation_deg, scale, and overwrite_palette.",
+            "description": "Load a local .tesselprefab.json prefab from exports/ (or active workspace root) into the active scene as a fresh node subtree (undoable), with optional target Child Group ('group_path' in .tesselstudio), root position, rotation_deg, scale, and overwrite_palette. Deduplicates colliding node names automatically.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "minLength": 1, "description": "Prefab name (loads prefabs/<name>.tesselprefab.json) or relative path inside exports/ or workspace root" },
+                    "group_path": { "type": "string", "description": "Optional registered studio Child Group path ('group-scenes/<main>/<child>') in .tesselstudio workspaces (defaults to selected node's Child Group)" },
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },

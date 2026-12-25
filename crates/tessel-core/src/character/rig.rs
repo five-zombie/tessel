@@ -2353,16 +2353,61 @@ impl CharacterRig {
             }
         }
 
-        let mut sim = self.clone();
-        sim.clip_layers.clear();
-        sim.active_animation = clip_index;
+        let mut record_ids = vec![root_id];
+        for &bid in &leg_ids {
+            if !record_ids.contains(&bid) {
+                record_ids.push(bid);
+            }
+        }
 
+        // Collect sorted deduplicated union of the uniform `fps` grid timestamps AND all
+        // existing keyframe timestamps on `record_ids` channels so clamping never leaves stale
+        // unclamped intermediate keys behind (e.g. clamping a 24fps clip at 12fps).
+        let mut sample_times: Vec<f32> = Vec::with_capacity(steps + 1);
         for step in 0..=steps {
             let t = if step == steps {
                 duration
             } else {
                 (step as f32 / steps as f32) * duration
             };
+            sample_times.push(t);
+        }
+        for &bid in &record_ids {
+            if let Some(ch) = clip.channels.iter().find(|c| c.bone_id == bid) {
+                for kf in &ch.keyframes {
+                    if kf.time_secs.is_finite() {
+                        sample_times.push(kf.time_secs.clamp(0.0, duration));
+                    }
+                }
+            }
+        }
+        sample_times.sort_by(f32::total_cmp);
+        let mut unique_times: Vec<f32> = Vec::with_capacity(sample_times.len());
+        for t in sample_times {
+            if unique_times
+                .last()
+                .is_none_or(|&prev| (t - prev).abs() > 1e-4)
+            {
+                unique_times.push(t);
+            }
+        }
+
+        let mut sim = self.clone();
+        sim.clip_layers.clear();
+        sim.active_animation = clip_index;
+        // Sample continuous poses while clamping so stepped quantization does not smear
+        // contact offsets across frames; `clip.stepped_fps` is preserved on the output clip.
+        if let Some(sim_clip) = sim.animations.get_mut(clip_index) {
+            sim_clip.stepped_fps = None;
+        }
+
+        let mut rebuilt: std::collections::BTreeMap<BoneId, Vec<crate::character::Keyframe>> =
+            std::collections::BTreeMap::new();
+        for &bid in &record_ids {
+            rebuilt.insert(bid, Vec::with_capacity(unique_times.len()));
+        }
+
+        for &t in &unique_times {
             sim.playback_time = t;
             sim.apply_active_animation();
             let _ = sim.clamp_sub_skeleton_to_surface_v2(
@@ -2372,9 +2417,7 @@ impl CharacterRig {
                 surface,
                 options,
             );
-            let mut record_ids = vec![root_id];
-            record_ids.extend_from_slice(&leg_ids);
-            for bid in record_ids {
+            for &bid in &record_ids {
                 if let Some(bone) = sim.bones.iter().find(|b| b.id == bid) {
                     let rot_delta = bone.rest_local.rotation.inverse() * bone.pose_local.rotation;
                     let trans_delta = bone.pose_local.translation - bone.rest_local.translation;
@@ -2402,17 +2445,30 @@ impl CharacterRig {
                             1.0
                         },
                     );
-                    clip.upsert_keyframe(
-                        bid,
-                        crate::character::Keyframe {
+                    if let Some(list) = rebuilt.get_mut(&bid) {
+                        list.push(crate::character::Keyframe {
                             time_secs: t,
                             translation: trans_delta,
                             rotation: rot_delta,
                             scale: scale_delta,
                             interpolation: existing_interp,
-                        },
-                    );
+                        });
+                    }
                 }
+            }
+        }
+
+        for (bid, keyframes) in rebuilt {
+            if keyframes.is_empty() {
+                continue;
+            }
+            if let Some(ch) = clip.channels.iter_mut().find(|c| c.bone_id == bid) {
+                ch.keyframes = keyframes;
+            } else {
+                clip.channels.push(crate::character::BoneChannel {
+                    bone_id: bid,
+                    keyframes,
+                });
             }
         }
         Some(clip)

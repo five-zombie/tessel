@@ -5,8 +5,8 @@ use tessel_core::{AutoSkinSolver, SceneState};
 use crate::error::IoError;
 
 use super::helpers::{
-    collect_node_transform_animated, collect_visibility_animated_nodes, is_custom_export_mesh,
-    node_world_matrices,
+    collect_node_transform_animated, collect_visibility_animated_nodes, has_hidden_group_ancestor,
+    is_custom_export_mesh, node_world_matrices,
 };
 
 /// Material grouping key for palette-driven (voxel / default low-poly) triangles in glTF 2.0 export (`H1`, extended in `C2b`).
@@ -342,7 +342,8 @@ impl CollectedMesh {
         let mut indices = Vec::new();
 
         for (node_id, vol) in &scene.voxel_volumes {
-            let visible = scene.nodes.get(node_id).map(|n| n.visible).unwrap_or(true);
+            let visible = scene.nodes.get(node_id).map(|n| n.visible).unwrap_or(true)
+                && !has_hidden_group_ancestor(scene, *node_id);
             if !visible || vol.is_empty() || !include_node(*node_id) {
                 continue;
             }
@@ -371,7 +372,8 @@ impl CollectedMesh {
         let node_trs_animated = collect_node_transform_animated(scene);
 
         for (node_id, mesh) in &scene.lowpoly_meshes {
-            let visible = scene.nodes.get(node_id).map(|n| n.visible).unwrap_or(true);
+            let visible = scene.nodes.get(node_id).map(|n| n.visible).unwrap_or(true)
+                && !has_hidden_group_ancestor(scene, *node_id);
             let is_custom =
                 is_custom_export_mesh(scene, *node_id, mesh, &vis_animated, &node_trs_animated);
             if !visible || mesh.faces.is_empty() || is_custom || !include_node(*node_id) {
@@ -420,30 +422,79 @@ impl CollectedMesh {
         let vis_animated = collect_visibility_animated_nodes(scene);
         let node_trs_animated = collect_node_transform_animated(scene);
         for (node_id, mesh) in &scene.lowpoly_meshes {
-            let visible = scene.nodes.get(node_id).map(|n| n.visible).unwrap_or(true);
-            let is_custom =
-                is_custom_export_mesh(scene, *node_id, mesh, &vis_animated, &node_trs_animated);
-            if !visible || mesh.faces.is_empty() || !is_custom {
+            let visible = scene.nodes.get(node_id).map(|n| n.visible).unwrap_or(true)
+                && !has_hidden_group_ancestor(scene, *node_id);
+            if !visible || mesh.faces.is_empty() {
                 continue;
             }
-            let (node_mat, normal_mat) = node_world_matrices(scene, *node_id);
-            let tri = mesh.to_triangulated_flat();
-            let base = out.positions.len() as u32;
-            for v in tri.vertices {
-                let wp = node_mat.transform_point3(Vec3::from_array(v.position)) * scale;
-                let wn = normal_mat
-                    .transform_vector3(Vec3::from_array(v.normal))
-                    .normalize_or_zero();
-                out.positions.push(wp.to_array());
-                out.normals.push(wn.to_array());
-                out.uvs.push(v.uv);
+            let is_custom =
+                is_custom_export_mesh(scene, *node_id, mesh, &vis_animated, &node_trs_animated);
+            let extra_instances = scene.mesh_instances.get(node_id).filter(|v| !v.is_empty());
+            if !is_custom && extra_instances.is_none() {
+                continue;
             }
-            out.indices
-                .extend(tri.indices.into_iter().map(|i| i + base));
+            let (node_mat, _) = node_world_matrices(scene, *node_id);
+            let tri = mesh.to_triangulated_flat();
+            if is_custom {
+                push_triangulated_transformed(&mut out, &tri, node_mat, scale, false);
+            }
+            if let Some(instances) = extra_instances {
+                for inst_tr in instances {
+                    let inst_mat = glam::Mat4::from_scale_rotation_translation(
+                        inst_tr.scale,
+                        tessel_core::safe_quat_normalize(inst_tr.rotation),
+                        inst_tr.translation,
+                    );
+                    let combined = node_mat * inst_mat;
+                    push_triangulated_transformed(&mut out, &tri, combined, scale, !is_custom);
+                }
+            }
         }
         if out.positions.is_empty() || out.indices.is_empty() {
             return Err(IoError::EmptyCanvas);
         }
         Ok(out)
+    }
+}
+
+fn push_triangulated_transformed(
+    out: &mut CollectedMesh,
+    tri: &tessel_core::TriangulatedMesh,
+    world_mat: glam::Mat4,
+    scale: f32,
+    use_palette_uv: bool,
+) {
+    let det = world_mat.determinant();
+    let normal_mat = if det.abs() > 1e-8 {
+        world_mat.inverse().transpose()
+    } else {
+        glam::Mat4::IDENTITY
+    };
+    let flip_winding = det < 0.0;
+    let base = out.positions.len() as u32;
+    for v in &tri.vertices {
+        let wp = world_mat.transform_point3(Vec3::from_array(v.position)) * scale;
+        let wn = normal_mat
+            .transform_vector3(Vec3::from_array(v.normal))
+            .normalize_or_zero();
+        out.positions.push(wp.to_array());
+        out.normals.push(wn.to_array());
+        if use_palette_uv {
+            out.uvs
+                .push([(f32::from(v.palette_index.get()) + 0.5) / 256.0, 0.5]);
+        } else {
+            out.uvs.push(v.uv);
+        }
+    }
+    if flip_winding {
+        for tri_idx in tri.indices.as_chunks::<3>().0 {
+            out.indices.extend_from_slice(&[
+                tri_idx[0] + base,
+                tri_idx[2] + base,
+                tri_idx[1] + base,
+            ]);
+        }
+    } else {
+        out.indices.extend(tri.indices.iter().map(|&i| i + base));
     }
 }

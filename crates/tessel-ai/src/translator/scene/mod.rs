@@ -35,6 +35,7 @@ pub(super) fn execute(
     tool_modes: &[ToolMode],
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
     target_group: Option<&GroupPath>,
+    viewport_render: Option<&mut crate::translator::ViewportRenderFn<'_>>,
 ) -> Result<Value, AiError> {
     let mut ctx = SceneTranslateCtx {
         scene,
@@ -73,7 +74,7 @@ pub(super) fn execute(
         | "scene_set_node_metadata"
         | "scene_create_studio_group"
         | "scene_set_group_type_file" => nodes::execute(name, args, &mut ctx),
-        "scene_batch" => batch::execute(name, args, &mut ctx),
+        "scene_batch" => batch::execute(name, args, &mut ctx, viewport_render),
         "scene_set_lighting"
         | "scene_add_light"
         | "scene_update_light"

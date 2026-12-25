@@ -147,6 +147,74 @@ fn sr7_headless_validation_and_custom_offscreen_renderer_work_without_gpu() {
         }))
         .unwrap();
     assert_eq!(bad_gif["result"]["isError"], true);
+
+    // Issue #19: viewport_render_turntable_gif inside tessel_change(action="batch") and
+    // tessel_change(action="apply") must route cleanly through McpServer's OffscreenRenderer.
+    let batch_gif = server
+        .handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "tessel_change",
+                "arguments": {
+                    "action": "batch",
+                    "calls": [
+                        {
+                            "name": "mesh_create_primitive",
+                            "arguments": { "kind": "cube", "name": "BatchSpinCube", "size": 1.0 }
+                        },
+                        {
+                            "name": "viewport_render_turntable_gif",
+                            "arguments": { "filename": "batch_spin.gif", "frames": 6 }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+    assert_eq!(
+        batch_gif["result"]["isError"], false,
+        "batch turntable failed: {batch_gif}"
+    );
+    let batch_payload: Value =
+        serde_json::from_str(batch_gif["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch_payload["ok"], true);
+    assert_eq!(batch_payload["count"], 2);
+    assert_eq!(batch_payload["results"][1]["stub"], true);
+
+    let apply_gif = server
+        .handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "tessel_change",
+                "arguments": {
+                    "action": "apply",
+                    "targets": [
+                        {
+                            "name": "viewport",
+                            "arguments": {
+                                "action": "render_turntable_gif",
+                                "filename": "apply_spin.gif",
+                                "frames": 6
+                            }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+    assert_eq!(
+        apply_gif["result"]["isError"], false,
+        "apply turntable failed: {apply_gif}"
+    );
+    let apply_payload: Value =
+        serde_json::from_str(apply_gif["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(apply_payload["ok"], true);
+    assert_eq!(apply_payload["succeeded"], 1);
+    assert_eq!(apply_payload["results"][0]["stub"], true);
 }
 
 #[cfg(not(feature = "gpu-render"))]

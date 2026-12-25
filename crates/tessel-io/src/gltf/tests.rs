@@ -2580,3 +2580,113 @@ fn issue17_scoped_studio_rig_glb_export_excludes_static_trimesh_and_unrelated_gr
         "StaticProp primitive must remain unskinned static geometry"
     );
 }
+
+#[test]
+fn issue_19_obj_and_stl_exporters_expand_mesh_instances_matching_glb_triangle_count() {
+    use super::{export_glb_with_metadata, GlbExportOptions};
+    use crate::mesh_io::{export_obj_string, export_stl_bytes};
+    use crate::ExportPreset;
+    use glam::{Quat, Vec3};
+    use tessel_core::{
+        Command, MeshTexture, PaletteIndex, PrimitiveKind, Rgba8, SceneState, Transform,
+    };
+
+    let mut scene = SceneState::new();
+    // 1. Untextured palette low-poly cube (12 tris) + 3 GPU mesh_instances = 48 tris.
+    Command::CreatePrimitiveMesh {
+        name: "InstancedPillar".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::DEFAULT_ACTIVE,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let pillar_id = scene.selected_node.unwrap();
+    Command::SetMeshInstances {
+        node_id: pillar_id,
+        transforms: vec![
+            Transform {
+                translation: Vec3::new(3.0, 0.0, 0.0),
+                rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
+                scale: Vec3::new(1.0, 2.0, 1.0),
+            },
+            Transform {
+                translation: Vec3::new(6.0, 0.0, 0.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            },
+            Transform {
+                translation: Vec3::new(-3.0, 0.0, 0.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::new(-1.0, 1.0, 1.0), // negative determinant mirror test
+            },
+        ],
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    // 2. Textured custom low-poly cube (12 tris) + 2 GPU mesh_instances = 36 tris.
+    Command::CreatePrimitiveMesh {
+        name: "TexturedCrate".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::DEFAULT_ACTIVE,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let crate_id = scene.selected_node.unwrap();
+    Command::SetMeshTexture {
+        node_id: crate_id,
+        texture: Some(MeshTexture::solid(16, 16, Rgba8::rgb(200, 140, 80))),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::SetMeshInstances {
+        node_id: crate_id,
+        transforms: vec![
+            Transform {
+                translation: Vec3::new(0.0, 0.0, 4.0),
+                ..Transform::default()
+            },
+            Transform {
+                translation: Vec3::new(0.0, 0.0, 8.0),
+                ..Transform::default()
+            },
+        ],
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    let (glb, glb_meta) =
+        export_glb_with_metadata(&scene, GlbExportOptions::default(), None).unwrap();
+    let parsed_glb = gltf::Gltf::from_slice(&glb).expect("valid GLB parse-back");
+    assert!(parsed_glb.nodes().count() >= 5);
+    assert_eq!(glb_meta.triangles, 84);
+
+    let (obj_str, obj_tris) = export_obj_string(&scene, ExportPreset::ThreeJs).unwrap();
+    let obj_face_lines = obj_str.lines().filter(|l| l.starts_with("f ")).count();
+    assert_eq!(
+        obj_tris, glb_meta.triangles,
+        "OBJ triangle count must match GLB with GPU mesh_instances"
+    );
+    assert_eq!(obj_face_lines, 84);
+    // Verify far instanced vertex coordinate (x ≈ 6.5) is present in OBJ output.
+    assert!(
+        obj_str.lines().any(|l| {
+            l.strip_prefix("v ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|xs| xs.parse::<f32>().ok())
+                .is_some_and(|x| x > 6.0)
+        }),
+        "OBJ must realize mesh_instance world transforms"
+    );
+
+    let (stl_bytes, stl_tris) = export_stl_bytes(&scene, ExportPreset::ThreeJs).unwrap();
+    assert_eq!(
+        stl_tris, glb_meta.triangles,
+        "STL triangle count must match GLB with GPU mesh_instances"
+    );
+    let stl_header_tris = u32::from_le_bytes(stl_bytes[80..84].try_into().unwrap()) as usize;
+    assert_eq!(stl_header_tris, 84);
+    assert_eq!(stl_bytes.len(), 84 + 84 * 50);
+}

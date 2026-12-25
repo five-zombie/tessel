@@ -219,14 +219,37 @@ pub fn extrude_faces_with_mirror_x(
     }
 
     // Replace each extruded cap face in-place and emit side quads only on region boundary edges.
+    let mesh_has_uvs = super::topology::mesh_has_any_uvs(mesh);
+    let default_uv_scale = if mesh_has_uvs {
+        super::topology::average_mesh_uv_scale(mesh)
+    } else {
+        0.25
+    };
     let mut side_quads: Vec<Face> = Vec::new();
     for &fid in &expanded {
         let orig_face = mesh.faces[fid.0].clone();
+        let face_scale = if mesh_has_uvs {
+            super::topology::compute_face_uv_scale(mesh, &orig_face).unwrap_or(default_uv_scale)
+        } else {
+            default_uv_scale
+        };
         let mat = orig_face.material;
+        let orig_uvs = orig_face.uvs;
         let old_verts = orig_face.vertices;
         let n = old_verts.len();
         let new_verts: Vec<usize> = old_verts.iter().map(|vi| old_to_new[vi]).collect();
-        next.faces[fid.0] = Face::new(new_verts.clone(), mat);
+        let mut cap_face = Face::new(new_verts.clone(), mat);
+        if orig_uvs.len() == n {
+            cap_face.uvs = orig_uvs;
+        } else if mesh_has_uvs {
+            let cap_pts: Vec<Vec3> = new_verts.iter().map(|&vi| next.vertices[vi]).collect();
+            cap_face.uvs = super::topology::project_polygon_planar_uvs(
+                &cap_pts,
+                face_normals.get(&fid.0).copied().unwrap_or(Vec3::ZERO),
+                face_scale,
+            );
+        }
+        next.faces[fid.0] = cap_face;
 
         for i in 0..n {
             let j = (i + 1) % n;
@@ -236,7 +259,18 @@ pub fn extrude_faces_with_mirror_x(
                 // Interior shared edge between two simultaneously extruded faces: no internal wall.
                 continue;
             }
-            side_quads.push(Face::new(vec![a, b, new_verts[j], new_verts[i]], mat));
+            let mut side = Face::new(vec![a, b, new_verts[j], new_verts[i]], mat);
+            if mesh_has_uvs {
+                let pts = [
+                    next.vertices[a],
+                    next.vertices[b],
+                    next.vertices[new_verts[j]],
+                    next.vertices[new_verts[i]],
+                ];
+                side.uvs =
+                    super::topology::project_polygon_planar_uvs(&pts, Vec3::ZERO, face_scale);
+            }
+            side_quads.push(side);
         }
     }
     next.faces.extend(side_quads);
@@ -256,6 +290,12 @@ pub fn inset_faces_with_mirror_x(
     }
     let expanded = expand_faces_mirror_x(mesh, face_ids, mirror_x)?;
     let t = factor.clamp(0.05, 0.9);
+    let mesh_has_uvs = super::topology::mesh_has_any_uvs(mesh);
+    let default_uv_scale = if mesh_has_uvs {
+        super::topology::average_mesh_uv_scale(mesh)
+    } else {
+        0.25
+    };
     let mut next = mesh.clone();
 
     for &fid in &expanded {
@@ -264,6 +304,11 @@ pub fn inset_faces_with_mirror_x(
         if n < 3 {
             return Err(CoreError::OutOfBounds);
         }
+        let face_scale = if mesh_has_uvs {
+            super::topology::compute_face_uv_scale(&next, &face).unwrap_or(default_uv_scale)
+        } else {
+            default_uv_scale
+        };
         let mut centroid = Vec3::ZERO;
         for &vi in &face.vertices {
             centroid += *next.vertices.get(vi).ok_or(CoreError::OutOfBounds)?;
@@ -271,16 +316,37 @@ pub fn inset_faces_with_mirror_x(
         centroid /= n as f32;
 
         let mut new_verts = Vec::with_capacity(n);
+        let mut old_pts = Vec::with_capacity(n);
+        let mut new_pts = Vec::with_capacity(n);
         for &vi in &face.vertices {
             let p = next.vertices[vi];
+            let inset_p = p.lerp(centroid, t);
             let idx = next.vertices.len();
-            next.vertices.push(p.lerp(centroid, t));
+            next.vertices.push(inset_p);
             new_verts.push(idx);
+            old_pts.push(p);
+            new_pts.push(inset_p);
         }
-        next.faces[fid.0] = Face::new(new_verts.clone(), face.material);
+        let (cap_uvs, ring_uvs) = if mesh_has_uvs {
+            let base_uvs = if face.uvs.len() == n {
+                face.uvs.clone()
+            } else {
+                super::topology::project_polygon_planar_uvs(&old_pts, Vec3::ZERO, face_scale)
+            };
+            let (c, r) =
+                super::topology::inset_face_uvs(&base_uvs, t, &new_pts, &old_pts, face_scale);
+            (Some(c), Some(r))
+        } else {
+            (None, None)
+        };
+        let mut cap_face = Face::new(new_verts.clone(), face.material);
+        if let Some(uvs) = cap_uvs {
+            cap_face.uvs = uvs;
+        }
+        next.faces[fid.0] = cap_face;
         for i in 0..n {
             let j = (i + 1) % n;
-            next.faces.push(Face::new(
+            let mut ring = Face::new(
                 vec![
                     face.vertices[i],
                     face.vertices[j],
@@ -288,7 +354,11 @@ pub fn inset_faces_with_mirror_x(
                     new_verts[i],
                 ],
                 face.material,
-            ));
+            );
+            if let Some(ref rings) = ring_uvs {
+                ring.uvs = rings[i].clone();
+            }
+            next.faces.push(ring);
         }
     }
     next.invalidate_bounds();

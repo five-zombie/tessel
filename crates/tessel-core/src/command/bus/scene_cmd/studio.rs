@@ -624,53 +624,86 @@ pub(super) fn try_apply(
                 None => child_root_id,
             };
 
-            let expected_kind = match command.as_ref() {
-                Command::CreatePrimitiveMesh { .. }
-                | Command::CreateTerrainMesh { .. }
-                | Command::CreateCurveTubeMesh { .. }
-                | Command::CreateSweepMesh { .. }
-                | Command::CreateBillboardMesh { .. }
-                | Command::ImportLowPolyMesh { .. }
-                | Command::ConvertVoxelToLowPoly { .. }
-                | Command::BakeProceduralRibbon { .. } => NodeKind::PolyMesh,
-                Command::CreatePixelCanvas { .. } => NodeKind::PixelCanvas,
-                Command::CreateVoxelVolume { .. }
-                | Command::ImportVoxelVolume { .. }
-                | Command::ConvertPixelToVoxel { .. } => NodeKind::VoxelVolume,
-                Command::AddLightNode { .. } => NodeKind::Light,
-                Command::AddDecalNode { .. } => NodeKind::Decal,
-                Command::CreateGroupNode { .. } => NodeKind::Group,
-                Command::CreateNode { kind, .. } => *kind,
-                _ => {
-                    return Err(CoreError::StudioHierarchyViolation(
-                        "CreateInStudioChildGroup only wraps single-node creation commands".into(),
-                    ));
-                }
-            };
-            if !child_type_file.allows_node_kind(expected_kind) {
-                return Err(CoreError::GroupTypeMismatch {
-                    group_path: child_group_path.to_string(),
-                    expected: child_type_file.to_string(),
-                    kind: expected_kind,
-                });
-            }
-            if child_type_file.is_poly() {
-                if let Command::ImportLowPolyMesh { mesh, .. } = command.as_ref() {
-                    let limit = child_type_file.max_triangles_per_mesh();
-                    let tri_count = mesh.triangle_count();
-                    if limit > 0 && tri_count > limit {
-                        return Err(CoreError::PolycountGuardExceeded {
-                            operation: "import_lowpoly_mesh".to_string(),
-                            estimated: tri_count as u64,
-                            limit: limit as u64,
-                            reason: format!(
-                                "imported mesh has {} triangles, exceeding '{}' child group '{}' limit of {} triangles",
-                                tri_count,
-                                child_type_file.as_str(),
-                                child_group_path.as_str(),
-                                limit
-                            ),
+            if let Command::InsertPrefabSubtree { nodes, .. } = command.as_ref() {
+                for entry in nodes {
+                    if !child_type_file.allows_node_kind(entry.kind) {
+                        return Err(CoreError::GroupTypeMismatch {
+                            group_path: child_group_path.to_string(),
+                            expected: child_type_file.to_string(),
+                            kind: entry.kind,
                         });
+                    }
+                    if child_type_file.is_poly() {
+                        if let Some(mesh) = &entry.lowpoly_mesh {
+                            let limit = child_type_file.max_triangles_per_mesh();
+                            let tri_count = mesh.triangle_count();
+                            if limit > 0 && tri_count > limit {
+                                return Err(CoreError::PolycountGuardExceeded {
+                                    operation: "insert_prefab_subtree".to_string(),
+                                    estimated: tri_count as u64,
+                                    limit: limit as u64,
+                                    reason: format!(
+                                        "prefab mesh '{}' has {} triangles, exceeding '{}' child group '{}' limit of {} triangles",
+                                        entry.name,
+                                        tri_count,
+                                        child_type_file.as_str(),
+                                        child_group_path.as_str(),
+                                        limit
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            } else {
+                let expected_kind = match command.as_ref() {
+                    Command::CreatePrimitiveMesh { .. }
+                    | Command::CreateTerrainMesh { .. }
+                    | Command::CreateCurveTubeMesh { .. }
+                    | Command::CreateSweepMesh { .. }
+                    | Command::CreateBillboardMesh { .. }
+                    | Command::ImportLowPolyMesh { .. }
+                    | Command::ConvertVoxelToLowPoly { .. }
+                    | Command::BakeProceduralRibbon { .. } => NodeKind::PolyMesh,
+                    Command::CreatePixelCanvas { .. } => NodeKind::PixelCanvas,
+                    Command::CreateVoxelVolume { .. }
+                    | Command::ImportVoxelVolume { .. }
+                    | Command::ConvertPixelToVoxel { .. } => NodeKind::VoxelVolume,
+                    Command::AddLightNode { .. } => NodeKind::Light,
+                    Command::AddDecalNode { .. } => NodeKind::Decal,
+                    Command::CreateGroupNode { .. } => NodeKind::Group,
+                    Command::CreateNode { kind, .. } => *kind,
+                    _ => {
+                        return Err(CoreError::StudioHierarchyViolation(
+                            "CreateInStudioChildGroup only wraps single-node creation or prefab insertion commands".into(),
+                        ));
+                    }
+                };
+                if !child_type_file.allows_node_kind(expected_kind) {
+                    return Err(CoreError::GroupTypeMismatch {
+                        group_path: child_group_path.to_string(),
+                        expected: child_type_file.to_string(),
+                        kind: expected_kind,
+                    });
+                }
+                if child_type_file.is_poly() {
+                    if let Command::ImportLowPolyMesh { mesh, .. } = command.as_ref() {
+                        let limit = child_type_file.max_triangles_per_mesh();
+                        let tri_count = mesh.triangle_count();
+                        if limit > 0 && tri_count > limit {
+                            return Err(CoreError::PolycountGuardExceeded {
+                                operation: "import_lowpoly_mesh".to_string(),
+                                estimated: tri_count as u64,
+                                limit: limit as u64,
+                                reason: format!(
+                                    "imported mesh has {} triangles, exceeding '{}' child group '{}' limit of {} triangles",
+                                    tri_count,
+                                    child_type_file.as_str(),
+                                    child_group_path.as_str(),
+                                    limit
+                                ),
+                            });
+                        }
                     }
                 }
             }
@@ -681,15 +714,32 @@ pub(super) fn try_apply(
             scene.bypass_studio_create_guard = prev_bypass;
             let inner_delta = apply_res?;
 
-            if let UndoDelta::RemoveNode { id, .. } = inner_delta {
-                if let Some(created) = scene.nodes.get_mut(&id) {
-                    created.parent = Some(attach_parent);
+            match &inner_delta {
+                UndoDelta::RemoveNode { id, .. } => {
+                    if let Some(created) = scene.nodes.get_mut(id) {
+                        created.parent = Some(attach_parent);
+                    }
+                    if let Some(entry) = scene.render_refs.get_mut(child_group_path) {
+                        entry.member_node_ids.insert(*id);
+                        entry.dirty = true;
+                    }
+                    let _ = scene.recompute_render_ref_bounds(child_group_path);
                 }
-                if let Some(entry) = scene.render_refs.get_mut(child_group_path) {
-                    entry.member_node_ids.insert(id);
-                    entry.dirty = true;
+                UndoDelta::RemovePrefabSubtree { inserted_ids, .. } => {
+                    for &id in inserted_ids {
+                        if let Some(created) = scene.nodes.get_mut(&id) {
+                            if created.parent.is_none() {
+                                created.parent = Some(attach_parent);
+                            }
+                        }
+                        if let Some(entry) = scene.render_refs.get_mut(child_group_path) {
+                            entry.member_node_ids.insert(id);
+                            entry.dirty = true;
+                        }
+                    }
+                    let _ = scene.recompute_render_ref_bounds(child_group_path);
                 }
-                let _ = scene.recompute_render_ref_bounds(child_group_path);
+                _ => {}
             }
             inner_delta
         }

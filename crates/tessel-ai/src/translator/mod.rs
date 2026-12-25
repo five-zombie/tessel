@@ -31,12 +31,25 @@ use crate::change_session_store::TesselChangeSessionStore;
 use crate::error::AiError;
 use crate::mcp::McpProgressUpdate;
 
+/// Object-safe renderer callback type passed from MCP servers (`McpServer` headless or live GUI
+/// HTTP worker) so composite batch calls (`scene_batch`, `tessel_change`) can execute
+/// GPU-backed viewport render tools like `viewport_render_turntable_gif` cleanly.
+pub type ViewportRenderFn<'f> = dyn FnMut(
+        &str,
+        &Value,
+        &SceneState,
+        &Path,
+        Option<&tessel_io::WorkspaceEntry>,
+    ) -> Result<Value, AiError>
+    + 'f;
+
 /// Optional runtime services passed from MCP dispatch into translator handlers (`AR5`, `MG-01`).
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct TranslatorRuntime<'a> {
+#[derive(Default)]
+pub(crate) struct TranslatorRuntime<'a, 'r, 'f> {
     pub change_sessions: Option<&'a Mutex<TesselChangeSessionStore>>,
     pub progress_tx: Option<&'a mpsc::SyncSender<McpProgressUpdate>>,
     pub grouped_call_ctx: Option<(&'a str, &'a str)>,
+    pub viewport_render: Option<&'r mut ViewportRenderFn<'f>>,
 }
 
 pub use dispatch::resolve_grouped_tool_call;
@@ -181,7 +194,7 @@ pub(crate) fn execute_tool_call_with_runtime(
     tool_modes: &[crate::tools::ToolMode],
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
     explicit_group_path: Option<&GroupPath>,
-    runtime: TranslatorRuntime<'_>,
+    runtime: TranslatorRuntime<'_, '_, '_>,
 ) -> Result<Value, AiError> {
     let effective_dir = active_workspace
         .map(|ws| ws.root_dir.as_path())
@@ -270,6 +283,7 @@ pub(crate) fn execute_tool_call_with_runtime(
             tool_modes,
             active_workspace,
             runtime.change_sessions,
+            runtime.viewport_render,
         )
     } else if name == "tessel_change_history" {
         tessel_change::execute_tessel_change_history(args, scene, history)
@@ -335,6 +349,7 @@ pub(crate) fn execute_tool_call_with_runtime(
             effective_dir,
             active_workspace,
             runtime.progress_tx,
+            target_group.as_ref().or(explicit_group_path),
         )
     } else if name == "scene_causal_trace" {
         causal::execute_causal_trace(args, scene)
@@ -370,6 +385,7 @@ pub(crate) fn execute_tool_call_with_runtime(
             tool_modes,
             active_workspace,
             target_group.as_ref(),
+            runtime.viewport_render,
         )
     } else {
         match name {
@@ -379,11 +395,19 @@ pub(crate) fn execute_tool_call_with_runtime(
             "viewport_set_preview" => Err(AiError::InvalidArguments(
                 "viewport_set_preview needs the live GUI viewport (HTTP bridge)".into(),
             )),
+            "viewport_render_turntable_gif" => {
+                if let Some(hook) = runtime.viewport_render {
+                    hook(name, args, scene, effective_dir, active_workspace)
+                } else {
+                    Err(AiError::InvalidArguments(
+                        "viewport rendering tools are served by the MCP server itself (needs its own GPU); the Direct AI path has no renderer".into(),
+                    ))
+                }
+            }
             "viewport_screenshot"
             | "viewport_screenshot_grid"
             | "viewport_render_bookmarks"
-            | "viewport_screenshot_read_chunk"
-            | "viewport_render_turntable_gif" => Err(AiError::InvalidArguments(
+            | "viewport_screenshot_read_chunk" => Err(AiError::InvalidArguments(
                 "viewport rendering tools are served by the MCP server itself (needs its own GPU); the Direct AI path has no renderer".into(),
             )),
             other => Err(AiError::UnknownTool(other.to_string())),

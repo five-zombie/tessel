@@ -61,6 +61,7 @@ pub(super) fn execute(
     allowed_export_dir: &Path,
     active_workspace: Option<&WorkspaceEntry>,
     progress_tx: Option<&mpsc::SyncSender<McpProgressUpdate>>,
+    target_group: Option<&GroupPath>,
 ) -> Result<Value, AiError> {
     let is_ws = active_workspace.is_some();
     match name {
@@ -743,7 +744,11 @@ pub(super) fn execute(
                     report.output_path, report.file_size_bytes
                 ),
             );
-            Ok(serde_json::to_value(report)?)
+            let mut report_json = serde_json::to_value(report)?;
+            if let Some(obj) = report_json.as_object_mut() {
+                obj.insert("ok".into(), Value::Bool(true));
+            }
+            Ok(report_json)
         }
         "project_checkpoint" => {
             let explicit_action = parse_opt_str(args, "action")?
@@ -896,8 +901,12 @@ pub(super) fn execute(
                 format!("prefabs/{trimmed}{}", tessel_io::PREFAB_FILE_SUFFIX)
             };
             let target = resolve_sandbox_file_path(allowed_export_dir, &rel, is_ws)?;
-            let prefab = tessel_io::load_prefab(&target)
+            let mut prefab = tessel_io::load_prefab(&target)
                 .map_err(|e| AiError::InvalidArguments(e.to_string()))?;
+            let explicit_group_path = match parse_opt_str(args, "group_path")? {
+                Some(raw) => Some(GroupPath::new(raw.trim())?),
+                None => None,
+            };
             let overwrite_palette = args
                 .get("overwrite_palette")
                 .and_then(Value::as_bool)
@@ -930,32 +939,142 @@ pub(super) fn execute(
             } else {
                 None
             };
+
+            let studio_child_group: Option<GroupPath> = if scene.is_studio_workspace() {
+                let gp = if let Some(explicit) = explicit_group_path {
+                    if !explicit.is_studio_direct_child_group() {
+                        return Err(AiError::Core(
+                            tessel_core::CoreError::StudioHierarchyViolation(format!(
+                                "project_prefab_load 'group_path' must be a Child Group ('group-scenes/<main>/<child>'), got '{}'",
+                                explicit.as_str()
+                            )),
+                        ));
+                    }
+                    if !scene.render_refs.contains_key(&explicit) {
+                        return Err(AiError::Core(tessel_core::CoreError::RenderRefNotFound(
+                            explicit.to_string(),
+                        )));
+                    }
+                    explicit
+                } else if let Some(tg) = target_group {
+                    if !tg.is_studio_direct_child_group() {
+                        return Err(AiError::Core(
+                            tessel_core::CoreError::StudioHierarchyViolation(format!(
+                                "project_prefab_load requires a Child Group ('group-scenes/<main>/<child>'), got '{}'",
+                                tg.as_str()
+                            )),
+                        ));
+                    }
+                    if !scene.render_refs.contains_key(tg) {
+                        return Err(AiError::Core(tessel_core::CoreError::RenderRefNotFound(
+                            tg.to_string(),
+                        )));
+                    }
+                    tg.clone()
+                } else if let Some(sel_gp) = scene
+                    .selected_node
+                    .and_then(|nid| tessel_core::resolve_studio_child_group_for_node(scene, nid))
+                {
+                    sel_gp
+                } else {
+                    return Err(AiError::Core(
+                        tessel_core::CoreError::StudioHierarchyViolation(
+                            "TesselStudio requires loading prefabs into a registered Child Group ('group-scenes/<main>/<child>'); select a Child Group or pass 'group_path'".into(),
+                        ),
+                    ));
+                };
+                Some(gp)
+            } else {
+                None
+            };
+
+            // Deduplicate colliding node names against existing scene nodes so preflight remains clean.
+            let mut taken_names: std::collections::BTreeSet<String> =
+                scene.nodes.values().map(|n| n.name.clone()).collect();
+            for node in &mut prefab.nodes {
+                if taken_names.contains(&node.name) {
+                    let base = node.name.trim().to_string();
+                    let mut suffix = 2usize;
+                    let deduped = loop {
+                        let tail = format!("_{suffix}");
+                        let max_base =
+                            tessel_core::scene::MAX_NODE_NAME_LEN.saturating_sub(tail.len());
+                        let prefix: String = base.chars().take(max_base).collect();
+                        let cand = format!("{prefix}{tail}");
+                        if !taken_names.contains(&cand) {
+                            break cand;
+                        }
+                        suffix += 1;
+                    };
+                    node.name = deduped;
+                }
+                taken_names.insert(node.name.clone());
+            }
+
             let before_ids: std::collections::BTreeSet<tessel_core::NodeId> =
                 scene.nodes.keys().copied().collect();
             let palette_entries: Vec<(tessel_core::PaletteIndex, tessel_core::PaletteEntry)> =
                 prefab.palette_entries.into_iter().collect();
-            history.execute(
-                scene,
-                Command::InsertPrefabSubtree {
-                    nodes: prefab.nodes,
-                    palette_entries,
-                    root_transform,
-                    overwrite_palette,
-                },
-            )?;
+            let insert_cmd = Command::InsertPrefabSubtree {
+                nodes: prefab.nodes,
+                palette_entries,
+                root_transform,
+                overwrite_palette,
+            };
+            if let Some(ref child_gp) = studio_child_group {
+                history.execute(
+                    scene,
+                    Command::CreateInStudioChildGroup {
+                        child_group_path: child_gp.clone(),
+                        parent_node: None,
+                        command: Box::new(insert_cmd),
+                    },
+                )?;
+            } else {
+                if let Some(locked_tf) = scene.standalone_asset_type_file_lock() {
+                    if let Command::InsertPrefabSubtree { ref nodes, .. } = insert_cmd {
+                        for entry in nodes {
+                            if !locked_tf.allows_node_kind(entry.kind) {
+                                return Err(AiError::Core(
+                                    tessel_core::CoreError::GroupTypeMismatch {
+                                        group_path: GroupPath::single_asset_root().to_string(),
+                                        expected: locked_tf.to_string(),
+                                        kind: entry.kind,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+                history.execute(scene, insert_cmd)?;
+                let root_gp = GroupPath::single_asset_root();
+                if let Some(entry) = scene.render_refs.get_mut(&root_gp) {
+                    for &nid in scene.nodes.keys() {
+                        if !before_ids.contains(&nid) {
+                            entry.member_node_ids.insert(nid);
+                            entry.dirty = true;
+                        }
+                    }
+                    let _ = scene.recompute_render_ref_bounds(&root_gp);
+                }
+            }
             let inserted_ids: Vec<u64> = scene
                 .nodes
                 .keys()
                 .filter(|id| !before_ids.contains(id))
                 .map(|id| id.0)
                 .collect();
-            Ok(json!({
+            let mut resp = json!({
                 "ok": true,
                 "name": prefab.name,
                 "root_node_id": scene.selected_node.map(|n| n.0),
                 "node_ids": inserted_ids,
                 "node_count": inserted_ids.len()
-            }))
+            });
+            if let Some(child_gp) = studio_child_group {
+                resp["group_path"] = json!(child_gp.as_str());
+            }
+            Ok(resp)
         }
         "project_prefab_list" => {
             let prefabs_dir = if let Some(ws) = active_workspace {

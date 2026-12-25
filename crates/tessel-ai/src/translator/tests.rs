@@ -14698,3 +14698,272 @@ fn issue17_live_qa_defects_regression_suite() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue_19_tesselstudio_prefab_load_bake_uvs_raw_validation_and_export_ok() {
+    let dir = std::env::temp_dir().join(format!(
+        "tessel_issue_19_qa_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. project_prefab_load inside .tesselstudio: parents into ChildGroup, deduplicates names,
+    //    registers render_refs, passes preflight, and allows project_save(.tesselstudio).
+    execute_tool_call(
+        "project_new",
+        &json!({
+            "workspace_kind": "tesselstudio",
+            "type_file": "low-poly",
+            "group_name": "zone_a",
+            "child_group_name": "props"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "scene_create_studio_group",
+        &json!({
+            "main_group_name": "zone_b",
+            "child_group_name": "props",
+            "type_file": "low-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "scene_create_studio_group",
+        &json!({
+            "main_group_name": "zone_vox",
+            "child_group_name": "blocks",
+            "type_file": "voxel"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // Select zone_a/props and create Pillar
+    let zone_a_props = tessel_core::GroupPath::new("group-scenes/zone_a/props").unwrap();
+    let zone_a_root = scene.render_refs[&zone_a_props].root_node_id.unwrap();
+    scene.selected_node = Some(zone_a_root);
+    let created = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "kind": "cube", "name": "Pillar", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let pillar_id = tessel_core::NodeId(created["node_id"].as_u64().unwrap());
+
+    execute_tool_call(
+        "project_prefab_save",
+        &json!({ "name": "pillar_prefab", "node_id": pillar_id.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // Load into selected ChildGroup (zone_a/props)
+    let loaded_a = execute_tool_call(
+        "project_prefab_load",
+        &json!({ "name": "pillar_prefab", "position": [3.0, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("project_prefab_load in .tesselstudio must succeed");
+    assert_eq!(loaded_a["ok"], true);
+    assert_eq!(loaded_a["group_path"], "group-scenes/zone_a/props");
+    let loaded_a_id = tessel_core::NodeId(loaded_a["root_node_id"].as_u64().unwrap());
+    assert_eq!(scene.nodes[&loaded_a_id].parent, Some(zone_a_root));
+    assert_ne!(scene.nodes[&loaded_a_id].name, "Pillar");
+    assert!(scene.render_refs[&zone_a_props]
+        .member_node_ids
+        .contains(&loaded_a_id));
+
+    // Load into explicit ChildGroup (zone_b/props)
+    let zone_b_props = tessel_core::GroupPath::new("group-scenes/zone_b/props").unwrap();
+    let zone_b_root = scene.render_refs[&zone_b_props].root_node_id.unwrap();
+    let loaded_b = execute_tool_call(
+        "project_prefab_load",
+        &json!({
+            "name": "pillar_prefab",
+            "group_path": "group-scenes/zone_b/props",
+            "position": [6.0, 0.0, 0.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("project_prefab_load with explicit group_path must succeed");
+    let loaded_b_id = tessel_core::NodeId(loaded_b["root_node_id"].as_u64().unwrap());
+    assert_eq!(scene.nodes[&loaded_b_id].parent, Some(zone_b_root));
+    assert!(scene.render_refs[&zone_b_props]
+        .member_node_ids
+        .contains(&loaded_b_id));
+
+    // Incompatible voxel ChildGroup rejects low-poly prefab
+    assert!(execute_tool_call(
+        "project_prefab_load",
+        &json!({ "name": "pillar_prefab", "group_path": "group-scenes/zone_vox/blocks" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    // Preflight has zero DUPLICATE_NODE_NAME (even though zone_a/props & zone_b/props share 'props')
+    let pf = tessel_core::preflight_check_scene(&scene, 100_000);
+    assert!(
+        !pf.issues.iter().any(|i| i.code == "DUPLICATE_NODE_NAME"),
+        "preflight must pass without DUPLICATE_NODE_NAME: {:?}",
+        pf.issues
+    );
+
+    // project_save(.tesselstudio) MUST succeed without StudioHierarchyViolation
+    let save_res = execute_tool_call(
+        "project_save",
+        &json!({ "filename": "studio_prefab_ok.tesselstudio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("project_save must succeed after project_prefab_load in .tesselstudio");
+    assert_eq!(save_res["ok"], true);
+
+    // Undo cleanly removes loaded_b from scene and render_refs
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.nodes.contains_key(&loaded_b_id));
+    assert!(!scene.render_refs[&zone_b_props]
+        .member_node_ids
+        .contains(&loaded_b_id));
+
+    // 2. mesh_bake_maps & mesh_fill_smart_material persist aligned UVs and clear preflight MISSING_UVS
+    let mut uv_scene = SceneState::new();
+    let mut uv_history = HistoryStack::new();
+    let bake_cube = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "kind": "cube", "name": "BakeCube", "size": 1.0 }),
+        &mut uv_scene,
+        &mut uv_history,
+        &dir,
+    )
+    .unwrap();
+    let bake_nid = tessel_core::NodeId(bake_cube["node_id"].as_u64().unwrap());
+    assert!(uv_scene.lowpoly_meshes[&bake_nid]
+        .faces
+        .iter()
+        .all(|f| f.uvs.is_empty()));
+
+    let bake_res = execute_tool_call(
+        "mesh_bake_maps",
+        &json!({
+            "node_id": bake_nid.0,
+            "maps": ["ao", "normal"],
+            "resolution": 64,
+            "samples": 8,
+            "attach_ao": true,
+            "attach_normal": true
+        }),
+        &mut uv_scene,
+        &mut uv_history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(bake_res["ok"], true);
+    assert_eq!(bake_res["auto_unwrapped"], true);
+    let uv_audit = execute_tool_call(
+        "mesh_analyze_curvature_uv",
+        &json!({ "node_id": bake_nid.0, "texture_resolution": 64 }),
+        &mut uv_scene,
+        &mut uv_history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(uv_audit["uv_texel_density"]["has_uvs"], true);
+    assert_eq!(uv_audit["uv_texel_density"]["missing_uv_face_count"], 0);
+    assert_eq!(uv_audit["uv_texel_density"]["out_of_bounds_face_count"], 0);
+    assert_eq!(uv_audit["uv_texel_density"]["flipped_face_count"], 0);
+
+    let sm_cube = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "kind": "cube", "name": "SmartCube", "size": 1.0 }),
+        &mut uv_scene,
+        &mut uv_history,
+        &dir,
+    )
+    .unwrap();
+    let sm_nid = tessel_core::NodeId(sm_cube["node_id"].as_u64().unwrap());
+    let sm_res = execute_tool_call(
+        "mesh_fill_smart_material",
+        &json!({
+            "node_id": sm_nid.0,
+            "resolution": 64,
+            "samples": 8
+        }),
+        &mut uv_scene,
+        &mut uv_history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(sm_res["ok"], true);
+    assert_eq!(sm_res["auto_unwrapped"], true);
+    let sm_pf = tessel_core::preflight_check_scene(&uv_scene, 100_000);
+    assert!(
+        !sm_pf.issues.iter().any(|i| i.code == "MISSING_UVS"),
+        "preflight must emit 0 MISSING_UVS after bake & smart material: {:?}",
+        sm_pf.issues
+    );
+
+    // 3. mesh_create_raw rejects degenerate duplicate-vertex faces with INVALID_ARGUMENTS
+    let raw_err = execute_tool_call(
+        "mesh_create_raw",
+        &json!({
+            "name": "BadFace",
+            "vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            "faces": [{ "vertices": [0, 0, 1] }]
+        }),
+        &mut uv_scene,
+        &mut uv_history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(raw_err.structured_code(), "INVALID_ARGUMENTS");
+
+    // 4. project_export returns "ok": true across glb/obj/stl with matching triangle counts
+    for (fname, fmt) in [
+        ("out_check.glb", "glb"),
+        ("out_check.obj", "obj"),
+        ("out_check.stl", "stl"),
+    ] {
+        let exp = execute_tool_call(
+            "project_export",
+            &json!({ "filename": fname, "format": fmt }),
+            &mut uv_scene,
+            &mut uv_history,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(
+            exp["ok"], true,
+            "project_export({fmt}) must include ok=true: {exp}"
+        );
+        assert_eq!(exp["triangles"], 24);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

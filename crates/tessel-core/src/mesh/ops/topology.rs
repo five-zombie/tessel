@@ -10,8 +10,237 @@ use super::super::face::Face;
 use super::super::nano::FaceId;
 use super::super::poly::PolyMesh;
 
-/// Simplifies `mesh` by clustering vertices on a 3D grid scaled to `target_ratio` (`0.1..=0.9`).
-/// Clears manual skin weights (full rebuild reindexes every vertex).
+pub(super) fn mesh_has_any_uvs(mesh: &PolyMesh) -> bool {
+    mesh.faces
+        .iter()
+        .any(|f| f.vertices.len() >= 3 && f.uvs.len() == f.vertices.len())
+}
+
+pub(super) fn face_uvs_valid_positive(uvs: &[[f32; 2]]) -> bool {
+    if uvs.len() < 3 {
+        return false;
+    }
+    for &uv in uvs {
+        if !uv[0].is_finite()
+            || !uv[1].is_finite()
+            || uv[0] < -1e-4
+            || uv[0] > 1.0 + 1e-4
+            || uv[1] < -1e-4
+            || uv[1] > 1.0 + 1e-4
+        {
+            return false;
+        }
+    }
+    let u0 = uvs[0];
+    let mut signed_area = 0.0f32;
+    for k in 1..(uvs.len() - 1) {
+        let du1 = [uvs[k][0] - u0[0], uvs[k][1] - u0[1]];
+        let du2 = [uvs[k + 1][0] - u0[0], uvs[k + 1][1] - u0[1]];
+        let det = du1[0] * du2[1] - du1[1] * du2[0];
+        if !det.is_finite() || det <= 1e-9 {
+            return false;
+        }
+        signed_area += 0.5 * det;
+    }
+    signed_area > 1e-9
+}
+
+pub(super) fn compute_face_uv_scale(mesh: &PolyMesh, face: &Face) -> Option<f32> {
+    let n = face.vertices.len();
+    if n < 3 || face.uvs.len() != n {
+        return None;
+    }
+    let p0 = *mesh.vertices.get(face.vertices[0])?;
+    let u0 = face.uvs[0];
+    let mut world_area = 0.0f32;
+    let mut uv_signed_area = 0.0f32;
+    for k in 1..(n - 1) {
+        let p1 = *mesh.vertices.get(face.vertices[k])?;
+        let p2 = *mesh.vertices.get(face.vertices[k + 1])?;
+        world_area += 0.5 * (p1 - p0).cross(p2 - p0).length();
+        let du1 = [face.uvs[k][0] - u0[0], face.uvs[k][1] - u0[1]];
+        let du2 = [face.uvs[k + 1][0] - u0[0], face.uvs[k + 1][1] - u0[1]];
+        uv_signed_area += 0.5 * (du1[0] * du2[1] - du1[1] * du2[0]);
+    }
+    let uv_area = uv_signed_area.abs();
+    if world_area > 1e-9 && uv_area > 1e-10 {
+        let scale = (uv_area / world_area).sqrt();
+        scale.is_finite().then_some(scale)
+    } else {
+        None
+    }
+}
+
+pub(super) fn average_mesh_uv_scale(mesh: &PolyMesh) -> f32 {
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for face in &mesh.faces {
+        if let Some(s) = compute_face_uv_scale(mesh, face) {
+            sum += s;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        (sum / count as f32).clamp(0.02, 4.0)
+    } else {
+        0.25
+    }
+}
+
+/// Projects a CCW 3D polygon onto a right-handed tangent basis (`axis_u × axis_v == +normal`)
+/// scaled cleanly to `uv_scale` within `[0.02, 0.98]`, guaranteeing finite `[0, 1]` coordinates,
+/// positive 2D UV winding (`det_uv > 0`), and ~1:1 aspect ratio.
+pub(super) fn project_polygon_planar_uvs(
+    points: &[Vec3],
+    normal_hint: Vec3,
+    uv_scale: f32,
+) -> Vec<[f32; 2]> {
+    let n = points.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let p0 = points[0];
+    let mut poly_n = Vec3::ZERO;
+    for k in 1..(n - 1) {
+        poly_n += (points[k] - p0).cross(points[k + 1] - p0);
+    }
+    let normal = if poly_n.length_squared() > 1e-12 {
+        poly_n.normalize()
+    } else if normal_hint.length_squared() > 1e-12 {
+        normal_hint.normalize()
+    } else {
+        Vec3::ZERO
+    };
+    if normal.length_squared() < 0.5 {
+        return fallback_regular_polygon_uvs(n);
+    }
+
+    let mut axis_u = Vec3::ZERO;
+    for i in 0..n {
+        let edge = points[(i + 1) % n] - points[i];
+        let proj = edge - normal * edge.dot(normal);
+        if proj.length_squared() > 1e-10 {
+            axis_u = proj.normalize();
+            break;
+        }
+    }
+    if axis_u.length_squared() < 0.5 {
+        let ref_v = if normal.y.abs() < 0.9 {
+            Vec3::Y
+        } else {
+            Vec3::X
+        };
+        axis_u = ref_v.cross(normal).normalize_or_zero();
+    }
+    let axis_v = normal.cross(axis_u).normalize_or_zero();
+    if axis_u.length_squared() < 0.5 || axis_v.length_squared() < 0.5 {
+        return fallback_regular_polygon_uvs(n);
+    }
+
+    let mut raw = Vec::with_capacity(n);
+    let mut min_u = f32::INFINITY;
+    let mut max_u = f32::NEG_INFINITY;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for &p in points {
+        let rel = p - p0;
+        let u = rel.dot(axis_u);
+        let v = rel.dot(axis_v);
+        min_u = min_u.min(u);
+        max_u = max_u.max(u);
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+        raw.push([u, v]);
+    }
+
+    let span_u = max_u - min_u;
+    let span_v = max_v - min_v;
+    let max_span = span_u.max(span_v);
+    if !max_span.is_finite() || max_span <= 1e-7 {
+        return fallback_regular_polygon_uvs(n);
+    }
+
+    let pad = 0.02f32;
+    let max_box = 1.0 - 2.0 * pad;
+    let fit_scale = max_box / max_span;
+    let desired = if uv_scale.is_finite() && uv_scale > 1e-5 {
+        uv_scale.min(fit_scale)
+    } else {
+        fit_scale
+    };
+    let scale = desired.max((0.02 / max_span).min(fit_scale)).min(fit_scale);
+
+    let out: Vec<[f32; 2]> = raw
+        .into_iter()
+        .map(|[u, v]| {
+            [
+                (pad + (u - min_u) * scale).clamp(0.0, 1.0),
+                (pad + (v - min_v) * scale).clamp(0.0, 1.0),
+            ]
+        })
+        .collect();
+    if face_uvs_valid_positive(&out) {
+        out
+    } else {
+        fallback_regular_polygon_uvs(n)
+    }
+}
+
+fn fallback_regular_polygon_uvs(n: usize) -> Vec<[f32; 2]> {
+    let mut out = Vec::with_capacity(n);
+    let r = 0.02f32;
+    for i in 0..n {
+        let ang = (i as f32 / n as f32) * std::f32::consts::TAU;
+        out.push([0.5 + r * ang.cos(), 0.5 + r * ang.sin()]);
+    }
+    out
+}
+
+pub(super) fn inset_face_uvs(
+    orig_uvs: &[[f32; 2]],
+    t: f32,
+    new_points: &[Vec3],
+    old_points: &[Vec3],
+    uv_scale: f32,
+) -> (Vec<[f32; 2]>, Vec<Vec<[f32; 2]>>) {
+    let n = orig_uvs.len();
+    let mut c_uv = [0.0f32, 0.0f32];
+    for uv in orig_uvs {
+        c_uv[0] += uv[0];
+        c_uv[1] += uv[1];
+    }
+    c_uv[0] /= n as f32;
+    c_uv[1] /= n as f32;
+    let inset_uvs: Vec<[f32; 2]> = orig_uvs
+        .iter()
+        .map(|uv| [uv[0] + (c_uv[0] - uv[0]) * t, uv[1] + (c_uv[1] - uv[1]) * t])
+        .collect();
+    let cap_uvs = if face_uvs_valid_positive(&inset_uvs) {
+        inset_uvs.clone()
+    } else {
+        project_polygon_planar_uvs(new_points, Vec3::ZERO, uv_scale)
+    };
+    let mut ring_uvs = Vec::with_capacity(n);
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let cand = vec![orig_uvs[i], orig_uvs[j], inset_uvs[j], inset_uvs[i]];
+        if face_uvs_valid_positive(&cand) {
+            ring_uvs.push(cand);
+        } else {
+            ring_uvs.push(project_polygon_planar_uvs(
+                &[old_points[i], old_points[j], new_points[j], new_points[i]],
+                Vec3::ZERO,
+                uv_scale,
+            ));
+        }
+    }
+    (cap_uvs, ring_uvs)
+}
+
+/// Simplifies `mesh` using manifold-preserving Garland-Heckbert QEM iterative edge collapse
+/// (`target_ratio` clamped to `0.1..=0.9`), enforcing the vertex link condition so clean
+/// watertight meshes remain 2-manifold (`non_manifold_edges == 0`).
+/// Clears manual skin weights and morphs (full rebuild reindexes every vertex).
 pub fn decimate_mesh(mesh: &PolyMesh, target_ratio: f32) -> Result<PolyMesh, CoreError> {
     if !target_ratio.is_finite() || mesh.faces.is_empty() {
         return Err(CoreError::OutOfBounds);
@@ -20,92 +249,15 @@ pub fn decimate_mesh(mesh: &PolyMesh, target_ratio: f32) -> Result<PolyMesh, Cor
         return Ok(mesh.clone());
     }
     let ratio = target_ratio.clamp(0.1, 0.9);
-    let (bmin, bmax) = mesh.bounds();
-    let extent = (bmax - bmin).max(Vec3::splat(1e-4));
-    let target_verts = ((mesh.vertices.len() as f32) * ratio).max(4.0);
-    let grid_res = (target_verts.cbrt().round() as i32).clamp(2, 48);
-
-    let mut cell_accum: BTreeMap<[i32; 3], (Vec3, usize, usize)> = BTreeMap::new();
-    let mut vert_to_cell: Vec<[i32; 3]> = Vec::with_capacity(mesh.vertices.len());
-    let mut new_vertices: Vec<Vec3> = Vec::new();
-
-    for &p in &mesh.vertices {
-        let norm = (p - bmin) / extent;
-        let cell = [
-            ((norm.x * grid_res as f32).floor() as i32).clamp(0, grid_res),
-            ((norm.y * grid_res as f32).floor() as i32).clamp(0, grid_res),
-            ((norm.z * grid_res as f32).floor() as i32).clamp(0, grid_res),
-        ];
-        vert_to_cell.push(cell);
-        cell_accum
-            .entry(cell)
-            .and_modify(|(sum, count, _)| {
-                *sum += p;
-                *count += 1;
-            })
-            .or_insert_with(|| {
-                let idx = new_vertices.len();
-                new_vertices.push(p);
-                (p, 1, idx)
-            });
-    }
-
-    for (sum, count, idx) in cell_accum.values() {
-        new_vertices[*idx] = *sum / (*count as f32);
-    }
-
-    let mut new_faces = Vec::new();
-    for face in &mesh.faces {
-        let mut loop_verts: Vec<usize> = Vec::new();
-        for &vi in &face.vertices {
-            let cell = vert_to_cell.get(vi).ok_or(CoreError::OutOfBounds)?;
-            let idx = cell_accum.get(cell).ok_or(CoreError::OutOfBounds)?.2;
-            if !loop_verts.contains(&idx) {
-                loop_verts.push(idx);
-            }
-        }
-        if loop_verts.len() >= 3 {
-            new_faces.push(Face::new(loop_verts, face.material));
-        }
-    }
-
-    if new_faces.is_empty() {
-        return Ok(mesh.clone());
-    }
-
-    // Full rebuild: vertex indices stop meaning the same corners, so manual
-    // skin weights and morphs cannot be carried over and are cleared.
-    Ok(PolyMesh {
-        vertices: new_vertices,
-        faces: new_faces,
-        texture: mesh.texture.clone(),
-        normal_map: mesh.normal_map.clone(),
-        ao_map: mesh.ao_map.clone(),
-        roughness_map: mesh.roughness_map.clone(),
-        lightmap: mesh.lightmap.clone(),
-        matcap_map: mesh.matcap_map.clone(),
-        face_sdf_map: mesh.face_sdf_map.clone(),
-        hatching_ramp_map: mesh.hatching_ramp_map.clone(),
-        paint_layers: mesh.paint_layers.clone(),
-        active_paint_layer: mesh.active_paint_layer,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        primitive_segments: None,
-        version: Default::default(),
-        cached_local_bounds: Default::default(),
-        cached_bvh: Default::default(),
-        smooth_shading: mesh.smooth_shading,
-        auto_smooth_angle_deg: mesh.auto_smooth_angle_deg,
-        material: mesh.material,
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
-    })
+    let mut decimated = super::lod::decimate_mesh_for_lod(mesh, ratio)?;
+    decimated.skin_weights.clear();
+    decimated.morphs.clear();
+    Ok(decimated)
 }
 
 /// Extrudes `face_id` along its face normal by `distance`.
+/// Preserves existing UVs on the extruded cap face and projects valid positive-winding UVs onto
+/// newly created side quads whenever the mesh carries UVs.
 pub fn extrude_face(
     mesh: &PolyMesh,
     face_id: FaceId,
@@ -137,6 +289,14 @@ pub fn extrude_face(
         .ok_or(CoreError::OutOfBounds)?;
     let normal = (p1 - p0).cross(p2 - p0).normalize_or_zero();
 
+    let mesh_has_uvs = mesh_has_any_uvs(mesh);
+    let fallback_uv_scale = if mesh_has_uvs {
+        compute_face_uv_scale(mesh, face).unwrap_or_else(|| average_mesh_uv_scale(mesh))
+    } else {
+        0.25
+    };
+    let orig_uvs = face.uvs.clone();
+
     let mut next = mesh.clone();
     let old_verts = face.vertices.clone();
     let material = face.material;
@@ -149,23 +309,39 @@ pub fn extrude_face(
         new_verts.push(idx);
     }
 
-    // Replace extruded cap face
-    next.faces[face_id.0] = Face::new(new_verts.clone(), material);
+    // Replace extruded cap face, preserving its UVs when present (or projecting if mesh has UVs).
+    let mut cap_face = Face::new(new_verts.clone(), material);
+    if orig_uvs.len() == new_verts.len() {
+        cap_face.uvs = orig_uvs;
+    } else if mesh_has_uvs {
+        let cap_pts: Vec<Vec3> = new_verts.iter().map(|&vi| next.vertices[vi]).collect();
+        cap_face.uvs = project_polygon_planar_uvs(&cap_pts, normal, fallback_uv_scale);
+    }
+    next.faces[face_id.0] = cap_face;
 
-    // Add side quads
+    // Add side quads with positive-winding projected UVs whenever the mesh carries UVs.
     let n = old_verts.len();
     for i in 0..n {
         let j = (i + 1) % n;
-        next.faces.push(Face::new(
-            vec![old_verts[i], old_verts[j], new_verts[j], new_verts[i]],
-            material,
-        ));
+        let q_verts = vec![old_verts[i], old_verts[j], new_verts[j], new_verts[i]];
+        let mut side = Face::new(q_verts, material);
+        if mesh_has_uvs {
+            let pts = [
+                next.vertices[old_verts[i]],
+                next.vertices[old_verts[j]],
+                next.vertices[new_verts[j]],
+                next.vertices[new_verts[i]],
+            ];
+            side.uvs = project_polygon_planar_uvs(&pts, Vec3::ZERO, fallback_uv_scale);
+        }
+        next.faces.push(side);
     }
 
     Ok(next)
 }
 
 /// Insets `face_id` toward its centroid by `factor` (clamped to `0.05..=0.9`) and adds side quads.
+/// Preserves/interpolates face-varying UVs on the inset cap and ring quads whenever the mesh has UVs.
 pub fn inset_face(mesh: &PolyMesh, face_id: FaceId, factor: f32) -> Result<PolyMesh, CoreError> {
     if !factor.is_finite() {
         return Err(CoreError::OutOfBounds);
@@ -182,26 +358,60 @@ pub fn inset_face(mesh: &PolyMesh, face_id: FaceId, factor: f32) -> Result<PolyM
     }
     centroid /= face.vertices.len() as f32;
 
+    let mesh_has_uvs = mesh_has_any_uvs(mesh);
+    let uv_scale = if mesh_has_uvs {
+        compute_face_uv_scale(mesh, face).unwrap_or_else(|| average_mesh_uv_scale(mesh))
+    } else {
+        0.25
+    };
+    let orig_uvs = face.uvs.clone();
+
     let mut next = mesh.clone();
     let old_verts = face.vertices.clone();
     let material = face.material;
     let mut new_verts = Vec::with_capacity(old_verts.len());
+    let mut old_pts = Vec::with_capacity(old_verts.len());
+    let mut new_pts = Vec::with_capacity(old_verts.len());
 
     for &vi in &old_verts {
         let p = next.vertices[vi];
+        let inset_p = p.lerp(centroid, t);
         let idx = next.vertices.len();
-        next.vertices.push(p.lerp(centroid, t));
+        next.vertices.push(inset_p);
         new_verts.push(idx);
+        old_pts.push(p);
+        new_pts.push(inset_p);
     }
 
-    next.faces[face_id.0] = Face::new(new_verts.clone(), material);
+    let (cap_uvs, ring_uvs) = if mesh_has_uvs {
+        let base_uvs = if orig_uvs.len() == old_verts.len() {
+            orig_uvs
+        } else {
+            project_polygon_planar_uvs(&old_pts, Vec3::ZERO, uv_scale)
+        };
+        let (c, r) = inset_face_uvs(&base_uvs, t, &new_pts, &old_pts, uv_scale);
+        (Some(c), Some(r))
+    } else {
+        (None, None)
+    };
+
+    let mut cap_face = Face::new(new_verts.clone(), material);
+    if let Some(uvs) = cap_uvs {
+        cap_face.uvs = uvs;
+    }
+    next.faces[face_id.0] = cap_face;
+
     let n = old_verts.len();
     for i in 0..n {
         let j = (i + 1) % n;
-        next.faces.push(Face::new(
+        let mut ring = Face::new(
             vec![old_verts[i], old_verts[j], new_verts[j], new_verts[i]],
             material,
-        ));
+        );
+        if let Some(ref rings) = ring_uvs {
+            ring.uvs = rings[i].clone();
+        }
+        next.faces.push(ring);
     }
 
     Ok(next)
@@ -209,21 +419,43 @@ pub fn inset_face(mesh: &PolyMesh, face_id: FaceId, factor: f32) -> Result<PolyM
 
 /// Chamfers/bevels all shared edges and corners of `mesh` by `amount` (`0.05..=0.45`)
 /// while keeping main face centers flat (Doo-Sabin edge/corner bevel).
+/// Preserves/interpolates face-varying UVs onto shrunk main faces and generates valid
+/// positive-winding UVs on bevel quads and corner polygons whenever the mesh has UVs.
 /// Clears manual skin weights (full rebuild reindexes every vertex).
 pub fn bevel_mesh(mesh: &PolyMesh, amount: f32) -> Result<PolyMesh, CoreError> {
     if !amount.is_finite() || mesh.faces.is_empty() || mesh.faces.len() > 8_000 {
         return Err(CoreError::OutOfBounds);
     }
     let t = amount.clamp(0.05, 0.45);
+    let mesh_has_uvs = mesh_has_any_uvs(mesh);
+    let avg_uv_scale = if mesh_has_uvs {
+        average_mesh_uv_scale(mesh)
+    } else {
+        0.25
+    };
+
     let mut new_vertices = Vec::new();
     let mut face_corner_verts: Vec<Vec<usize>> = Vec::with_capacity(mesh.faces.len());
+    let mut face_corner_uvs: Vec<Vec<[f32; 2]>> = Vec::with_capacity(mesh.faces.len());
+    let mut face_uv_scales: Vec<f32> = Vec::with_capacity(mesh.faces.len());
     let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
     let mut face_materials: Vec<PaletteIndex> = Vec::with_capacity(mesh.faces.len());
 
-    // Map directed edge (a, b) -> (face_idx, inset_a, inset_b)
-    let mut half_edges: BTreeMap<(usize, usize), (usize, usize, usize)> = BTreeMap::new();
-    // Map original vertex vi -> Vec<(face_idx, inset_vi)>
-    let mut vert_corners: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    // Map directed edge (a, b) -> (face_idx, inset_a, inset_b, orig_uv_a, orig_uv_b, inset_uv_a, inset_uv_b)
+    #[allow(clippy::type_complexity)]
+    let mut half_edges: BTreeMap<
+        (usize, usize),
+        (
+            usize,
+            usize,
+            usize,
+            Option<([f32; 2], [f32; 2], [f32; 2], [f32; 2])>,
+        ),
+    > = BTreeMap::new();
+    // Map original vertex vi -> Vec<(face_idx, inset_vi, orig_uv, inset_uv)>
+    #[allow(clippy::type_complexity)]
+    let mut vert_corners: BTreeMap<usize, Vec<(usize, usize, Option<([f32; 2], [f32; 2])>)>> =
+        BTreeMap::new();
 
     for (fi, face) in mesh.faces.iter().enumerate() {
         let n = face.vertices.len();
@@ -231,8 +463,11 @@ pub fn bevel_mesh(mesh: &PolyMesh, amount: f32) -> Result<PolyMesh, CoreError> {
             return Err(CoreError::OutOfBounds);
         }
         let mut centroid = Vec3::ZERO;
+        let mut orig_pts = Vec::with_capacity(n);
         for &vi in &face.vertices {
-            centroid += *mesh.vertices.get(vi).ok_or(CoreError::OutOfBounds)?;
+            let p = *mesh.vertices.get(vi).ok_or(CoreError::OutOfBounds)?;
+            centroid += p;
+            orig_pts.push(p);
         }
         centroid /= n as f32;
 
@@ -243,32 +478,122 @@ pub fn bevel_mesh(mesh: &PolyMesh, amount: f32) -> Result<PolyMesh, CoreError> {
         face_normals.push(normal);
         face_materials.push(face.material);
 
+        let f_scale = if mesh_has_uvs {
+            compute_face_uv_scale(mesh, face).unwrap_or(avg_uv_scale)
+        } else {
+            avg_uv_scale
+        };
+        face_uv_scales.push(f_scale);
+
         let mut corners = Vec::with_capacity(n);
+        let mut inset_pts = Vec::with_capacity(n);
         for &vi in &face.vertices {
+            let inset_p = mesh.vertices[vi].lerp(centroid, t);
             let idx = new_vertices.len();
-            new_vertices.push(mesh.vertices[vi].lerp(centroid, t));
+            new_vertices.push(inset_p);
             corners.push(idx);
-            vert_corners.entry(vi).or_default().push((fi, idx));
+            inset_pts.push(inset_p);
+        }
+
+        let (orig_uvs_opt, inset_uvs_opt) = if mesh_has_uvs {
+            let base = if face.uvs.len() == n {
+                face.uvs.clone()
+            } else {
+                project_polygon_planar_uvs(&orig_pts, normal, f_scale)
+            };
+            let mut c_uv = [0.0f32, 0.0f32];
+            for uv in &base {
+                c_uv[0] += uv[0];
+                c_uv[1] += uv[1];
+            }
+            c_uv[0] /= n as f32;
+            c_uv[1] /= n as f32;
+            let raw_inset: Vec<[f32; 2]> = base
+                .iter()
+                .map(|uv| [uv[0] + (c_uv[0] - uv[0]) * t, uv[1] + (c_uv[1] - uv[1]) * t])
+                .collect();
+            let final_inset = if face_uvs_valid_positive(&raw_inset) {
+                raw_inset
+            } else {
+                project_polygon_planar_uvs(&inset_pts, normal, f_scale)
+            };
+            (Some(base), Some(final_inset))
+        } else {
+            (None, None)
+        };
+
+        for i in 0..n {
+            let vi = face.vertices[i];
+            let uv_pair = orig_uvs_opt
+                .as_ref()
+                .zip(inset_uvs_opt.as_ref())
+                .map(|(o, ins)| (o[i], ins[i]));
+            vert_corners
+                .entry(vi)
+                .or_default()
+                .push((fi, corners[i], uv_pair));
         }
         for i in 0..n {
+            let next_i = (i + 1) % n;
             let a = face.vertices[i];
-            let b = face.vertices[(i + 1) % n];
-            half_edges.insert((a, b), (fi, corners[i], corners[(i + 1) % n]));
+            let b = face.vertices[next_i];
+            let edge_uvs = orig_uvs_opt
+                .as_ref()
+                .zip(inset_uvs_opt.as_ref())
+                .map(|(o, ins)| (o[i], o[next_i], ins[i], ins[next_i]));
+            half_edges.insert((a, b), (fi, corners[i], corners[next_i], edge_uvs));
         }
         face_corner_verts.push(corners);
+        face_corner_uvs.push(inset_uvs_opt.unwrap_or_default());
     }
+
+    let uv_close = |a: [f32; 2], b: [f32; 2]| -> bool {
+        let du = a[0] - b[0];
+        let dv = a[1] - b[1];
+        du * du + dv * dv <= 1e-6
+    };
 
     let mut new_faces = Vec::new();
     // 1. Shrunk main faces
     for (fi, corners) in face_corner_verts.iter().enumerate() {
-        new_faces.push(Face::new(corners.clone(), face_materials[fi]));
+        let mut f = Face::new(corners.clone(), face_materials[fi]);
+        if mesh_has_uvs {
+            f.uvs = face_corner_uvs[fi].clone();
+        }
+        new_faces.push(f);
     }
 
     // 2. Bevel quads along shared edges
-    for (&(a, b), &(f1, u1_a, u1_b)) in &half_edges {
+    for (&(a, b), &(f1, u1_a, u1_b, uv1)) in &half_edges {
         if a < b {
-            if let Some(&(_f2, u2_b, u2_a)) = half_edges.get(&(b, a)) {
-                new_faces.push(Face::new(vec![u1_b, u1_a, u2_a, u2_b], face_materials[f1]));
+            if let Some(&(f2, u2_b, u2_a, uv2)) = half_edges.get(&(b, a)) {
+                let mut quad = Face::new(vec![u1_b, u1_a, u2_a, u2_b], face_materials[f1]);
+                if mesh_has_uvs {
+                    let seamless = match (uv1, uv2) {
+                        (Some((o1_a, o1_b, i1_a, i1_b)), Some((o2_b, o2_a, i2_b, i2_a)))
+                            if uv_close(o1_a, o2_a) && uv_close(o1_b, o2_b) =>
+                        {
+                            let cand = vec![i1_b, i1_a, i2_a, i2_b];
+                            face_uvs_valid_positive(&cand).then_some(cand)
+                        }
+                        _ => None,
+                    };
+                    quad.uvs = seamless.unwrap_or_else(|| {
+                        let pts = [
+                            new_vertices[u1_b],
+                            new_vertices[u1_a],
+                            new_vertices[u2_a],
+                            new_vertices[u2_b],
+                        ];
+                        let scale = 0.5 * (face_uv_scales[f1] + face_uv_scales[f2]);
+                        project_polygon_planar_uvs(
+                            &pts,
+                            (face_normals[f1] + face_normals[f2]).normalize_or_zero(),
+                            scale,
+                        )
+                    });
+                }
+                new_faces.push(quad);
             }
         }
     }
@@ -280,7 +605,7 @@ pub fn bevel_mesh(mesh: &PolyMesh, amount: f32) -> Result<PolyMesh, CoreError> {
         }
         let mut avg_n = Vec3::ZERO;
         let mut center = Vec3::ZERO;
-        for &(fi, u_idx) in &items {
+        for &(fi, u_idx, _) in &items {
             avg_n += face_normals[fi];
             center += new_vertices[u_idx];
         }
@@ -299,7 +624,7 @@ pub fn bevel_mesh(mesh: &PolyMesh, amount: f32) -> Result<PolyMesh, CoreError> {
         let b_axis = n_dir.cross(t_axis).normalize_or_zero();
 
         let mut sorted = items.clone();
-        sorted.sort_by(|&(_, idx_a), &(_, idx_b)| {
+        sorted.sort_by(|&(_, idx_a, _), &(_, idx_b, _)| {
             let da = new_vertices[idx_a] - center;
             let db = new_vertices[idx_b] - center;
             let ang_a = da.dot(b_axis).atan2(da.dot(t_axis));
@@ -307,8 +632,39 @@ pub fn bevel_mesh(mesh: &PolyMesh, amount: f32) -> Result<PolyMesh, CoreError> {
             ang_a.total_cmp(&ang_b)
         });
         let mat = face_materials[sorted[0].0];
-        let loop_verts: Vec<usize> = sorted.into_iter().map(|(_, idx)| idx).collect();
-        new_faces.push(Face::new(loop_verts, mat));
+        let loop_verts: Vec<usize> = sorted.iter().map(|&(_, idx, _)| idx).collect();
+        let mut corner_face = Face::new(loop_verts, mat);
+        if mesh_has_uvs {
+            let seamless = sorted
+                .first()
+                .and_then(|s0| s0.2)
+                .and_then(|(ref_orig, _)| {
+                    let all_match = sorted.iter().all(|&(_, _, uv_pair)| {
+                        uv_pair.is_some_and(|(o, _)| uv_close(o, ref_orig))
+                    });
+                    if !all_match {
+                        return None;
+                    }
+                    let cand: Vec<[f32; 2]> = sorted
+                        .iter()
+                        .filter_map(|&(_, _, uv_pair)| uv_pair.map(|(_, ins)| ins))
+                        .collect();
+                    (cand.len() == sorted.len() && face_uvs_valid_positive(&cand)).then_some(cand)
+                });
+            corner_face.uvs = seamless.unwrap_or_else(|| {
+                let pts: Vec<Vec3> = sorted
+                    .iter()
+                    .map(|&(_, idx, _)| new_vertices[idx])
+                    .collect();
+                let scale = sorted
+                    .iter()
+                    .map(|&(fi, _, _)| face_uv_scales[fi])
+                    .sum::<f32>()
+                    / sorted.len() as f32;
+                project_polygon_planar_uvs(&pts, n_dir, scale)
+            });
+        }
+        new_faces.push(corner_face);
     }
 
     // Full rebuild: vertex indices stop meaning the same corners, so manual

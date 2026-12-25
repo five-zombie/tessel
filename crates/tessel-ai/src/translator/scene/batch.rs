@@ -19,6 +19,7 @@ pub(super) fn execute(
     name: &str,
     args: &Value,
     ctx: &mut SceneTranslateCtx<'_>,
+    mut viewport_render: Option<&mut crate::translator::ViewportRenderFn<'_>>,
 ) -> Result<Value, AiError> {
     let SceneTranslateCtx {
         scene,
@@ -368,6 +369,7 @@ pub(super) fn execute(
                     explicit_group.as_ref(),
                     crate::translator::TranslatorRuntime {
                         grouped_call_ctx: sub_grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
+                        viewport_render: viewport_render.as_deref_mut(),
                         ..Default::default()
                     },
                 ) {

@@ -297,7 +297,16 @@ pub(super) fn execute(
 
             let needs_uv = mesh_needs_auto_uvs(mesh);
             let had_layers = !mesh.paint_layers.is_empty();
-            let out = generate_smart_material_texture(mesh, &params).map_err(|err| {
+            let projected_mesh = if needs_uv {
+                Some(tessel_core::mesh::ops::project_uvs(
+                    mesh,
+                    tessel_core::mesh::UvProjection::Box,
+                )?)
+            } else {
+                None
+            };
+            let bake_source = projected_mesh.as_ref().unwrap_or(mesh);
+            let out = generate_smart_material_texture(bake_source, &params).map_err(|err| {
                 if matches!(err, tessel_core::CoreError::PolycountGuardExceeded { .. }) {
                     return AiError::Core(err);
                 }

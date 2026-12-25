@@ -147,6 +147,20 @@ pub fn dispatch_mcp_message_with_options(
     allowed_export_dir: &std::path::Path,
     options: McpDispatchOptions<'_>,
 ) -> Option<Value> {
+    dispatch_mcp_message_with_renderer(request, scene, history, allowed_export_dir, options, None)
+}
+
+/// Processes a single JSON-RPC 2.0 MCP request with optional viewport render callback so
+/// composite batches (`tessel_change(action="batch")` / `scene_batch`) can route GPU-backed
+/// viewport tools like `viewport_render_turntable_gif` cleanly.
+pub fn dispatch_mcp_message_with_renderer(
+    request: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    allowed_export_dir: &std::path::Path,
+    options: McpDispatchOptions<'_>,
+    viewport_render: Option<&mut crate::translator::ViewportRenderFn<'_>>,
+) -> Option<Value> {
     let preview_png = options.preview_png;
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
@@ -337,6 +351,7 @@ pub fn dispatch_mcp_message_with_options(
                     change_sessions: options.change_sessions,
                     progress_tx: options.progress_tx,
                     grouped_call_ctx: grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
+                    viewport_render,
                 },
             ) {
                 Ok(val) => {
@@ -972,25 +987,64 @@ impl McpServer {
             change_sessions: Some(&self.change_sessions),
             progress_tx: None,
         };
+        let renderer_slot = &mut self.renderer;
+        let mut render_hook = |tool_name: &str,
+                               tool_args: &Value,
+                               scene_ref: &SceneState,
+                               export_dir: &std::path::Path,
+                               ws_opt: Option<&WorkspaceEntry>|
+         -> Result<Value, crate::error::AiError> {
+            match tool_name {
+                "viewport_render_turntable_gif" => {
+                    crate::headless::validate_turntable_args_headless(
+                        export_dir, tool_args, ws_opt,
+                    )?;
+                    if renderer_slot.is_none() {
+                        #[cfg(feature = "gpu-render")]
+                        {
+                            *renderer_slot =
+                                Some(Box::new(crate::headless::HeadlessRenderer::new(320, 320)?));
+                        }
+                        #[cfg(not(feature = "gpu-render"))]
+                        {
+                            return Err(crate::error::AiError::RendererUnavailable(
+                                "offscreen GPU renderer unavailable: build tessel-ai with the 'gpu-render' feature or inject a custom OffscreenRenderer".into(),
+                            ));
+                        }
+                    }
+                    let renderer = renderer_slot.as_deref_mut().ok_or_else(|| {
+                        crate::error::AiError::RendererUnavailable(
+                            "offscreen GPU renderer unavailable".into(),
+                        )
+                    })?;
+                    renderer.render_turntable_gif(scene_ref, export_dir, tool_args, ws_opt)
+                }
+                _ => Err(crate::error::AiError::InvalidArguments(format!(
+                    "viewport rendering tool '{tool_name}' is not supported inside batch execution"
+                ))),
+            }
+        };
         if let Some(ws) = active_workspace.as_ref() {
             let (ws_scene, ws_history) = self
                 .workspace_sessions
                 .entry(ws.id.clone())
                 .or_insert_with(|| (SceneState::new(), HistoryStack::new()));
-            dispatch_mcp_message_with_options(
+            dispatch_mcp_message_with_renderer(
                 request,
                 ws_scene,
                 ws_history,
                 &self.allowed_export_dir,
                 options,
+                Some(&mut render_hook),
             )
         } else {
-            dispatch_mcp_message_with_options(
+            dispatch_mcp_message_with_renderer(
                 request,
                 &mut self.scene,
                 &mut self.history,
                 &self.allowed_export_dir,
                 options,
+                Some(&mut render_hook),
             )
         }
     }

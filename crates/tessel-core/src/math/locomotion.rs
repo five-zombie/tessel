@@ -1026,7 +1026,7 @@ pub fn bake_rational_gait_clip(
         for f in 0..=frame_count {
             let t = f as f32 * dt;
             let gf = evaluate_gait_frame(species, speed, leg, phase, None, DEFAULT_GRAVITY_MPS2);
-            let mut tr = bone.rest_local.translation;
+            let mut tr = Vec3::ZERO;
             let mut delta_rot = Quat::IDENTITY;
 
             if lower.contains("hips") || lower.contains("pelvis") || lower == "root" {
@@ -1098,17 +1098,19 @@ pub fn bake_rational_gait_clip(
                 delta_rot = Quat::from_rotation_x(-base_flex.to_radians());
             }
 
-            let mut rot = (bone.rest_local.rotation * delta_rot).normalize();
+            let mut posed_rot = (bone.rest_local.rotation * delta_rot).normalize();
             if let Some(prof) = profile {
-                if let Ok(clamped) = apply_soft_joint_limit(rot, prof.twist_axis, &prof.limit) {
-                    rot = clamped.clamped_quat;
+                if let Ok(clamped) = apply_soft_joint_limit(posed_rot, prof.twist_axis, &prof.limit)
+                {
+                    posed_rot = clamped.clamped_quat;
                 }
             }
+            let rot_delta = (bone.rest_local.rotation.inverse() * posed_rot).normalize();
             keys.push(Keyframe {
                 time_secs: t,
                 translation: tr,
-                rotation: rot,
-                scale: bone.rest_local.scale,
+                rotation: rot_delta,
+                scale: Vec3::ONE,
                 interpolation: crate::character::KeyframeInterpolation::Linear,
             });
             if gf.mode != GaitMode::Idle && gf.stride_length_m > 0.0 {
@@ -1198,7 +1200,7 @@ pub fn bake_dynamic_action_clip(
         for f in 0..=frame_count {
             let u = f as f32 / frame_count as f32;
             let t = u * dur;
-            let mut tr = bone.rest_local.translation;
+            let mut tr = Vec3::ZERO;
             let mut delta_rot = Quat::IDENTITY;
 
             match action {
@@ -1230,7 +1232,8 @@ pub fn bake_dynamic_action_clip(
                     let ps = evaluate_power_slide(t, &p)?;
                     let env = (PI * u).sin();
                     if lower.contains("hips") || lower.contains("pelvis") || lower == "root" {
-                        let drop_to_slide = (tr.y - ps.pelvis_height_m).max(0.0);
+                        let drop_to_slide =
+                            (bone.rest_local.translation.y - ps.pelvis_height_m).max(0.0);
                         tr.y -= drop_to_slide * env;
                         // Slide forward along Tessel's `+Z` front axis (`IM-27`).
                         tr.z += ps.distance_m * 0.25;
@@ -1291,20 +1294,23 @@ pub fn bake_dynamic_action_clip(
                 }
             }
 
-            let mut rot = (bone.rest_local.rotation * delta_rot).normalize();
+            let mut posed_rot = (bone.rest_local.rotation * delta_rot).normalize();
             // Do not clamp full-body root roll rotation during LandingRoll.
             if !matches!(action, DynamicActionBakeKind::LandingRoll { .. }) {
                 if let Some(prof) = profile {
-                    if let Ok(clamped) = apply_soft_joint_limit(rot, prof.twist_axis, &prof.limit) {
-                        rot = clamped.clamped_quat;
+                    if let Ok(clamped) =
+                        apply_soft_joint_limit(posed_rot, prof.twist_axis, &prof.limit)
+                    {
+                        posed_rot = clamped.clamped_quat;
                     }
                 }
             }
+            let rot_delta = (bone.rest_local.rotation.inverse() * posed_rot).normalize();
             keys.push(Keyframe {
                 time_secs: t,
                 translation: tr,
-                rotation: rot,
-                scale: bone.rest_local.scale,
+                rotation: rot_delta,
+                scale: Vec3::ONE,
                 interpolation: crate::character::KeyframeInterpolation::Linear,
             });
         }
