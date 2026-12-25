@@ -65,10 +65,58 @@ pub(crate) struct SurfaceNetsGrid<'a> {
     pub step: Vec3,
 }
 
-impl<'a> SurfaceNetsGrid<'a> {
+/// Non-uniform rectilinear scalar grid for [`extract_manifold_surface_nets_rectilinear`].
+///
+/// Values `< 0.0` are inside the solid, `>= 0.0` are outside. Outer boundary corners must be
+/// strictly `>= 0.0` so the extracted surface is guaranteed watertight.
+pub(crate) struct RectilinearSurfaceNetsGrid<'a> {
+    pub xs: &'a [f32],
+    pub ys: &'a [f32],
+    pub zs: &'a [f32],
+    pub phi: &'a [f32],
+    pub mat_grid: &'a [PaletteIndex],
+}
+
+enum GridCoords<'a> {
+    Uniform {
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        origin: Vec3,
+        step: Vec3,
+    },
+    Rectilinear {
+        xs: &'a [f32],
+        ys: &'a [f32],
+        zs: &'a [f32],
+    },
+}
+
+impl<'a> GridCoords<'a> {
     #[inline]
-    pub fn idx(&self, x: usize, y: usize, z: usize) -> usize {
-        (z * self.ny + y) * self.nx + x
+    fn dims(&self) -> (usize, usize, usize) {
+        match *self {
+            Self::Uniform { nx, ny, nz, .. } => (nx, ny, nz),
+            Self::Rectilinear { xs, ys, zs } => (xs.len(), ys.len(), zs.len()),
+        }
+    }
+
+    #[inline]
+    fn idx(&self, x: usize, y: usize, z: usize) -> usize {
+        let (nx, ny, _) = self.dims();
+        (z * ny + y) * nx + x
+    }
+
+    #[inline]
+    fn point(&self, x: usize, y: usize, z: usize) -> Vec3 {
+        match *self {
+            Self::Uniform { origin, step, .. } => Vec3::new(
+                origin.x + (x as f32) * step.x,
+                origin.y + (y as f32) * step.y,
+                origin.z + (z as f32) * step.z,
+            ),
+            Self::Rectilinear { xs, ys, zs } => Vec3::new(xs[x], ys[y], zs[z]),
+        }
     }
 }
 
@@ -113,7 +161,7 @@ fn face_sign_arcs(v: [f32; 4]) -> ([(usize, usize); 2], usize) {
 
 /// Computes the 2D arc midpoint position on a grid face for a specific checkerboard arc `(slot_a, slot_b)`.
 fn face_arc_world_midpoint(
-    grid: &SurfaceNetsGrid<'_>,
+    coords: &GridCoords<'_>,
     corners: [(usize, usize, usize); 4],
     vals: [f32; 4],
     arc: (usize, usize),
@@ -129,16 +177,8 @@ fn face_arc_world_midpoint(
         } else {
             0.5
         };
-        let pa = Vec3::new(
-            grid.origin.x + (a.0 as f32) * grid.step.x,
-            grid.origin.y + (a.1 as f32) * grid.step.y,
-            grid.origin.z + (a.2 as f32) * grid.step.z,
-        );
-        let pb = Vec3::new(
-            grid.origin.x + (b.0 as f32) * grid.step.x,
-            grid.origin.y + (b.1 as f32) * grid.step.y,
-            grid.origin.z + (b.2 as f32) * grid.step.z,
-        );
+        let pa = coords.point(a.0, a.1, a.2);
+        let pb = coords.point(b.0, b.1, b.2);
         pa.lerp(pb, t)
     };
     0.5 * (sample_slot(arc.0) + sample_slot(arc.1))
@@ -178,12 +218,89 @@ pub(crate) fn extract_manifold_surface_nets<F>(
 where
     F: FnMut(usize, usize, usize, &[(Vec3, Vec3)]) -> Vec3,
 {
-    if grid.nx < 3 || grid.ny < 3 || grid.nz < 3 {
+    let coords = GridCoords::Uniform {
+        nx: grid.nx,
+        ny: grid.ny,
+        nz: grid.nz,
+        origin: grid.origin,
+        step: grid.step,
+    };
+    extract_manifold_surface_nets_core(
+        &coords,
+        grid.phi,
+        grid.mat_grid,
+        (0.08, 0.92),
+        |x, y, z, local_crossings, cell_min, cell_max| {
+            let local_raw = place_cycle_vertex(x, y, z, local_crossings);
+            let local = if local_raw.is_finite() {
+                local_raw.clamp(Vec3::splat(0.05), Vec3::splat(0.95))
+            } else {
+                Vec3::splat(0.5)
+            };
+            cell_min + (cell_max - cell_min) * local
+        },
+    )
+}
+
+/// Extracts a guaranteed 2-manifold, watertight, consistently oriented dual mesh from a
+/// non-uniform rectilinear scalar grid (`xs`, `ys`, `zs`), using exact per-cell cycle splitting
+/// and Asymptotic Decider face-saddle pairing (`#24`).
+///
+/// `place_cycle_vertex(cell_x, cell_y, cell_z, world_crossings, cell_min, cell_max)` receives
+/// exact interpolated edge zero-crossings in grid coordinates and returns the cycle vertex
+/// position (clamped to `[cell_min, cell_max]`).
+pub(crate) fn extract_manifold_surface_nets_rectilinear<F>(
+    grid: &RectilinearSurfaceNetsGrid<'_>,
+    mut place_cycle_vertex: F,
+) -> (Vec<Vec3>, Vec<Face>)
+where
+    F: FnMut(usize, usize, usize, &[(Vec3, Vec3)], Vec3, Vec3) -> Vec3,
+{
+    let coords = GridCoords::Rectilinear {
+        xs: grid.xs,
+        ys: grid.ys,
+        zs: grid.zs,
+    };
+    extract_manifold_surface_nets_core(
+        &coords,
+        grid.phi,
+        grid.mat_grid,
+        (0.0, 1.0),
+        |x, y, z, local_crossings, cell_min, cell_max| {
+            let cell_ext = cell_max - cell_min;
+            let mut world_crossings: [(Vec3, Vec3); 12] = [(Vec3::ZERO, Vec3::ZERO); 12];
+            let count = local_crossings.len().min(12);
+            for i in 0..count {
+                let (lp, dir) = local_crossings[i];
+                world_crossings[i] = (cell_min + cell_ext * lp, dir);
+            }
+            let pos = place_cycle_vertex(x, y, z, &world_crossings[..count], cell_min, cell_max);
+            if pos.is_finite() {
+                pos.clamp(cell_min, cell_max)
+            } else {
+                (cell_min + cell_max) * 0.5
+            }
+        },
+    )
+}
+
+fn extract_manifold_surface_nets_core<F>(
+    coords: &GridCoords<'_>,
+    phi: &[f32],
+    mat_grid: &[PaletteIndex],
+    edge_t_bounds: (f32, f32),
+    mut place_world_vertex: F,
+) -> (Vec<Vec3>, Vec<Face>)
+where
+    F: FnMut(usize, usize, usize, &[(Vec3, Vec3)], Vec3, Vec3) -> Vec3,
+{
+    let (nx, ny, nz) = coords.dims();
+    if nx < 3 || ny < 3 || nz < 3 {
         return (Vec::new(), Vec::new());
     }
-    let cx_len = grid.nx - 1;
-    let cy_len = grid.ny - 1;
-    let cz_len = grid.nz - 1;
+    let cx_len = nx - 1;
+    let cy_len = ny - 1;
+    let cz_len = nz - 1;
     let cell_idx = |x: usize, y: usize, z: usize| -> usize { (z * cy_len + y) * cx_len + x };
 
     let mut cell_slot: Vec<u32> = vec![u32::MAX; cx_len * cy_len * cz_len];
@@ -198,7 +315,7 @@ where
                 let mut vals = [0.0_f32; 8];
                 let mut mask = 0u8;
                 for (ci, &[dx, dy, dz]) in CELL_CORNERS.iter().enumerate() {
-                    let v = grid.phi[grid.idx(x + dx, y + dy, z + dz)];
+                    let v = phi[coords.idx(x + dx, y + dy, z + dz)];
                     vals[ci] = v;
                     if v < 0.0 {
                         mask |= 1 << ci;
@@ -235,6 +352,8 @@ where
                     }
                 }
 
+                let cell_min = coords.point(x, y, z);
+                let cell_max = coords.point(x + 1, y + 1, z + 1);
                 let mut edge_verts = [u32::MAX; 12];
                 let mut visited = 0u16;
                 let mut cell_cycle_vids = [0usize; 4];
@@ -278,7 +397,7 @@ where
                         let v1 = vals[c1];
                         let denom = v1 - v0;
                         let t = if denom.abs() > 1e-8 {
-                            (-v0 / denom).clamp(0.08, 0.92)
+                            (-v0 / denom).clamp(edge_t_bounds.0, edge_t_bounds.1)
                         } else {
                             0.5
                         };
@@ -291,17 +410,8 @@ where
                         crossings[ci] = (pos, dir);
                     }
 
-                    let local_raw = place_cycle_vertex(x, y, z, &crossings[..c_len]);
-                    let local = if local_raw.is_finite() {
-                        local_raw.clamp(Vec3::splat(0.05), Vec3::splat(0.95))
-                    } else {
-                        Vec3::splat(0.5)
-                    };
-                    let world_p = Vec3::new(
-                        grid.origin.x + (x as f32 + local.x) * grid.step.x,
-                        grid.origin.y + (y as f32 + local.y) * grid.step.y,
-                        grid.origin.z + (z as f32 + local.z) * grid.step.z,
-                    );
+                    let world_p =
+                        place_world_vertex(x, y, z, &crossings[..c_len], cell_min, cell_max);
                     let vid = vertices.len();
                     vertices.push(world_p);
                     if cycle_count < 4 {
@@ -315,12 +425,9 @@ where
 
                 // If a cell has 2+ cycles, nudge coincident vertices slightly apart to prevent zero-area slivers.
                 if cycle_count >= 2 {
-                    let center = Vec3::new(
-                        grid.origin.x + (x as f32 + 0.5) * grid.step.x,
-                        grid.origin.y + (y as f32 + 0.5) * grid.step.y,
-                        grid.origin.z + (z as f32 + 0.5) * grid.step.z,
-                    );
-                    let min_sep_sq = (grid.step.min_element() * 0.05).powi(2);
+                    let center = (cell_min + cell_max) * 0.5;
+                    let min_step = (cell_max - cell_min).min_element().max(1e-5);
+                    let min_sep_sq = (min_step * 0.05).powi(2);
                     for i in 0..cycle_count {
                         for j in (i + 1)..cycle_count {
                             let va = vertices[cell_cycle_vids[i]];
@@ -331,9 +438,11 @@ where
                                     dir
                                 } else {
                                     Vec3::X
-                                } * (grid.step.min_element() * 0.05);
-                                vertices[cell_cycle_vids[i]] = va + shift;
-                                vertices[cell_cycle_vids[j]] = vb - shift;
+                                } * (min_step * 0.05);
+                                vertices[cell_cycle_vids[i]] =
+                                    (va + shift).clamp(cell_min, cell_max);
+                                vertices[cell_cycle_vids[j]] =
+                                    (vb - shift).clamp(cell_min, cell_max);
                             }
                         }
                     }
@@ -364,18 +473,11 @@ where
     let mut quads: Vec<EmittedQuad> = Vec::new();
 
     // X-directed grid edges `(x, y, z) -> (x+1, y, z)`
-    // Adjacent cells in +X CCW order:
-    //   c0=(x,y-1,z-1) [edge 3], c1=(x,y,z-1) [edge 2], c2=(x,y,z) [edge 0], c3=(x,y-1,z) [edge 1]
-    // Shared faces between consecutive cells:
-    //   c0-c1: Y-face (axis=1, fx=x, fy=y, fz=z-1), edge at (y=const, z+1) -> slot 2 of Y-face [0,9,2,8]
-    //   c1-c2: Z-face (axis=2, fx=x, fy=y, fz=z),   edge at (y=0, z=const) -> slot 0 of Z-face [0,5,1,4]
-    //   c2-c3: Y-face (axis=1, fx=x, fy=y, fz=z),   edge at (y=const, z=0) -> slot 0 of Y-face [0,9,2,8]
-    //   c3-c0: Z-face (axis=2, fx=x, fy=y-1, fz=z), edge at (y=1, z=const) -> slot 2 of Z-face [0,5,1,4]
     for z in 1..cz_len {
         for y in 1..cy_len {
             for x in 0..cx_len {
-                let d0 = grid.phi[grid.idx(x, y, z)];
-                let d1 = grid.phi[grid.idx(x + 1, y, z)];
+                let d0 = phi[coords.idx(x, y, z)];
+                let d1 = phi[coords.idx(x + 1, y, z)];
                 if (d0 < 0.0) == (d1 < 0.0) {
                     continue;
                 }
@@ -388,9 +490,9 @@ where
                     continue;
                 };
                 let mat = if d0 < 0.0 {
-                    grid.mat_grid[grid.idx(x, y, z)]
+                    mat_grid[coords.idx(x, y, z)]
                 } else {
-                    grid.mat_grid[grid.idx(x + 1, y, z)]
+                    mat_grid[coords.idx(x + 1, y, z)]
                 };
                 let sf_fwd = [
                     (1u8, x, y, z - 1, 2u8),
@@ -416,18 +518,11 @@ where
     }
 
     // Y-directed grid edges `(x, y, z) -> (x, y+1, z)`
-    // Adjacent cells in +Y CCW order:
-    //   c0=(x-1,y,z-1) [edge 7], c1=(x-1,y,z) [edge 5], c2=(x,y,z) [edge 4], c3=(x,y,z-1) [edge 6]
-    // Shared faces:
-    //   c0-c1: Z-face (axis=2, fx=x-1, fy=y, fz=z), edge at x=1 -> slot 1 of Z-face [0,5,1,4]
-    //   c1-c2: X-face (axis=0, fx=x, fy=y, fz=z),   edge at z=0 -> slot 3 of X-face [8,6,10,4]
-    //   c2-c3: Z-face (axis=2, fx=x, fy=y, fz=z),   edge at x=0 -> slot 3 of Z-face [0,5,1,4]
-    //   c3-c0: X-face (axis=0, fx=x, fy=y, fz=z-1), edge at z=1 -> slot 1 of X-face [8,6,10,4]
     for z in 1..cz_len {
         for y in 0..cy_len {
             for x in 1..cx_len {
-                let d0 = grid.phi[grid.idx(x, y, z)];
-                let d1 = grid.phi[grid.idx(x, y + 1, z)];
+                let d0 = phi[coords.idx(x, y, z)];
+                let d1 = phi[coords.idx(x, y + 1, z)];
                 if (d0 < 0.0) == (d1 < 0.0) {
                     continue;
                 }
@@ -440,9 +535,9 @@ where
                     continue;
                 };
                 let mat = if d0 < 0.0 {
-                    grid.mat_grid[grid.idx(x, y, z)]
+                    mat_grid[coords.idx(x, y, z)]
                 } else {
-                    grid.mat_grid[grid.idx(x, y + 1, z)]
+                    mat_grid[coords.idx(x, y + 1, z)]
                 };
                 let sf_fwd = [
                     (2u8, x - 1, y, z, 1u8),
@@ -468,18 +563,11 @@ where
     }
 
     // Z-directed grid edges `(x, y, z) -> (x, y, z+1)`
-    // Adjacent cells in +Z CCW order:
-    //   c0=(x-1,y-1,z) [edge 11], c1=(x,y-1,z) [edge 10], c2=(x,y,z) [edge 8], c3=(x-1,y,z) [edge 9]
-    // Shared faces:
-    //   c0-c1: X-face (axis=0, fx=x, fy=y-1, fz=z), edge at y=1 -> slot 2 of X-face [8,6,10,4]
-    //   c1-c2: Y-face (axis=1, fx=x, fy=y, fz=z),   edge at x=0 -> slot 3 of Y-face [0,9,2,8]
-    //   c2-c3: X-face (axis=0, fx=x, fy=y, fz=z),   edge at y=0 -> slot 0 of X-face [8,6,10,4]
-    //   c3-c0: Y-face (axis=1, fx=x-1, fy=y, fz=z), edge at x=1 -> slot 1 of Y-face [0,9,2,8]
     for z in 0..cz_len {
         for y in 1..cy_len {
             for x in 1..cx_len {
-                let d0 = grid.phi[grid.idx(x, y, z)];
-                let d1 = grid.phi[grid.idx(x, y, z + 1)];
+                let d0 = phi[coords.idx(x, y, z)];
+                let d1 = phi[coords.idx(x, y, z + 1)];
                 if (d0 < 0.0) == (d1 < 0.0) {
                     continue;
                 }
@@ -492,9 +580,9 @@ where
                     continue;
                 };
                 let mat = if d0 < 0.0 {
-                    grid.mat_grid[grid.idx(x, y, z)]
+                    mat_grid[coords.idx(x, y, z)]
                 } else {
-                    grid.mat_grid[grid.idx(x, y, z + 1)]
+                    mat_grid[coords.idx(x, y, z + 1)]
                 };
                 let sf_fwd = [
                     (0u8, x, y - 1, z, 2u8),
@@ -570,10 +658,10 @@ where
                 ],
             };
             let fvals = [
-                grid.phi[grid.idx(corners[0].0, corners[0].1, corners[0].2)],
-                grid.phi[grid.idx(corners[1].0, corners[1].1, corners[1].2)],
-                grid.phi[grid.idx(corners[2].0, corners[2].1, corners[2].2)],
-                grid.phi[grid.idx(corners[3].0, corners[3].1, corners[3].2)],
+                phi[coords.idx(corners[0].0, corners[0].1, corners[0].2)],
+                phi[coords.idx(corners[1].0, corners[1].1, corners[1].2)],
+                phi[coords.idx(corners[2].0, corners[2].1, corners[2].2)],
+                phi[coords.idx(corners[3].0, corners[3].1, corners[3].2)],
             ];
             let (arcs, arc_count) = face_sign_arcs(fvals);
             let slot_usize = slot as usize;
@@ -594,7 +682,7 @@ where
                 arc_idx: chosen_arc_idx,
             };
             *arc_midpoint_vert.entry(key).or_insert_with(|| {
-                let p = face_arc_world_midpoint(grid, corners, fvals, chosen_arc);
+                let p = face_arc_world_midpoint(coords, corners, fvals, chosen_arc);
                 let id = verts.len();
                 verts.push(p);
                 id
@@ -891,6 +979,178 @@ pub(crate) fn apply_sliver_safe_taubin_smoothing(
         }
     }
     optimize_quad_diagonals(mesh);
+    mesh.invalidate_bounds();
+}
+
+/// Relaxes ONLY vertices incident to sliver/degenerate triangles (`quality < min_quality`) toward
+/// their 1-ring neighbor centroid whenever doing so strictly improves minimum incident triangle
+/// quality while preserving outward normal orientation, leaving all clean regions completely intact (`#24`).
+pub(crate) fn relax_sliver_vertices(mesh: &mut PolyMesh, min_quality: f32, max_passes: usize) {
+    if mesh.vertices.is_empty() || mesh.faces.is_empty() {
+        return;
+    }
+    optimize_quad_diagonals(mesh);
+
+    let n = mesh.vertices.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut inc_faces: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (fi, face) in mesh.faces.iter().enumerate() {
+        let flen = face.vertices.len();
+        if flen < 3 {
+            continue;
+        }
+        for i in 0..flen {
+            let a = face.vertices[i];
+            let b = face.vertices[(i + 1) % flen];
+            if a < n && !inc_faces[a].contains(&fi) {
+                inc_faces[a].push(fi);
+            }
+            if a < n && b < n && a != b {
+                if !adj[a].contains(&b) {
+                    adj[a].push(b);
+                }
+                if !adj[b].contains(&a) {
+                    adj[b].push(a);
+                }
+            }
+        }
+    }
+
+    let face_min_quality =
+        |verts: &[Vec3], fv: &[usize], override_v: Option<(usize, Vec3)>| -> f32 {
+            let flen = fv.len();
+            if flen < 3 {
+                return 1.0;
+            }
+            let get_p = |idx: usize| -> Vec3 {
+                let id = fv[idx];
+                if let Some((ov, op)) = override_v {
+                    if id == ov {
+                        return op;
+                    }
+                }
+                verts[id]
+            };
+            if flen == 4 {
+                let qa = tri_quality(get_p(0), get_p(1), get_p(2)).min(tri_quality(
+                    get_p(0),
+                    get_p(2),
+                    get_p(3),
+                ));
+                let qb = tri_quality(get_p(1), get_p(2), get_p(3)).min(tri_quality(
+                    get_p(1),
+                    get_p(3),
+                    get_p(0),
+                ));
+                qa.max(qb)
+            } else {
+                let mut mq = f32::INFINITY;
+                for k in 1..(flen - 1) {
+                    mq = mq.min(tri_quality(get_p(0), get_p(k), get_p(k + 1)));
+                }
+                mq
+            }
+        };
+
+    for _ in 0..max_passes {
+        let mut sliver_verts: BTreeSet<usize> = BTreeSet::new();
+        for face in &mesh.faces {
+            if face.vertices.len() < 3 {
+                continue;
+            }
+            if face_min_quality(&mesh.vertices, &face.vertices, None) < min_quality {
+                for &vi in &face.vertices {
+                    if vi < n {
+                        sliver_verts.insert(vi);
+                    }
+                }
+            }
+        }
+        if sliver_verts.is_empty() {
+            break;
+        }
+
+        let mut moved_any = false;
+        for vi in sliver_verts {
+            let nbrs = &adj[vi];
+            if nbrs.is_empty() {
+                continue;
+            }
+            let mut avg = Vec3::ZERO;
+            for &ni in nbrs {
+                avg += mesh.vertices[ni];
+            }
+            avg /= nbrs.len() as f32;
+            let old_p = mesh.vertices[vi];
+
+            let mut old_min_q = f32::INFINITY;
+            for &fi in &inc_faces[vi] {
+                old_min_q = old_min_q.min(face_min_quality(
+                    &mesh.vertices,
+                    &mesh.faces[fi].vertices,
+                    None,
+                ));
+            }
+
+            let mut best_p = old_p;
+            let mut best_q = old_min_q;
+            for w in [0.15_f32, 0.30, 0.50, 0.70, 0.85, 1.0] {
+                let cand = old_p.lerp(avg, w);
+                if !cand.is_finite() {
+                    continue;
+                }
+                let mut cand_min_q = f32::INFINITY;
+                let mut oriented_ok = true;
+                for &fi in &inc_faces[vi] {
+                    let fv = &mesh.faces[fi].vertices;
+                    let flen = fv.len();
+                    if flen < 3 {
+                        continue;
+                    }
+                    let q = face_min_quality(&mesh.vertices, fv, Some((vi, cand)));
+                    cand_min_q = cand_min_q.min(q);
+
+                    let p_at = |idx: usize, use_cand: bool| -> Vec3 {
+                        let id = fv[idx];
+                        if use_cand && id == vi {
+                            cand
+                        } else {
+                            mesh.vertices[id]
+                        }
+                    };
+                    let mut old_n = Vec3::ZERO;
+                    let mut new_n = Vec3::ZERO;
+                    for k in 1..(flen - 1) {
+                        old_n += (p_at(k, false) - p_at(0, false))
+                            .cross(p_at(k + 1, false) - p_at(0, false));
+                        new_n += (p_at(k, true) - p_at(0, true))
+                            .cross(p_at(k + 1, true) - p_at(0, true));
+                    }
+                    let old_len_sq = old_n.length_squared();
+                    let new_len_sq = new_n.length_squared();
+                    if old_len_sq > 1e-12
+                        && (new_len_sq <= 1e-14 || old_n.normalize().dot(new_n.normalize()) < 0.05)
+                    {
+                        oriented_ok = false;
+                        break;
+                    }
+                }
+                if oriented_ok && cand_min_q > best_q + 1e-6 {
+                    best_q = cand_min_q;
+                    best_p = cand;
+                }
+            }
+
+            if best_q > old_min_q + 1e-6 {
+                mesh.vertices[vi] = best_p;
+                moved_any = true;
+            }
+        }
+        optimize_quad_diagonals(mesh);
+        if !moved_any {
+            break;
+        }
+    }
     mesh.invalidate_bounds();
 }
 

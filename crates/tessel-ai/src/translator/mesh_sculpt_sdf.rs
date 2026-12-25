@@ -5,23 +5,23 @@
 //! - `mesh_create_surface_relief` (`veins` | `creeping_roots` | `weld_seam` | `emboss`)
 //! - `mesh_create_blade` (`flat` | `saber` | `hollow` | `convex` | `dagger` + tip + guard + handle)
 
-use glam::{Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use serde_json::{json, Value};
 use tessel_core::math::{
-    apply_height_emboss_to_mesh, generate_beveled_cube_mesh, generate_blade_mesh,
-    generate_creeping_roots_mesh, generate_half_cylinder_mesh, generate_knife_cut_mesh,
-    generate_quad_sphere_mesh, generate_sdf_cutout_mesh, generate_surface_veins_mesh,
-    generate_weld_seam_mesh, ridged_vein_noise_3d, BeveledCubeParams, BladeFullerParams,
-    BladeGrindKind, BladeParams, BladeSerrationParams, BladeTipKind, CreepingRootParams,
-    CutoutFaceAxis, GrooveProfileKind, HalfCylinderParams, KnifeCutParams, OrganicCutoutBase,
-    QuadSphereParams, SdfCutoutKind, SdfCutoutParams, VeinProfileKind, WeldSeamParams,
-    MAX_BEVEL_EDGE_SEGMENTS, MAX_CRAWL_STEPS, MAX_KNIFE_CUT_POINTS, MAX_RELIEF_BRANCH_DEPTH,
-    MAX_SDF_LOCAL_AXIS_RES, MAX_SUPERELLIPSE_K, MAX_SURFACE_DEFORM_SUBDIVISIONS,
-    MIN_SUPERELLIPSE_K,
+    apply_curve_emboss_to_mesh, apply_height_emboss_to_mesh, generate_beveled_cube_mesh,
+    generate_blade_mesh, generate_creeping_roots_mesh, generate_half_cylinder_mesh,
+    generate_knife_cut_mesh, generate_quad_sphere_mesh, generate_sdf_cutout_mesh,
+    generate_surface_veins_mesh, generate_weld_seam_mesh, ridged_vein_noise_3d, BeveledCubeParams,
+    BladeFullerParams, BladeGrindKind, BladeParams, BladeSerrationParams, BladeTipKind,
+    CreepingRootParams, CutoutFaceAxis, GrooveProfileKind, HalfCylinderParams, KnifeCutParams,
+    OrganicCutoutBase, QuadSphereParams, SdfCutoutKind, SdfCutoutParams, VeinProfileKind,
+    WeldSeamParams, MAX_BEVEL_EDGE_SEGMENTS, MAX_CRAWL_STEPS, MAX_KNIFE_CUT_POINTS,
+    MAX_RELIEF_BRANCH_DEPTH, MAX_SDF_LOCAL_AXIS_RES, MAX_SUPERELLIPSE_K,
+    MAX_SURFACE_DEFORM_SUBDIVISIONS, MIN_SUPERELLIPSE_K,
 };
 use tessel_core::{
     apply_primitive_anchor, check_generated_triangle_limit, validate_mesh_topology, Command,
-    GroupPath, HistoryStack, NodeId, PaletteIndex, PolyMesh, PrimitiveAnchor, SceneState,
+    GroupPath, HistoryStack, MeshBvh, NodeId, PaletteIndex, PolyMesh, PrimitiveAnchor, SceneState,
     Transform,
 };
 
@@ -267,11 +267,13 @@ fn parse_optional_transform_patch(
     Ok(Some(transform))
 }
 
-fn commit_new_or_replaced_mesh(
+#[allow(clippy::too_many_arguments)]
+fn commit_new_or_replaced_mesh_with_transform(
     args: &Value,
     default_name: &str,
     mesh: PolyMesh,
     replace_node_id: Option<NodeId>,
+    default_new_transform: Option<Transform>,
     scene: &mut SceneState,
     history: &mut HistoryStack,
     target_group: Option<&GroupPath>,
@@ -311,7 +313,9 @@ fn commit_new_or_replaced_mesh(
             name,
             mesh: Box::new(mesh),
         };
-        let transform_opt = parse_optional_transform_patch(args, Transform::default())?;
+        let base_tr = default_new_transform.unwrap_or_default();
+        let transform_opt =
+            parse_optional_transform_patch(args, base_tr)?.or(default_new_transform);
         if let Some(transform) = transform_opt {
             let predicted_id = NodeId(scene.next_node_id());
             let create_cmd = if scene.is_studio_workspace() {
@@ -354,6 +358,27 @@ fn commit_new_or_replaced_mesh(
                 .ok_or_else(|| AiError::InvalidArguments("failed to create low-poly mesh".into()))
         }
     }
+}
+
+fn commit_new_or_replaced_mesh(
+    args: &Value,
+    default_name: &str,
+    mesh: PolyMesh,
+    replace_node_id: Option<NodeId>,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    target_group: Option<&GroupPath>,
+) -> Result<NodeId, AiError> {
+    commit_new_or_replaced_mesh_with_transform(
+        args,
+        default_name,
+        mesh,
+        replace_node_id,
+        None,
+        scene,
+        history,
+        target_group,
+    )
 }
 
 pub(super) fn execute_create_surface_deform(
@@ -642,9 +667,12 @@ pub(super) fn execute_sdf_cutout(
             let curve_points = if args.get("curve_points").is_some_and(|v| !v.is_null()) {
                 parse_vec3_array(args, "curve_points", 2)?
             } else {
+                let (u_ax, _, n_ax) = face_axis.basis();
+                let u_ext = u_ax.abs().dot(host_half_extents);
+                let face_d = face_axis.face_coord(host_half_extents);
                 vec![
-                    Vec3::new(-host_half_extents.x * 0.4, 0.0, host_half_extents.z),
-                    Vec3::new(host_half_extents.x * 0.4, 0.0, host_half_extents.z),
+                    u_ax * (-u_ext * 0.4) + n_ax * face_d,
+                    u_ax * (u_ext * 0.4) + n_ax * face_d,
                 ]
             };
             let slit_width = parse_opt_f32_finite(args, "slit_width", 0.08)?;
@@ -987,12 +1015,6 @@ pub(super) fn execute_create_surface_relief(
                 ));
             };
             let height = parse_opt_f32_finite(args, "height", 0.04)?;
-            let freq = parse_opt_f32_finite(args, "noise_frequency", 3.0)?;
-            let power = parse_opt_f32_finite(args, "ridge_power", 6.0)?;
-            let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(42);
-            let embossed = apply_height_emboss_to_mesh(&host, height, |uv| {
-                ridged_vein_noise_3d(Vec3::new(uv.x, uv.y, 0.0), freq, power, seed)
-            })?;
             let replace_in_place = parse_opt_bool_default(args, "in_place", false)?;
             let hard_limit = if replace_in_place {
                 target_id
@@ -1001,20 +1023,134 @@ pub(super) fn execute_create_surface_relief(
             } else {
                 max_triangles
             };
+
+            let target_world = target_id
+                .map(|tid| scene.node_world_matrix(tid))
+                .unwrap_or(Mat4::IDENTITY);
+            let has_points_3d = args.get("points_3d").is_some_and(|v| !v.is_null());
+
+            let embossed = if has_points_3d {
+                let raw_points = parse_vec3_array(args, "points_3d", 1)?;
+                let bvh = MeshBvh::from_mesh(&host);
+                let avg_dist = |pts: &[Vec3]| -> f32 {
+                    let sum: f32 = pts
+                        .iter()
+                        .map(|&p| {
+                            bvh.closest_point(p)
+                                .map(|(cp, _)| cp.distance(p))
+                                .unwrap_or(f32::INFINITY)
+                        })
+                        .sum();
+                    sum / (pts.len().max(1) as f32)
+                };
+                let (local_points, used_world_space) = if target_world.determinant().abs() > 1e-8 {
+                    let inv_world = target_world.inverse();
+                    let transformed: Vec<Vec3> = raw_points
+                        .iter()
+                        .map(|&p| inv_world.transform_point3(p))
+                        .collect();
+                    let d_local = avg_dist(&raw_points);
+                    let d_world = avg_dist(&transformed);
+                    if d_world + 1e-4 < d_local {
+                        (transformed, true)
+                    } else {
+                        (raw_points, false)
+                    }
+                } else {
+                    (raw_points, false)
+                };
+
+                let (bmin, bmax) = host.bounds();
+                let default_radius = ((bmax - bmin).max_element() * 0.12).clamp(0.015, 0.25);
+                let mut radius = if args.get("base_radius").is_some_and(|v| !v.is_null()) {
+                    let r = parse_opt_f32_finite(args, "base_radius", default_radius)?;
+                    if r <= 1e-5 {
+                        return Err(AiError::InvalidArguments(
+                            "'base_radius' must be finite and > 0".into(),
+                        ));
+                    }
+                    r
+                } else {
+                    default_radius
+                };
+                if used_world_space && args.get("base_radius").is_some_and(|v| !v.is_null()) {
+                    let (scale, _, _) = tessel_core::safe_decompose_trs(target_world);
+                    let avg_scale = ((scale.x.abs() + scale.y.abs() + scale.z.abs()) / 3.0)
+                        .max(1e-4);
+                    radius /= avg_scale;
+                }
+                apply_curve_emboss_to_mesh(&host, &local_points, height, radius, hard_limit)?
+            } else {
+                let freq = parse_opt_f32_finite(args, "noise_frequency", 3.0)?;
+                let power = parse_opt_f32_finite(args, "ridge_power", 6.0)?;
+                let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(42);
+                apply_height_emboss_to_mesh(&host, height, |uv| {
+                    ridged_vein_noise_3d(Vec3::new(uv.x, uv.y, 0.0), freq, power, seed)
+                })?
+            };
             check_generated_triangle_limit(
                 "surface_relief_emboss",
                 embossed.triangle_count(),
                 hard_limit,
             )?;
+
+            let effective_group = target_group.cloned().or_else(|| {
+                if !replace_in_place && scene.is_studio_workspace() {
+                    target_id.and_then(|tid| {
+                        tessel_core::resolve_studio_child_group_for_node(scene, tid)
+                    })
+                } else {
+                    None
+                }
+            });
+            let inherited_transform = if !replace_in_place {
+                let parent_world = if scene.is_studio_workspace() {
+                    let child_gp = effective_group
+                        .as_ref()
+                        .filter(|gp| gp.is_studio_direct_child_group())
+                        .cloned()
+                        .or_else(|| {
+                            scene.selected_node.and_then(|nid| {
+                                tessel_core::resolve_studio_child_group_for_node(scene, nid)
+                            })
+                        });
+                    child_gp
+                        .and_then(|gp| {
+                            scene.nodes.values().find_map(|n| {
+                                (tessel_core::is_node_studio_child_group_root(scene, n.id).as_ref()
+                                    == Some(&gp))
+                                .then(|| scene.node_world_matrix(n.id))
+                            })
+                        })
+                        .unwrap_or(Mat4::IDENTITY)
+                } else {
+                    Mat4::IDENTITY
+                };
+                let local_mat = if parent_world.determinant().abs() > 1e-8 {
+                    parent_world.inverse() * target_world
+                } else {
+                    target_world
+                };
+                let (scale, rot, translation) = tessel_core::safe_decompose_trs(local_mat);
+                Some(Transform {
+                    translation,
+                    rotation: tessel_core::safe_quat_normalize(rot),
+                    scale,
+                })
+            } else {
+                None
+            };
+
             let replace_id = if replace_in_place { target_id } else { None };
-            let node_id = commit_new_or_replaced_mesh(
+            let node_id = commit_new_or_replaced_mesh_with_transform(
                 args,
                 "EmbossedSurface",
                 embossed,
                 replace_id,
+                inherited_transform,
                 scene,
                 history,
-                target_group,
+                effective_group.as_ref(),
             )?;
             let (verts, faces, tris) = scene
                 .lowpoly_meshes
@@ -1025,6 +1161,7 @@ pub(super) fn execute_create_surface_relief(
                 "ok": true,
                 "node_id": node_id.0,
                 "kind": "emboss",
+                "localized": has_points_3d,
                 "branch_count": 0,
                 "vertices": verts,
                 "faces": faces,

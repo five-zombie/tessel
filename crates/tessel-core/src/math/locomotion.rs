@@ -70,14 +70,18 @@ pub fn classify_gait_by_froude(speed_mps: f32, leg_length_m: f32, gravity: f32) 
 }
 
 /// Computes rational stride length `L_stride` scaled by `leg_length_m` and gait mode (`§2.8`).
+/// Returns `0.0` for `GaitMode::Idle` (`#24`).
 pub fn rational_stride_length_m(species: AnatomySpecies, mode: GaitMode, leg_length_m: f32) -> f32 {
+    if mode == GaitMode::Idle {
+        return 0.0;
+    }
     let leg = if leg_length_m.is_finite() {
         leg_length_m.clamp(0.12, 3.0)
     } else {
         0.9
     };
     let factor = match (species, mode) {
-        (_, GaitMode::Idle) => 1.5,
+        (_, GaitMode::Idle) => 0.0,
         (AnatomySpecies::Humanoid, GaitMode::Walk) => 1.55, // ~1.4 m at L=0.9m
         (AnatomySpecies::Humanoid, GaitMode::JogTrot) => 2.35, // ~2.1 m at L=0.9m
         (AnatomySpecies::Humanoid, GaitMode::SprintGallop) => 4.0, // ~3.6 m at L=0.9m
@@ -1107,7 +1111,9 @@ pub fn bake_rational_gait_clip(
                 scale: bone.rest_local.scale,
                 interpolation: crate::character::KeyframeInterpolation::Linear,
             });
-            phase = advance_distance_driven_phase(phase, speed, dt, gf.stride_length_m);
+            if gf.mode != GaitMode::Idle && gf.stride_length_m > 0.0 {
+                phase = advance_distance_driven_phase(phase, speed, dt, gf.stride_length_m);
+            }
         }
         channels.push(BoneChannel {
             bone_id: bone.id,

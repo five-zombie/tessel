@@ -6052,4 +6052,223 @@ mod tests {
         ).expect("22: scene_spatial.evaluate_environment_dynamics");
         assert_eq!(sink["is_floating"], json!(false));
     }
+
+    #[test]
+    fn issue24_mcp_surface_relief_emboss_sdf_cutout_blade_and_idle_gait() {
+        let mut scene = SceneState::default();
+        let mut history = HistoryStack::default();
+        let export_dir = std::env::temp_dir().join("tessel_issue24_mcp_test");
+
+        // 1. mesh_create_surface_relief(kind="emboss") localizes around points_3d (world & local)
+        // and preserves the target mesh's world transform when in_place=false.
+        let target = execute_tool_call(
+            "mesh_create_surface_deform",
+            &json!({
+                "name": "Math_SquircleCube",
+                "kind": "beveled_cube",
+                "half_extents": [0.6, 0.6, 0.6],
+                "bevel_radius": 0.15,
+                "profile_k": 4.0,
+                "edge_segments": 6,
+                "position": [26.0, 0.0, -20.0]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create Math_SquircleCube");
+        let target_id = target["node_id"].as_u64().unwrap();
+
+        let emboss_world = execute_tool_call(
+            "mesh_create_surface_relief",
+            &json!({
+                "name": "EmbossWorld",
+                "kind": "emboss",
+                "target_node_id": target_id,
+                "height": 0.08,
+                "points_3d": [[25.6, 0.6, -19.4], [26.0, 0.6, -19.4], [26.4, 0.6, -19.4]]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("emboss with world-space points_3d");
+        let world_id = tessel_core::NodeId(emboss_world["node_id"].as_u64().unwrap());
+
+        let emboss_local = execute_tool_call(
+            "mesh_create_surface_relief",
+            &json!({
+                "name": "EmbossLocal",
+                "kind": "emboss",
+                "target_node_id": target_id,
+                "height": 0.08,
+                "points_3d": [[-0.4, 0.6, 0.6], [0.0, 0.6, 0.6], [0.4, 0.6, 0.6]]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("emboss with local-space points_3d");
+        let local_id = tessel_core::NodeId(emboss_local["node_id"].as_u64().unwrap());
+
+        for nid in [world_id, local_id] {
+            let pos = scene.nodes[&nid].transform.translation;
+            assert!(
+                (pos - glam::Vec3::new(26.0, 0.0, -20.0)).length() < 1e-4,
+                "spawned emboss node must inherit target world position, got {pos:?}"
+            );
+            let m = &scene.lowpoly_meshes[&nid];
+            let (lo, hi) = m.bounds();
+            assert!((lo.x - (-0.6)).abs() < 1e-5, "lo.x={}", lo.x);
+            assert!((hi.x - 0.6).abs() < 1e-5, "hi.x={}", hi.x);
+            assert!(lo.y.abs() < 1e-5, "lo.y={}", lo.y);
+            assert!((hi.y - 1.2).abs() < 1e-5, "hi.y={}", hi.y);
+            assert!((lo.z - (-0.6)).abs() < 1e-5, "lo.z={}", lo.z);
+            assert!(
+                (hi.z - 0.68).abs() < 5e-3,
+                "expected localized +Z emboss peak ~0.68, got {}",
+                hi.z
+            );
+            let rep = tessel_core::validate_mesh_topology(m);
+            assert!(
+                rep.is_clean,
+                "embossed node must pass topology check: {rep:?}"
+            );
+        }
+
+        // Single undo removes the second embossed node cleanly.
+        history.undo(&mut scene).expect("undo emboss");
+        assert!(!scene.nodes.contains_key(&local_id));
+
+        // 2. mesh_sdf_cutout(cutout_kind="thin_slit") enforces Nyquist cell_size <= slit_width / 2.
+        let slit = execute_tool_call(
+            "mesh_sdf_cutout",
+            &json!({
+                "cutout_kind": "thin_slit",
+                "face_axis": "+z",
+                "host_half_extents": [1.0, 1.0, 0.5],
+                "slit_width": 0.03,
+                "depth": 0.3,
+                "resolution": 24
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("thin_slit cutout");
+        assert!(
+            slit["local_cell_size"].as_f64().unwrap() <= 0.015 + 1e-6,
+            "thin_slit local_cell_size violated Nyquist: {slit}"
+        );
+        assert_eq!(slit["is_watertight"], json!(true));
+        let slit_id = tessel_core::NodeId(slit["node_id"].as_u64().unwrap());
+        assert!(tessel_core::validate_mesh_topology(&scene.lowpoly_meshes[&slit_id]).is_clean);
+
+        // 3. mesh_sdf_cutout(cutout_kind="organic") noise & swept-spline modes are watertight & clean.
+        let organic_noise = execute_tool_call(
+            "mesh_sdf_cutout",
+            &json!({
+                "cutout_kind": "organic",
+                "host_half_extents": [1.0, 1.0, 0.5],
+                "radius": 0.45,
+                "noise_amplitude": 0.12,
+                "noise_frequency": 3.0,
+                "octaves": 3,
+                "smooth_k": 0.06,
+                "resolution": 20,
+                "seed": 42
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("organic noise cutout");
+        assert_eq!(organic_noise["is_watertight"], json!(true));
+        let org_id = tessel_core::NodeId(organic_noise["node_id"].as_u64().unwrap());
+        let org_rep = tessel_core::validate_mesh_topology(&scene.lowpoly_meshes[&org_id]);
+        assert!(
+            org_rep.is_clean,
+            "organic noise cutout must be clean: {org_rep:?}"
+        );
+
+        let organic_spline = execute_tool_call(
+            "mesh_sdf_cutout",
+            &json!({
+                "cutout_kind": "organic",
+                "host_half_extents": [1.0, 1.0, 0.5],
+                "curve_points": [[-0.5, -0.1, 0.48], [0.0, 0.2, 0.45], [0.5, -0.1, 0.48]],
+                "radii": [0.22, 0.28, 0.20],
+                "noise_amplitude": 0.0,
+                "smooth_k": 0.05,
+                "resolution": 20
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("organic spline cutout");
+        assert_eq!(organic_spline["is_watertight"], json!(true));
+        let sp_id = tessel_core::NodeId(organic_spline["node_id"].as_u64().unwrap());
+        let sp_rep = tessel_core::validate_mesh_topology(&scene.lowpoly_meshes[&sp_id]);
+        assert!(
+            sp_rep.is_clean,
+            "organic spline cutout must be clean: {sp_rep:?}"
+        );
+
+        // 4a. mesh_create_blade(grind="hollow", tip="tanto") has 0 slivers and bounded texel density.
+        let blade = execute_tool_call(
+            "mesh_create_blade",
+            &json!({
+                "grind": "hollow",
+                "tip": "tanto",
+                "fuller": true,
+                "distal_taper_beta": 1.5,
+                "handle_superellipse_k": 3.5,
+                "length": 0.75,
+                "include_guard": true,
+                "include_handle": true
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create hollow tanto blade");
+        let blade_id = tessel_core::NodeId(blade["node_id"].as_u64().unwrap());
+        let blade_rep = tessel_core::validate_mesh_topology(&scene.lowpoly_meshes[&blade_id]);
+        assert!(blade_rep.is_clean, "blade must be clean: {blade_rep:?}");
+        assert_eq!(blade_rep.sliver_triangles, 0);
+        assert!(
+            blade_rep.texel_density_ratio < 5.0,
+            "blade texel_density_ratio must be bounded, got {}",
+            blade_rep.texel_density_ratio
+        );
+
+        // 4b. character_generate_gait_clip(speed_mps=0.0) reports stride_length_m: 0.0.
+        execute_tool_call(
+            "character_apply_biped_rig",
+            &json!({ "preset": "humanoid" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("apply biped rig");
+        let idle = execute_tool_call(
+            "character_generate_gait_clip",
+            &json!({
+                "species": "humanoid",
+                "speed_mps": 0.0,
+                "leg_length_m": 0.9,
+                "duration_secs": 1.0,
+                "fps": 12
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("generate idle gait clip");
+        assert_eq!(idle["gait_mode"], json!("idle"));
+        assert_eq!(idle["froude_number"], json!(0.0));
+        assert_eq!(idle["duty_factor"], json!(1.0));
+        assert_eq!(idle["stride_length_m"], json!(0.0));
+    }
 }

@@ -496,7 +496,12 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<PolyMesh, CoreError> 
         return Err(CoreError::OutOfBounds);
     }
 
-    let base_u_segs = params.length_segments as usize;
+    let is_double_edge = matches!(params.grind, BladeGrindKind::DoubleEdgeDagger);
+    let mut base_u_segs = params.length_segments as usize;
+    if !is_double_edge && params.length / (base_u_segs as f32) > params.spine_thickness * 70.0 {
+        base_u_segs = ((params.length / (params.spine_thickness * 60.0)).ceil() as usize)
+            .clamp(base_u_segs, 64);
+    }
     let v_segs = params.width_segments as usize;
 
     // Build longitudinal u-stations in `[0, 1)`, replacing coarse uniform stations inside
@@ -522,21 +527,20 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<PolyMesh, CoreError> 
             u_stops.sort_by(f32::total_cmp);
         }
     }
-    let u_segs = u_stops.len();
 
     // Build cross-section v-stations including the exact bevel grind-line `v_bevel` AND fuller
-    // groove bounds/center (snapping nearby uniform stations to avoid thin slivers, `IM-13`).
+    // groove bounds/center (snapping nearby uniform stations to avoid thin slivers, `IM-13`, `#24`).
     let mut v_stops: Vec<f32> = (0..=v_segs).map(|j| j as f32 / v_segs as f32).collect();
     let v_bevel = params.bevel_ratio.clamp(0.15, 0.98);
     let mut push_v_stop = |val: f32| {
         let clamped = val.clamp(0.03, 0.97);
         if let Some(nearest) = v_stops
             .iter_mut()
-            .filter(|&&mut v| v > 0.01 && v < 0.99 && (v - clamped).abs() <= 0.05)
+            .filter(|&&mut v| v > 0.01 && v < 0.99 && (v - clamped).abs() <= 0.065)
             .min_by(|a, b| ((**a - clamped).abs()).total_cmp(&((**b - clamped).abs())))
         {
             *nearest = clamped;
-        } else if v_stops.iter().all(|&v| (v - clamped).abs() > 0.02) {
+        } else if v_stops.iter().all(|&v| (v - clamped).abs() > 0.025) {
             v_stops.push(clamped);
         }
     };
@@ -557,6 +561,43 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<PolyMesh, CoreError> 
     v_stops.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
     let cols = v_stops.len();
 
+    // Prevent tip-fan slivers when extreme distal narrowing collapses `y_span` at the final station (`#24`).
+    let min_dv = v_stops
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .fold(1.0_f32, f32::min)
+        .max(1e-3);
+    while u_stops.len() > 4 {
+        let u_last = u_stops[u_stops.len() - 1];
+        let (ye, ys, _) = eval_blade_profile_u(params, u_last);
+        let tip_dx = (1.0 - u_last) * params.length;
+        if (ys - ye) * min_dv < tip_dx / 85.0 {
+            u_stops.pop();
+        } else {
+            break;
+        }
+    }
+    let u_segs = u_stops.len();
+
+    // For single-edge blades with strong distal taper (e.g. long hollow Tanto with beta=1.5),
+    // smoothly merge the flat spine into a sharp tip ridge (`kissaki` / swedge) once spine width
+    // falls below `local_dx / 75.0`, eliminating sub-millimeter spine-strip sliver triangles (`#24`).
+    let mut spine_merged = vec![is_double_edge; u_segs];
+    if !is_double_edge {
+        let mut merged = false;
+        for i in 1..u_segs {
+            let u_i = u_stops[i];
+            let u_prev = u_stops[i - 1];
+            let u_next = u_stops.get(i + 1).copied().unwrap_or(1.0);
+            let local_dx = (u_next - u_i).max(u_i - u_prev) * params.length;
+            let (_, _, t_u) = eval_blade_profile_u(params, u_i);
+            if t_u < local_dx / 75.0 {
+                merged = true;
+            }
+            spine_merged[i] = merged;
+        }
+    }
+
     let est_blade_tris = u_segs * cols * 4 + cols * 4;
     let est_extra = (if params.include_guard { 120 } else { 0 })
         + (if params.include_handle { 320 } else { 0 });
@@ -571,8 +612,6 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<PolyMesh, CoreError> 
     let mut crease_edges: Vec<(usize, usize)> = Vec::new();
 
     // Stations 0..u_segs have full cross-sections; final station u = 1.0 converges cleanly to 1 sharp tip vertex!
-    let is_double_edge = matches!(params.grind, BladeGrindKind::DoubleEdgeDagger);
-
     struct Station {
         edge: usize,
         pos: Vec<usize>, // len = cols - 1 (indices for v_stops[1..cols])
@@ -580,7 +619,7 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<PolyMesh, CoreError> 
     }
 
     let mut stations: Vec<Station> = Vec::with_capacity(u_segs);
-    for &u in &u_stops {
+    for (s_idx, &u) in u_stops.iter().enumerate() {
         let x = u * params.length;
         let (y_edge, y_spine, _) = eval_blade_profile_u(params, u);
 
@@ -592,7 +631,7 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<PolyMesh, CoreError> 
         for (k, &v) in v_stops.iter().enumerate().skip(1) {
             let y = lerp_f32(y_edge, y_spine, v);
             let z = eval_blade_half_thickness(params, u, v);
-            if k == cols - 1 && is_double_edge {
+            if k == cols - 1 && spine_merged[s_idx] {
                 let top_idx = vertices.len();
                 vertices.push(Vec3::new(x, y_spine, 0.0));
                 pos.push(top_idx);
@@ -672,17 +711,22 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<PolyMesh, CoreError> 
             }
         }
 
-        // Spine flat strip (+Y) for single-edge blades.
-        if !is_double_edge {
-            let sp_a_pos = a.pos[cols - 2];
-            let sp_a_neg = a.neg[cols - 2];
-            let sp_b_pos = b.pos[cols - 2];
-            let sp_b_neg = b.neg[cols - 2];
+        // Spine flat strip (+Y) for single-edge blades, closing cleanly via a watertight
+        // swedge triangle when transitioning into a sharp tip ridge (`#24`).
+        let sp_a_pos = a.pos[cols - 2];
+        let sp_a_neg = a.neg[cols - 2];
+        let sp_b_pos = b.pos[cols - 2];
+        let sp_b_neg = b.neg[cols - 2];
+        if !spine_merged[i] && !spine_merged[i + 1] {
             push_oriented(
                 &mut faces,
                 vec![sp_a_pos, sp_b_pos, sp_b_neg, sp_a_neg],
                 Vec3::Y,
             );
+        } else if !spine_merged[i] && spine_merged[i + 1] {
+            push_oriented(&mut faces, vec![sp_a_pos, sp_b_pos, sp_a_neg], Vec3::Y);
+        } else {
+            crease_edges.push((sp_a_pos.min(sp_b_pos), sp_a_pos.max(sp_b_pos)));
         }
     }
 
@@ -698,12 +742,15 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<PolyMesh, CoreError> 
         let n1 = last.neg[c];
         push_oriented(&mut faces, vec![n0, n1, tip_idx], Vec3::NEG_Z);
     }
-    if !is_double_edge {
+    if !spine_merged[u_segs - 1] {
         push_oriented(
             &mut faces,
             vec![last.pos[cols - 2], tip_idx, last.neg[cols - 2]],
             Vec3::Y,
         );
+    } else {
+        let sp_last = last.pos[cols - 2];
+        crease_edges.push((sp_last.min(tip_idx), sp_last.max(tip_idx)));
     }
 
     // Close ricasso / base cap at u = 0 (-X) so the blade itself is 100% watertight.
@@ -715,7 +762,7 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<PolyMesh, CoreError> 
                 vec![first.edge, first.pos[0], first.neg[0]],
                 Vec3::NEG_X,
             );
-        } else if c == cols - 2 && is_double_edge {
+        } else if c == cols - 2 && spine_merged[0] {
             push_oriented(
                 &mut faces,
                 vec![first.pos[c - 1], first.pos[c], first.neg[c - 1]],
@@ -774,8 +821,9 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<PolyMesh, CoreError> 
         mesh.triangle_count(),
         params.max_triangles,
     )?;
+    crate::mesh::ops::surface_nets::optimize_quad_diagonals(&mut mesh);
     // Assign consistently positive-winding, aspect-preserving chart UVs across blade, fuller,
-    // serration, guard, and handle so UV diagnostics report 0 flipped faces and uniform density (`#18`).
+    // serration, guard, and handle so UV diagnostics report 0 flipped faces and uniform density (`#18`, `#24`).
     crate::mesh::assign_chart_tangent_uvs(&mut mesh, 25.0, 0.004);
     mesh.mark_dirty();
     Ok(mesh)

@@ -1,14 +1,18 @@
 //! Raised surface relief, branching veins (Murray's Law), surface-crawling roots/vines,
 //! weld seams, rivets, slope-filtered moss/bark lumps, and height emboss (`M2` / `§2.1`).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::mesh::{check_generated_triangle_limit, Face, MeshBvh, PolyMesh};
+use crate::mesh::{
+    check_generated_triangle_limit, resolve_polyguard_hard_limit, Face, MeshBvh, PolyMesh,
+};
 use crate::palette::PaletteIndex;
 
-use super::nano::{ensure_finite_f32, ensure_finite_vec3, MATH_EPSILON};
+use super::nano::{ensure_finite_f32, ensure_finite_vec3, smoothstep, MATH_EPSILON};
 use super::procedural::{simplex_noise_3d, SeededRng};
 use super::sdf_cutout::{sdf_smooth_union, sdf_spline_swept_variable_radius};
 use super::spatial2d::{poisson_disk_2d, Aabb2};
@@ -852,6 +856,553 @@ where
             *v += n * (max_height * m);
         }
     }
+    out.proxy_normals.clear();
+    out.mark_dirty();
+    Ok(out)
+}
+
+#[inline]
+fn canonical_edge_key(a: usize, b: usize) -> (usize, usize) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+/// Evaluates closest point, interpolated surface normal, and Euclidean distance from `query` to a
+/// projected surface curve `samples` (`(position, outward_normal)`).
+fn closest_sample_on_projected_curve(query: Vec3, samples: &[(Vec3, Vec3)]) -> (Vec3, Vec3, f32) {
+    if samples.len() == 1 {
+        let (p, n) = samples[0];
+        return (p, n, query.distance(p));
+    }
+    let mut best_d_sq = f32::INFINITY;
+    let mut best_cp = samples[0].0;
+    let mut best_n = samples[0].1;
+    for seg in samples.windows(2) {
+        let (a, na) = seg[0];
+        let (b, nb) = seg[1];
+        let ab = b - a;
+        let len_sq = ab.length_squared();
+        let t = if len_sq > 1e-12 {
+            ((query - a).dot(ab) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let cp = a + ab * t;
+        let d_sq = (query - cp).length_squared();
+        if d_sq < best_d_sq {
+            best_d_sq = d_sq;
+            best_cp = cp;
+            let blended = na.lerp(nb, t).normalize_or_zero();
+            best_n = if blended.length_squared() > MATH_EPSILON {
+                blended
+            } else {
+                na
+            };
+        }
+    }
+    (best_cp, best_n, best_d_sq.sqrt())
+}
+
+/// Returns `true` when `face` lies within `influence_radius` of `projected_curve` and faces the
+/// same hemisphere as the curve's host surface normal.
+fn face_intersects_emboss_curve(
+    vertices: &[Vec3],
+    face: &Face,
+    projected_curve: &[(Vec3, Vec3)],
+    influence_radius: f32,
+) -> bool {
+    let len = face.vertices.len();
+    if len < 3 {
+        return false;
+    }
+    let Some(&p0) = vertices.get(face.vertices[0]) else {
+        return false;
+    };
+    let mut f_min = p0;
+    let mut f_max = p0;
+    for &vi in &face.vertices[1..] {
+        if let Some(&p) = vertices.get(vi) {
+            f_min = f_min.min(p);
+            f_max = f_max.max(p);
+        }
+    }
+    let pad = Vec3::splat(influence_radius);
+    let box_min = f_min - pad;
+    let box_max = f_max + pad;
+    let r_sq = influence_radius * influence_radius;
+
+    for &(cp, cn) in projected_curve {
+        if cp.x < box_min.x
+            || cp.x > box_max.x
+            || cp.y < box_min.y
+            || cp.y > box_max.y
+            || cp.z < box_min.z
+            || cp.z > box_max.z
+        {
+            continue;
+        }
+        for fan in 1..(len - 1) {
+            let (Some(&p1), Some(&p2)) = (
+                vertices.get(face.vertices[fan]),
+                vertices.get(face.vertices[fan + 1]),
+            ) else {
+                continue;
+            };
+            let cross = (p1 - p0).cross(p2 - p0);
+            if cross.length_squared() <= 1e-12 {
+                continue;
+            }
+            if cross.normalize().dot(cn) < 0.2 {
+                continue;
+            }
+            let closest = closest_point_on_triangle(cp, p0, p1, p2);
+            if (closest - cp).length_squared() <= r_sq {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Splits `face` conformingly along all edges present in `edge_midpoints`, inserting zero
+/// T-junctions while linearly interpolating face-varying UVs and maximizing triangle quality.
+fn split_face_conformingly(
+    face: &Face,
+    edge_midpoints: &BTreeMap<(usize, usize), usize>,
+    vertices: &mut Vec<Vec3>,
+    out_faces: &mut Vec<Face>,
+) {
+    let n = face.vertices.len();
+    if n < 3 {
+        return;
+    }
+    let mut mids: Vec<Option<usize>> = Vec::with_capacity(n);
+    let mut split_count = 0usize;
+    for i in 0..n {
+        let a = face.vertices[i];
+        let b = face.vertices[(i + 1) % n];
+        let mid = edge_midpoints.get(&canonical_edge_key(a, b)).copied();
+        if mid.is_some() {
+            split_count += 1;
+        }
+        mids.push(mid);
+    }
+    if split_count == 0 {
+        out_faces.push(face.clone());
+        return;
+    }
+
+    let has_uvs = face.uvs.len() == n;
+    let mat = face.material;
+    let uv_at = |idx: usize| -> [f32; 2] {
+        if has_uvs {
+            face.uvs[idx]
+        } else {
+            [0.0, 0.0]
+        }
+    };
+    let uv_mid = |idx: usize| -> [f32; 2] {
+        let ua = uv_at(idx);
+        let ub = uv_at((idx + 1) % n);
+        [0.5 * (ua[0] + ub[0]), 0.5 * (ua[1] + ub[1])]
+    };
+    let push_poly = |out: &mut Vec<Face>, vs: Vec<usize>, uvs: Vec<[f32; 2]>| {
+        if has_uvs {
+            out.push(Face::with_uvs(vs, mat, uvs));
+        } else {
+            out.push(Face::new(vs, mat));
+        }
+    };
+
+    if n == 3 {
+        let vs = [face.vertices[0], face.vertices[1], face.vertices[2]];
+        let us = [uv_at(0), uv_at(1), uv_at(2)];
+        match split_count {
+            3 => {
+                if let (Some(m0), Some(m1), Some(m2)) = (mids[0], mids[1], mids[2]) {
+                    let um0 = uv_mid(0);
+                    let um1 = uv_mid(1);
+                    let um2 = uv_mid(2);
+                    push_poly(out_faces, vec![vs[0], m0, m2], vec![us[0], um0, um2]);
+                    push_poly(out_faces, vec![m0, vs[1], m1], vec![um0, us[1], um1]);
+                    push_poly(out_faces, vec![m2, m1, vs[2]], vec![um2, um1, us[2]]);
+                    push_poly(out_faces, vec![m0, m1, m2], vec![um0, um1, um2]);
+                    return;
+                }
+            }
+            1 => {
+                if let Some(s) = mids.iter().position(Option::is_some) {
+                    if let Some(m) = mids[s] {
+                        let i0 = s;
+                        let i1 = (s + 1) % 3;
+                        let i2 = (s + 2) % 3;
+                        let um = uv_mid(s);
+                        push_poly(out_faces, vec![vs[i0], m, vs[i2]], vec![us[i0], um, us[i2]]);
+                        push_poly(out_faces, vec![m, vs[i1], vs[i2]], vec![um, us[i1], us[i2]]);
+                        return;
+                    }
+                }
+            }
+            2 => {
+                if let Some(unsplit) = mids.iter().position(Option::is_none) {
+                    // Unsplit edge is (unsplit -> (unsplit+1)%3). Rotate so r0 = (unsplit+1)%3,
+                    // r1 = (unsplit+2)%3, r2 = unsplit; split edges are (r0, r1) and (r1, r2).
+                    let r0 = (unsplit + 1) % 3;
+                    let r1 = (unsplit + 2) % 3;
+                    let r2 = unsplit;
+                    if let (Some(m0), Some(m1)) = (mids[r0], mids[r1]) {
+                        let um0 = uv_mid(r0);
+                        let um1 = uv_mid(r1);
+                        push_poly(out_faces, vec![m0, vs[r1], m1], vec![um0, us[r1], um1]);
+                        let qa = crate::mesh::ops::surface_nets::tri_quality(
+                            vertices[vs[r0]],
+                            vertices[m0],
+                            vertices[m1],
+                        )
+                        .min(crate::mesh::ops::surface_nets::tri_quality(
+                            vertices[vs[r0]],
+                            vertices[m1],
+                            vertices[vs[r2]],
+                        ));
+                        let qb = crate::mesh::ops::surface_nets::tri_quality(
+                            vertices[vs[r0]],
+                            vertices[m0],
+                            vertices[vs[r2]],
+                        )
+                        .min(crate::mesh::ops::surface_nets::tri_quality(
+                            vertices[m0],
+                            vertices[m1],
+                            vertices[vs[r2]],
+                        ));
+                        if qa >= qb {
+                            push_poly(out_faces, vec![vs[r0], m0, m1], vec![us[r0], um0, um1]);
+                            push_poly(
+                                out_faces,
+                                vec![vs[r0], m1, vs[r2]],
+                                vec![us[r0], um1, us[r2]],
+                            );
+                        } else {
+                            push_poly(
+                                out_faces,
+                                vec![vs[r0], m0, vs[r2]],
+                                vec![us[r0], um0, us[r2]],
+                            );
+                            push_poly(out_faces, vec![m0, m1, vs[r2]], vec![um0, um1, us[r2]]);
+                        }
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if n == 4 {
+        let vs = [
+            face.vertices[0],
+            face.vertices[1],
+            face.vertices[2],
+            face.vertices[3],
+        ];
+        let us = [uv_at(0), uv_at(1), uv_at(2), uv_at(3)];
+        if let (Some(m0), Some(m1), Some(m2), Some(m3)) = (mids[0], mids[1], mids[2], mids[3]) {
+            let center_p =
+                (vertices[vs[0]] + vertices[vs[1]] + vertices[vs[2]] + vertices[vs[3]]) * 0.25;
+            let center_id = vertices.len();
+            vertices.push(center_p);
+            let center_uv = [
+                0.25 * (us[0][0] + us[1][0] + us[2][0] + us[3][0]),
+                0.25 * (us[0][1] + us[1][1] + us[2][1] + us[3][1]),
+            ];
+            let (um0, um1, um2, um3) = (uv_mid(0), uv_mid(1), uv_mid(2), uv_mid(3));
+            push_poly(
+                out_faces,
+                vec![vs[0], m0, center_id, m3],
+                vec![us[0], um0, center_uv, um3],
+            );
+            push_poly(
+                out_faces,
+                vec![m0, vs[1], m1, center_id],
+                vec![um0, us[1], um1, center_uv],
+            );
+            push_poly(
+                out_faces,
+                vec![center_id, m1, vs[2], m2],
+                vec![center_uv, um1, us[2], um2],
+            );
+            push_poly(
+                out_faces,
+                vec![m3, center_id, m2, vs[3]],
+                vec![um3, center_uv, um2, us[3]],
+            );
+            return;
+        }
+        if let (Some(m0), None, Some(m2), None) = (mids[0], mids[1], mids[2], mids[3]) {
+            let (um0, um2) = (uv_mid(0), uv_mid(2));
+            push_poly(
+                out_faces,
+                vec![vs[0], m0, m2, vs[3]],
+                vec![us[0], um0, um2, us[3]],
+            );
+            push_poly(
+                out_faces,
+                vec![m0, vs[1], vs[2], m2],
+                vec![um0, us[1], us[2], um2],
+            );
+            return;
+        }
+        if let (None, Some(m1), None, Some(m3)) = (mids[0], mids[1], mids[2], mids[3]) {
+            let (um1, um3) = (uv_mid(1), uv_mid(3));
+            push_poly(
+                out_faces,
+                vec![vs[0], vs[1], m1, m3],
+                vec![us[0], us[1], um1, um3],
+            );
+            push_poly(
+                out_faces,
+                vec![m3, m1, vs[2], vs[3]],
+                vec![um3, um1, us[2], us[3]],
+            );
+            return;
+        }
+    }
+
+    // General conforming fan for partially split quads or n-gons.
+    let mut loop_v: Vec<usize> = Vec::with_capacity(n + split_count);
+    let mut loop_uv: Vec<[f32; 2]> = Vec::with_capacity(n + split_count);
+    for i in 0..n {
+        loop_v.push(face.vertices[i]);
+        loop_uv.push(uv_at(i));
+        if let Some(m) = mids[i] {
+            loop_v.push(m);
+            loop_uv.push(uv_mid(i));
+        }
+    }
+
+    let mut orig_n = Vec3::ZERO;
+    let p0 = vertices[face.vertices[0]];
+    for fan in 1..(n - 1) {
+        let p1 = vertices[face.vertices[fan]];
+        let p2 = vertices[face.vertices[fan + 1]];
+        orig_n += (p1 - p0).cross(p2 - p0);
+    }
+    let orig_n = orig_n.normalize_or_zero();
+
+    let mlen = loop_v.len();
+    let mut best_hub: Option<usize> = None;
+    let mut best_min_q = 0.0f32;
+    if orig_n.length_squared() > 0.25 {
+        for hub in 0..mlen {
+            let ph = vertices[loop_v[hub]];
+            let mut min_q = f32::INFINITY;
+            let mut valid = true;
+            for step in 1..(mlen - 1) {
+                let ia = loop_v[(hub + step) % mlen];
+                let ib = loop_v[(hub + step + 1) % mlen];
+                let pa = vertices[ia];
+                let pb = vertices[ib];
+                let cross = (pa - ph).cross(pb - ph);
+                if cross.length_squared() <= 1e-12 || cross.dot(orig_n) <= 0.0 {
+                    valid = false;
+                    break;
+                }
+                min_q = min_q.min(crate::mesh::ops::surface_nets::tri_quality(ph, pa, pb));
+            }
+            if valid && min_q > best_min_q {
+                best_min_q = min_q;
+                best_hub = Some(hub);
+            }
+        }
+    }
+
+    if let Some(hub) = best_hub.filter(|_| best_min_q >= 1.5e-3) {
+        for step in 1..(mlen - 1) {
+            let ia = (hub + step) % mlen;
+            let ib = (hub + step + 1) % mlen;
+            push_poly(
+                out_faces,
+                vec![loop_v[hub], loop_v[ia], loop_v[ib]],
+                vec![loop_uv[hub], loop_uv[ia], loop_uv[ib]],
+            );
+        }
+        return;
+    }
+
+    let mut center_p = Vec3::ZERO;
+    let mut center_uv = [0.0f32; 2];
+    for i in 0..n {
+        center_p += vertices[face.vertices[i]];
+        let u = uv_at(i);
+        center_uv[0] += u[0];
+        center_uv[1] += u[1];
+    }
+    let inv_n = 1.0 / (n as f32);
+    center_p *= inv_n;
+    center_uv[0] *= inv_n;
+    center_uv[1] *= inv_n;
+    let center_id = vertices.len();
+    vertices.push(center_p);
+    for i in 0..mlen {
+        let j = (i + 1) % mlen;
+        push_poly(
+            out_faces,
+            vec![loop_v[i], loop_v[j], center_id],
+            vec![loop_uv[i], loop_uv[j], center_uv],
+        );
+    }
+}
+
+/// Applies localized raised/recessed height emboss along a 3D curve `curve_points` (in mesh-local
+/// space) projected onto `mesh`, displacing vertices within `radius` using a smooth cosine ridge
+/// profile while leaving untouched regions and opposite faces completely unaltered (`#24`).
+///
+/// When coarse faces intersecting the curve cannot resolve `radius` (e.g. a single large flat quad
+/// on a beveled cube), performs bounded watertight conforming edge-midpoint subdivision locally
+/// around the curve before applying displacement.
+pub fn apply_curve_emboss_to_mesh(
+    mesh: &PolyMesh,
+    curve_points: &[Vec3],
+    max_height: f32,
+    radius: f32,
+    max_triangles: Option<usize>,
+) -> Result<PolyMesh, CoreError> {
+    ensure_finite_f32(max_height)?;
+    ensure_finite_f32(radius)?;
+    if curve_points.is_empty() || radius <= MATH_EPSILON {
+        return Err(CoreError::OutOfBounds);
+    }
+    for &p in curve_points {
+        ensure_finite_vec3(p)?;
+    }
+    if mesh.vertices.is_empty() || mesh.faces.is_empty() {
+        return Ok(mesh.clone());
+    }
+
+    let (bmin, bmax) = mesh.bounds();
+    let max_span = (bmax - bmin).max_element().max(MATH_EPSILON);
+    let bvh = MeshBvh::from_mesh(mesh);
+
+    // Densely sample and project the curve onto the host surface to track both position and normal.
+    let sample_step = (radius * 0.35).max(max_span * 0.005).max(1e-3);
+    let mut projected: Vec<(Vec3, Vec3)> = Vec::new();
+    if curve_points.len() == 1 {
+        let hit = bvh
+            .closest_point(curve_points[0])
+            .unwrap_or((curve_points[0], Vec3::Z));
+        projected.push(hit);
+    } else {
+        for (seg_idx, seg) in curve_points.windows(2).enumerate() {
+            let a = seg[0];
+            let b = seg[1];
+            let seg_len = a.distance(b);
+            let steps = ((seg_len / sample_step).ceil() as usize).clamp(1, 64);
+            let start_k = if seg_idx == 0 { 0 } else { 1 };
+            for k in start_k..=steps {
+                let t = k as f32 / steps as f32;
+                let p = a.lerp(b, t);
+                let hit = bvh.closest_point(p).unwrap_or((p, Vec3::Z));
+                projected.push(hit);
+            }
+        }
+    }
+    if projected.is_empty() {
+        return Ok(mesh.clone());
+    }
+
+    let mut out = mesh.clone();
+    let hard_limit = resolve_polyguard_hard_limit(max_triangles);
+    let target_edge_len = (radius * 0.72).max(max_span * 0.015);
+    let influence_pad = (radius * 1.35).max(target_edge_len);
+
+    // Conforming local subdivision passes when coarse faces under the curve cannot resolve `radius`.
+    for _ in 0..4 {
+        let mut marked_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut flagged_faces = 0usize;
+        for face in &out.faces {
+            let flen = face.vertices.len();
+            if flen < 3 {
+                continue;
+            }
+            if !face_intersects_emboss_curve(&out.vertices, face, &projected, influence_pad) {
+                continue;
+            }
+            let mut max_edge = 0.0f32;
+            for i in 0..flen {
+                let a = face.vertices[i];
+                let b = face.vertices[(i + 1) % flen];
+                if let (Some(&pa), Some(&pb)) = (out.vertices.get(a), out.vertices.get(b)) {
+                    max_edge = max_edge.max(pa.distance(pb));
+                }
+            }
+            if max_edge <= target_edge_len {
+                continue;
+            }
+            flagged_faces += 1;
+            let min_split = (target_edge_len * 0.8).min(max_edge * 0.55);
+            for i in 0..flen {
+                let a = face.vertices[i];
+                let b = face.vertices[(i + 1) % flen];
+                if let (Some(&pa), Some(&pb)) = (out.vertices.get(a), out.vertices.get(b)) {
+                    if pa.distance(pb) >= min_split {
+                        marked_edges.insert(canonical_edge_key(a, b));
+                    }
+                }
+            }
+        }
+        if marked_edges.is_empty() {
+            break;
+        }
+        let est_next_tris = out.triangle_count() + flagged_faces * 8 + marked_edges.len() * 4;
+        if est_next_tris > hard_limit {
+            break;
+        }
+
+        let mut edge_midpoints: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        for &(a, b) in &marked_edges {
+            if let (Some(&pa), Some(&pb)) = (out.vertices.get(a), out.vertices.get(b)) {
+                let mid_id = out.vertices.len();
+                out.vertices.push((pa + pb) * 0.5);
+                edge_midpoints.insert((a, b), mid_id);
+            }
+        }
+        let old_faces = std::mem::take(&mut out.faces);
+        let mut new_faces = Vec::with_capacity(old_faces.len() + flagged_faces * 4);
+        for face in &old_faces {
+            split_face_conformingly(face, &edge_midpoints, &mut out.vertices, &mut new_faces);
+        }
+        out.faces = new_faces;
+    }
+
+    check_generated_triangle_limit("surface_relief_emboss", out.triangle_count(), max_triangles)?;
+
+    // Compute smooth area-weighted vertex normals before displacement.
+    let normals = crate::mesh::ops::compute_smooth_vertex_normals(&out);
+    let sign = if max_height < 0.0 { -1.0 } else { 1.0 };
+    let mag = max_height.abs();
+
+    for (vi, v) in out.vertices.iter_mut().enumerate() {
+        let n = normals[vi];
+        if n.length_squared() <= MATH_EPSILON {
+            continue;
+        }
+        let (_, cn, dist) = closest_sample_on_projected_curve(*v, &projected);
+        if dist >= radius {
+            continue;
+        }
+        let facing = smoothstep(0.05, 0.35, n.dot(cn));
+        if facing <= MATH_EPSILON {
+            continue;
+        }
+        let r_norm = (dist / radius).clamp(0.0, 1.0);
+        let delta_h = eval_vein_profile(r_norm, mag, VeinProfileKind::Cosine) * facing;
+        if delta_h > MATH_EPSILON {
+            *v += n * (sign * delta_h);
+        }
+    }
+
     out.proxy_normals.clear();
     out.mark_dirty();
     Ok(out)

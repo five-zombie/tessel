@@ -1531,7 +1531,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "target_node_name": { "type": "string", "description": "Exact name or unique glob of host mesh" },
                     "start_point": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "points_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "minItems": 2, "description": "3D seam path for 'weld_seam'" },
+                    "points_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "minItems": 2, "description": "3D seam path for 'weld_seam' or localized curve path (world or target-local coordinates) for 'emboss'" },
                     "surface_normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "base_radius": { "type": "number", "minimum": 0.001 },
                     "taper_exponent": { "type": "number", "minimum": 0.05 },

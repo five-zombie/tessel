@@ -151,12 +151,13 @@ pub use surface_deform::{
     MAX_SUPERELLIPSE_K, MAX_SURFACE_DEFORM_SUBDIVISIONS, MIN_SUPERELLIPSE_K,
 };
 pub use surface_relief::{
-    apply_height_emboss_to_mesh, closest_point_on_mesh, crawl_surface_branches, eval_vein_profile,
-    evaluate_slope_lump_mask, generate_creeping_roots_mesh, generate_surface_veins_mesh,
-    generate_weld_seam_mesh, murrays_law_child_radii, ridged_vein_noise_3d,
-    scatter_surface_rivets_poisson, sdf_root_smooth_union, CreepingRootParams, SurfaceAttachment,
-    SurfaceCrawlPoint, SurfaceReliefBranch, SurfaceReliefResult, VeinProfileKind, WeldSeamParams,
-    MAX_CRAWL_STEPS, MAX_RELIEF_BRANCH_DEPTH,
+    apply_curve_emboss_to_mesh, apply_height_emboss_to_mesh, closest_point_on_mesh,
+    crawl_surface_branches, eval_vein_profile, evaluate_slope_lump_mask,
+    generate_creeping_roots_mesh, generate_surface_veins_mesh, generate_weld_seam_mesh,
+    murrays_law_child_radii, ridged_vein_noise_3d, scatter_surface_rivets_poisson,
+    sdf_root_smooth_union, CreepingRootParams, SurfaceAttachment, SurfaceCrawlPoint,
+    SurfaceReliefBranch, SurfaceReliefResult, VeinProfileKind, WeldSeamParams, MAX_CRAWL_STEPS,
+    MAX_RELIEF_BRANCH_DEPTH,
 };
 pub use terrain::{
     classify_height_band, TerrainBrushKind, TerrainGrid, TerrainHeightBand, TerrainHeightBands,

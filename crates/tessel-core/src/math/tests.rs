@@ -1843,8 +1843,11 @@ fn r2_im08_to_im15_m2_m3_math_regressions() {
     // Below depth (z=4.35, depth=0.65 > 0.50): positive (not carved).
     assert!(eval_sdf_cutout(Vec3::new(0.0, 0.0, 4.35), host_ext, &slit_cutout) > 0.10);
 
-    // Long thin slit hits MAX_SDF_LOCAL_AXIS_RES=48; local_cell_size must report actual spacing (> target).
-    let long_slit = generate_sdf_cutout_mesh(&SdfCutoutParams {
+    // IM-08 / #24: Long thin slit must never silently violate Nyquist `local_cell_size <= slit_width / 2`:
+    // under the default 65,536 triangle guard an 8 m × 0.04 m slit returns PolycountGuardExceeded,
+    // under a raised triangle cap it succeeds with exact Nyquist spacing & watertight manifold topology,
+    // and an ultra-fine slit exceeding MAX_SDF_LOCAL_CELLS fails fast before field allocation.
+    let long_slit_default_cap = generate_sdf_cutout_mesh(&SdfCutoutParams {
         host_center: Vec3::ZERO,
         host_half_extents: Vec3::splat(5.0),
         cutout: SdfCutoutKind::ThinSlit {
@@ -1856,12 +1859,56 @@ fn r2_im08_to_im15_m2_m3_math_regressions() {
         local_resolution: 24,
         material: PaletteIndex::DEFAULT_ACTIVE,
         max_triangles: None,
+    });
+    assert!(
+        matches!(
+            long_slit_default_cap,
+            Err(crate::error::CoreError::PolycountGuardExceeded { .. })
+        ),
+        "8m ThinSlit exceeding default triangle cap must error instead of silently violating Nyquist"
+    );
+
+    let long_slit = generate_sdf_cutout_mesh(&SdfCutoutParams {
+        host_center: Vec3::ZERO,
+        host_half_extents: Vec3::splat(5.0),
+        cutout: SdfCutoutKind::ThinSlit {
+            curve_points: vec![Vec3::new(-4.0, 0.0, 5.0), Vec3::new(4.0, 0.0, 5.0)],
+            slit_width: 0.04,
+            depth: 0.20,
+        },
+        smooth_k: 0.0,
+        local_resolution: 24,
+        material: PaletteIndex::DEFAULT_ACTIVE,
+        max_triangles: Some(120_000),
     })
     .unwrap();
     assert!(
-        long_slit.local_cell_size > 0.15,
-        "expected actual achieved spacing after MAX_SDF_LOCAL_AXIS_RES clamp, got {}",
+        long_slit.local_cell_size <= 0.02 + 1e-5,
+        "ThinSlit must enforce Nyquist local_cell_size <= slit_width/2 (0.02), got {}",
         long_slit.local_cell_size
+    );
+    assert_eq!(count_boundary_and_non_manifold(&long_slit.mesh), (0, 0));
+    assert!(validate_mesh_topology(&long_slit.mesh).is_clean);
+
+    let over_budget_slit = generate_sdf_cutout_mesh(&SdfCutoutParams {
+        host_center: Vec3::ZERO,
+        host_half_extents: Vec3::splat(5.0),
+        cutout: SdfCutoutKind::ThinSlit {
+            curve_points: vec![Vec3::new(-4.0, 0.0, 5.0), Vec3::new(4.0, 0.0, 5.0)],
+            slit_width: 0.004,
+            depth: 0.50,
+        },
+        smooth_k: 0.0,
+        local_resolution: 24,
+        material: PaletteIndex::DEFAULT_ACTIVE,
+        max_triangles: None,
+    });
+    assert!(
+        matches!(
+            over_budget_slit,
+            Err(crate::error::CoreError::PolycountGuardExceeded { .. })
+        ),
+        "ThinSlit exceeding safe grid budget must fail explicitly rather than silently violating Nyquist"
     );
 
     // IM-09: S-curve knife cut must be 100% watertight, manifold, and free of overlapping top-face wrap triangles.
@@ -3366,4 +3413,278 @@ fn d09_09_rejects_unsupported_proper_euler_orders() {
             "round-trip failed for {order:?}"
         );
     }
+}
+
+#[test]
+fn issue24_curve_emboss_localizes_displacement_on_single_face_watertight() {
+    let host = generate_beveled_cube_mesh(&BeveledCubeParams {
+        center: Vec3::new(0.0, 0.6, 0.0),
+        half_extents: Vec3::splat(0.6),
+        bevel_radius: 0.15,
+        profile_k: 4.0,
+        edge_segments: 6,
+        material: crate::palette::PaletteIndex::DEFAULT_ACTIVE,
+        max_triangles: None,
+    })
+    .unwrap();
+    let (pre_min, pre_max) = host.bounds();
+    assert!((pre_min - Vec3::new(-0.6, 0.0, -0.6)).length() < 1e-4);
+    assert!((pre_max - Vec3::new(0.6, 1.2, 0.6)).length() < 1e-4);
+
+    let curve = [
+        Vec3::new(-0.4, 0.6, 0.6),
+        Vec3::new(0.0, 0.6, 0.6),
+        Vec3::new(0.4, 0.6, 0.6),
+    ];
+    let embossed = apply_curve_emboss_to_mesh(&host, &curve, 0.08, 0.144, None).unwrap();
+    let (post_min, post_max) = embossed.bounds();
+
+    // Untouched 5 sides (-X, +X, -Y, +Y, -Z) must experience zero global inflation.
+    assert!(
+        (post_min.x - pre_min.x).abs() < 1e-5,
+        "min.x shifted: {post_min:?}"
+    );
+    assert!(
+        (post_max.x - pre_max.x).abs() < 1e-5,
+        "max.x shifted: {post_max:?}"
+    );
+    assert!(
+        (post_min.y - pre_min.y).abs() < 1e-5,
+        "min.y shifted: {post_min:?}"
+    );
+    assert!(
+        (post_max.y - pre_max.y).abs() < 1e-5,
+        "max.y shifted: {post_max:?}"
+    );
+    assert!(
+        (post_min.z - pre_min.z).abs() < 1e-5,
+        "min.z shifted: {post_min:?}"
+    );
+    // +Z ridge peak must rise by ~0.08 m localized along the curve.
+    assert!(
+        (post_max.z - (pre_max.z + 0.08)).abs() < 5e-3,
+        "expected +Z ridge peak ~0.68, got {}",
+        post_max.z
+    );
+    assert_eq!(
+        count_boundary_and_non_manifold(&embossed),
+        (0, 0),
+        "localized curve emboss must remain watertight and manifold"
+    );
+    let topo = crate::mesh::validate_mesh_topology(&embossed);
+    assert!(
+        topo.is_clean,
+        "localized curve emboss must pass topology validation: {topo:?}"
+    );
+}
+
+#[test]
+fn issue24_sdf_cutout_thin_slit_nyquist_and_organic_noise_and_spline_manifold() {
+    // 1. Exact #24 thin_slit reproduction: slit_width=0.03 => local_cell_size <= 0.015.
+    let slit = generate_sdf_cutout_mesh(&SdfCutoutParams {
+        host_center: Vec3::ZERO,
+        host_half_extents: Vec3::new(1.0, 1.0, 0.5),
+        cutout: SdfCutoutKind::ThinSlit {
+            curve_points: vec![Vec3::new(-0.4, 0.0, 0.5), Vec3::new(0.4, 0.0, 0.5)],
+            slit_width: 0.03,
+            depth: 0.3,
+        },
+        smooth_k: 0.0,
+        local_resolution: 24,
+        material: crate::palette::PaletteIndex::DEFAULT_ACTIVE,
+        max_triangles: None,
+    })
+    .unwrap();
+    assert!(
+        slit.local_cell_size <= 0.015 + 1e-6,
+        "thin_slit violated Nyquist invariant: local_cell_size={} > 0.015",
+        slit.local_cell_size
+    );
+    assert_eq!(count_boundary_and_non_manifold(&slit.mesh), (0, 0));
+    let slit_topo = crate::mesh::validate_mesh_topology(&slit.mesh);
+    assert!(
+        slit_topo.is_clean,
+        "thin_slit must be clean and manifold: {slit_topo:?}"
+    );
+
+    // 2. Exact #24 organic noise reproduction: watertight, 0 non-manifold edges, 0 slivers.
+    let organic_noise = generate_sdf_cutout_mesh(&SdfCutoutParams {
+        host_center: Vec3::ZERO,
+        host_half_extents: Vec3::new(1.0, 1.0, 0.5),
+        cutout: SdfCutoutKind::Organic {
+            base: Box::new(OrganicCutoutBase::Sphere {
+                center: Vec3::new(0.0, 0.0, 0.5),
+                radius: 0.45,
+            }),
+            noise_amplitude: 0.12,
+            noise_frequency: 3.0,
+            octaves: 3,
+            seed: 42,
+        },
+        smooth_k: 0.06,
+        local_resolution: 20,
+        material: crate::palette::PaletteIndex::DEFAULT_ACTIVE,
+        max_triangles: None,
+    })
+    .unwrap();
+    assert_eq!(
+        count_boundary_and_non_manifold(&organic_noise.mesh),
+        (0, 0),
+        "organic noise cutout must be watertight and manifold"
+    );
+    let org_topo = crate::mesh::validate_mesh_topology(&organic_noise.mesh);
+    assert_eq!(org_topo.non_manifold_edges, 0, "{org_topo:?}");
+    assert_eq!(org_topo.sliver_triangles, 0, "{org_topo:?}");
+    assert!(
+        org_topo.is_clean,
+        "organic noise cutout not clean: {org_topo:?}"
+    );
+
+    // 3. Cross-ref #25 organic swept-spline reproduction (curve_points + radii, with and without noise).
+    for (amp, seed) in [(0.0_f32, 42_u64), (0.08, 7), (0.10, 99)] {
+        let organic_spline = generate_sdf_cutout_mesh(&SdfCutoutParams {
+            host_center: Vec3::ZERO,
+            host_half_extents: Vec3::new(1.0, 1.0, 0.5),
+            cutout: SdfCutoutKind::Organic {
+                base: Box::new(OrganicCutoutBase::SplineSwept {
+                    points: vec![
+                        Vec3::new(-0.55, -0.15, 0.48),
+                        Vec3::new(0.0, 0.20, 0.45),
+                        Vec3::new(0.55, -0.10, 0.48),
+                    ],
+                    radii: vec![0.22, 0.30, 0.18],
+                }),
+                noise_amplitude: amp,
+                noise_frequency: 3.0,
+                octaves: 3,
+                seed,
+            },
+            smooth_k: 0.05,
+            local_resolution: 20,
+            material: crate::palette::PaletteIndex::DEFAULT_ACTIVE,
+            max_triangles: None,
+        })
+        .unwrap();
+        assert_eq!(
+            count_boundary_and_non_manifold(&organic_spline.mesh),
+            (0, 0),
+            "organic spline cutout (amp={amp}, seed={seed}) must be watertight and manifold"
+        );
+        let sp_topo = crate::mesh::validate_mesh_topology(&organic_spline.mesh);
+        assert_eq!(sp_topo.non_manifold_edges, 0, "amp={amp}: {sp_topo:?}");
+        assert_eq!(sp_topo.sliver_triangles, 0, "amp={amp}: {sp_topo:?}");
+        assert!(
+            sp_topo.is_clean,
+            "organic spline cutout (amp={amp}) must be clean: {sp_topo:?}"
+        );
+    }
+}
+
+#[test]
+fn issue24_blade_hollow_tanto_zero_slivers_and_idle_gait_zero_stride() {
+    // 1. Exact #24 blade reproduction: hollow + tanto + fuller + distal_taper_beta=1.5 + length=0.75.
+    let blade = generate_blade_mesh(&BladeParams {
+        length: 0.75,
+        distal_taper_beta: 1.5,
+        grind: BladeGrindKind::Hollow { power: 1.75 },
+        tip: BladeTipKind::Tanto,
+        fuller: Some(BladeFullerParams::default()),
+        include_guard: true,
+        include_handle: true,
+        handle_superellipse_k: 3.5,
+        ..BladeParams::default()
+    })
+    .unwrap();
+
+    assert_eq!(count_boundary_and_non_manifold(&blade), (0, 0));
+    let topo = crate::mesh::validate_mesh_topology(&blade);
+    assert_eq!(topo.non_manifold_edges, 0, "{topo:?}");
+    assert_eq!(topo.sliver_triangles, 0, "{topo:?}");
+    assert_eq!(topo.degenerate_normals, 0, "{topo:?}");
+    assert!(topo.is_clean, "hollow tanto blade must be clean: {topo:?}");
+    assert!(
+        topo.texel_density_ratio < 5.0,
+        "hollow tanto blade texel_density_ratio must be bounded (was 128.74x), got {}",
+        topo.texel_density_ratio
+    );
+    let uv = analyze_mesh_uv_texel_density(&blade, 512);
+    assert_eq!(uv.flipped_face_count, 0, "{uv:?}");
+    assert_eq!(uv.out_of_bounds_face_count, 0, "{uv:?}");
+
+    // Sweep all blade grind × tip combinations at long sword proportions (length=0.75, beta=1.5).
+    for grind in [
+        BladeGrindKind::Flat,
+        BladeGrindKind::Saber,
+        BladeGrindKind::Hollow { power: 1.75 },
+        BladeGrindKind::Convex { power: 0.6 },
+        BladeGrindKind::DoubleEdgeDagger,
+    ] {
+        for tip in [
+            BladeTipKind::DropPoint,
+            BladeTipKind::ClipPoint,
+            BladeTipKind::Tanto,
+            BladeTipKind::SpearDagger,
+        ] {
+            let m = generate_blade_mesh(&BladeParams {
+                length: 0.75,
+                distal_taper_beta: 1.5,
+                grind,
+                tip,
+                fuller: Some(BladeFullerParams::default()),
+                include_guard: true,
+                include_handle: true,
+                handle_superellipse_k: 3.5,
+                ..BladeParams::default()
+            })
+            .unwrap();
+            let rep = crate::mesh::validate_mesh_topology(&m);
+            assert!(
+                rep.is_clean,
+                "blade grind={grind:?} tip={tip:?} must be clean: {rep:?}"
+            );
+            assert_eq!(
+                count_boundary_and_non_manifold(&m),
+                (0, 0),
+                "blade grind={grind:?} tip={tip:?} must be watertight"
+            );
+        }
+    }
+
+    // 2. Exact #24 idle gait telemetry: speed_mps=0.0 => stride_length_m == 0.0 across all species.
+    for species in [
+        AnatomySpecies::Humanoid,
+        AnatomySpecies::Quadruped,
+        AnatomySpecies::Avian,
+    ] {
+        assert_eq!(rational_stride_length_m(species, GaitMode::Idle, 0.9), 0.0);
+        let frame = evaluate_gait_frame(
+            species,
+            0.0,
+            0.9,
+            0.0,
+            None,
+            crate::scene::DEFAULT_GRAVITY_MPS2,
+        );
+        assert_eq!(frame.mode, GaitMode::Idle);
+        assert_eq!(frame.froude_number, 0.0);
+        assert_eq!(frame.duty_factor, 1.0);
+        assert_eq!(frame.stride_length_m, 0.0);
+    }
+
+    let rig = crate::character::CharacterRig::humanoid_template();
+    let (clip, summary) = bake_rational_gait_clip(
+        &rig,
+        AnatomySpecies::Humanoid,
+        0.0,
+        0.9,
+        1.0,
+        12,
+        "IdleTest",
+    )
+    .unwrap();
+    assert_eq!(summary.mode, GaitMode::Idle);
+    assert_eq!(summary.froude_number, 0.0);
+    assert_eq!(summary.duty_factor, 1.0);
+    assert_eq!(summary.stride_length_m, 0.0);
+    assert!(!clip.channels.is_empty());
 }
