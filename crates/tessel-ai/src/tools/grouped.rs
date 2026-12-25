@@ -60,7 +60,7 @@ fn thin_grouped_tool(name: &str, summary: &str, action_desc: &str, require_actio
         "target_action".to_string(),
         json!({
             "type": "string",
-            "description": "Action for action='describe'"
+            "description": "Describe action"
         }),
     );
     props.insert(
@@ -68,21 +68,28 @@ fn thin_grouped_tool(name: &str, summary: &str, action_desc: &str, require_actio
         json!({
             "type": "array",
             "items": { "type": "string" },
-            "description": "Actions batch for action='describe'"
+            "description": "Describe actions"
+        }),
+    );
+    props.insert(
+        "compact".to_string(),
+        json!({
+            "type": "boolean",
+            "description": "Compact describe"
         }),
     );
     props.insert(
         "args".to_string(),
         json!({
             "type": "object",
-            "description": "Action args (merged with top-level)"
+            "description": "Action args"
         }),
     );
     props.insert(
         "args_json".to_string(),
         json!({
             "type": "string",
-            "description": "JSON action args"
+            "description": "JSON args"
         }),
     );
     if schema_registry::group_has_node_id(name) {
@@ -90,7 +97,7 @@ fn thin_grouped_tool(name: &str, summary: &str, action_desc: &str, require_actio
             "node_id".to_string(),
             json!({
                 "type": ["integer", "null"],
-                "description": "Target node ID (optional; see action schema)"
+                "description": "Target node ID"
             }),
         );
     }
@@ -104,9 +111,7 @@ fn thin_grouped_tool(name: &str, summary: &str, action_desc: &str, require_actio
         schema["required"] = json!(["action"]);
     }
 
-    let description = format!(
-        "{summary} Use action=\"describe\" (or tessel://tools/{name}/<action>) for schemas."
-    );
+    let description = format!("{summary} Use action=\"describe\" for schemas.");
 
     json!({
         "name": name,

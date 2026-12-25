@@ -54,9 +54,10 @@ pub use sequencer::{
 };
 pub use spatial::{
     check_scene_overlaps, compute_align_to_node_transform, compute_ground_node_transform,
-    compute_ground_node_transform_cached, compute_snap_to_surface_transform, is_ancestor_or_self,
-    is_node_effectively_visible, node_world_bounds_with_override, raycast_scene,
-    scene_visible_world_bounds, world_delta_to_local_translation, AlignSide, SceneOverlapPair,
+    compute_ground_node_transform_cached, compute_snap_to_surface_transform,
+    detect_coplanar_z_fighting_pair, is_ancestor_or_self, is_node_effectively_visible,
+    node_world_bounds_with_override, raycast_scene, scene_visible_world_bounds,
+    world_delta_to_local_translation, AlignSide, CoplanarZFightingHit, SceneOverlapPair,
     SceneRayHit, SceneRaycastCache,
 };
 pub use state::{

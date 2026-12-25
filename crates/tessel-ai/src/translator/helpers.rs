@@ -922,6 +922,82 @@ pub(super) fn match_node_ids_by_name_pattern(
     Ok(matched)
 }
 
+/// Extracts `(tool_or_name, arguments)` from a `scene_batch` `calls[i]` or `tessel_change` `targets[i]` entry.
+/// Supports both legacy/flat `{ "name": "...", "arguments": { ... } }` and grouped shorthand
+/// `{ "tool": "<group>", "action": "<action>", "arguments": { ... } }` (`ER2`, `#11`).
+pub(super) fn extract_batch_call_spec(
+    item: &Value,
+    index: usize,
+    container_field: &str,
+) -> Result<(String, Value), AiError> {
+    let name_opt = match item.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+        Some(_) => {
+            return Err(AiError::InvalidArguments(format!(
+                "{container_field}[{index}] 'name' must be a non-empty string"
+            )));
+        }
+    };
+    let tool_opt = match item.get("tool") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+        Some(_) => {
+            return Err(AiError::InvalidArguments(format!(
+                "{container_field}[{index}] 'tool' must be a non-empty string"
+            )));
+        }
+    };
+    let resolved_name = match (name_opt, tool_opt) {
+        (Some(n), Some(t)) if n != t => {
+            return Err(AiError::InvalidArguments(format!(
+                "{container_field}[{index}] has conflicting 'name' ('{n}') and 'tool' ('{t}')"
+            )));
+        }
+        (Some(n), _) => n.to_string(),
+        (None, Some(t)) => t.to_string(),
+        (None, None) => {
+            return Err(AiError::InvalidArguments(format!(
+                "{container_field}[{index}] missing 'name' (or grouped 'tool' + 'action')"
+            )));
+        }
+    };
+
+    let mut args_map = match item.get("arguments") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(_) => {
+            return Err(AiError::InvalidArguments(format!(
+                "{container_field}[{index}] 'arguments' must be a JSON object"
+            )));
+        }
+    };
+
+    if let Some(action_val) = item.get("action").filter(|v| !v.is_null()) {
+        let action_str = action_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AiError::InvalidArguments(format!(
+                    "{container_field}[{index}] 'action' must be a non-empty string"
+                ))
+            })?;
+        if let Some(existing) = args_map.get("action").and_then(Value::as_str) {
+            if existing.trim() != action_str {
+                return Err(AiError::InvalidArguments(format!(
+                    "{container_field}[{index}] has conflicting top-level 'action' ('{action_str}') and 'arguments.action' ('{}')",
+                    existing.trim()
+                )));
+            }
+        } else {
+            args_map.insert("action".to_string(), Value::String(action_str.to_string()));
+        }
+    }
+
+    Ok((resolved_name, Value::Object(args_map)))
+}
+
 /// Filters `ids` against an optional `exclude_pattern` (exact name or `*`/`?` glob),
 /// returning `(kept_ids, excluded_ids)` in deterministic input order.
 pub(super) fn filter_excluded_node_ids(

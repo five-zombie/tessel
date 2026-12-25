@@ -491,6 +491,17 @@ pub fn describe_action(
     action: &str,
     tier: Option<GroupTypeFile>,
 ) -> Result<Value, AiError> {
+    describe_action_with_options(group, action, tier, false)
+}
+
+/// Extended variant of [`describe_action`] supporting `compact: true` to return a concise
+/// signature and flat parameter type map instead of the full verbose JSON Schema (`ER2`, `#11`).
+pub fn describe_action_with_options(
+    group: &str,
+    action: &str,
+    tier: Option<GroupTypeFile>,
+    compact: bool,
+) -> Result<Value, AiError> {
     let rec = lookup_record(group, action)?;
     if let Some(t) = tier {
         if !is_action_allowed_for_tier(rec.group, rec.action, t) {
@@ -520,20 +531,54 @@ pub fn describe_action(
     };
     let allowed_tfs = allowed_type_files_for_action(rec.group, rec.action);
     let allowed_type_files: Vec<&'static str> = allowed_tfs.iter().map(|t| t.as_str()).collect();
-    let tier_limits = tier_limits_summary_for_action(rec.group, rec.action, &allowed_tfs, tier);
 
-    let mut out = json!({
-        "ok": true,
-        "group": rec.group,
-        "action": rec.action,
-        "legacy_name": rec.legacy_name,
-        "domain": domain,
-        "allowed_type_files": allowed_type_files,
-        "tier_limits": tier_limits,
-        "description": rec.description,
-        "required": required,
-        "parameters": parameters
-    });
+    let mut out = if compact {
+        let req_set: BTreeSet<&str> = required
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let mut params_map = Map::new();
+        if let Some(props) = parameters.get("properties").and_then(Value::as_object) {
+            for (k, spec) in props {
+                let mut tag = format_compact_type(spec);
+                if tag.is_empty() {
+                    tag = "any".to_string();
+                }
+                if req_set.contains(k.as_str()) {
+                    tag.push_str(" (required)");
+                }
+                params_map.insert(k.clone(), Value::String(tag));
+            }
+        }
+        let signature = compact_action_signature(rec.group, rec.action, tier)
+            .unwrap_or_else(|| format!("{}(action=\"{}\")", rec.group, rec.action));
+        json!({
+            "ok": true,
+            "compact": true,
+            "group": rec.group,
+            "action": rec.action,
+            "domain": domain,
+            "allowed_type_files": allowed_type_files,
+            "summary": first_sentence(&rec.description, 140),
+            "signature": signature,
+            "required": required,
+            "params": Value::Object(params_map),
+        })
+    } else {
+        let tier_limits = tier_limits_summary_for_action(rec.group, rec.action, &allowed_tfs, tier);
+        json!({
+            "ok": true,
+            "group": rec.group,
+            "action": rec.action,
+            "legacy_name": rec.legacy_name,
+            "domain": domain,
+            "allowed_type_files": allowed_type_files,
+            "tier_limits": tier_limits,
+            "description": rec.description,
+            "required": required,
+            "parameters": parameters
+        })
+    };
     if group == "voxel" && action == "sdf_cutout" {
         out["deprecated_alias"] = json!(true);
         out["canonical_router"] = json!("mesh_edit(action=\"sdf_cutout\")");
@@ -562,6 +607,16 @@ pub fn describe_actions_batch(
     actions: &[String],
     tier: Option<GroupTypeFile>,
 ) -> Result<Value, AiError> {
+    describe_actions_batch_with_options(group, actions, tier, false)
+}
+
+/// Extended variant of [`describe_actions_batch`] supporting `compact: true` (`ER2`, `#11`).
+pub fn describe_actions_batch_with_options(
+    group: &str,
+    actions: &[String],
+    tier: Option<GroupTypeFile>,
+    compact: bool,
+) -> Result<Value, AiError> {
     if !is_grouped_tool_name(group) {
         return Err(AiError::InvalidArguments(format!(
             "unknown tool group '{group}'; valid groups: [{}]",
@@ -586,7 +641,7 @@ pub fn describe_actions_batch(
         if !seen.insert(act.to_string()) {
             continue;
         }
-        let entry = describe_action(group, act, tier)?;
+        let entry = describe_action_with_options(group, act, tier, compact)?;
         schemas.insert(act.to_string(), entry);
     }
     let mut out = json!({
@@ -595,6 +650,9 @@ pub fn describe_actions_batch(
         "count": schemas.len(),
         "schemas": Value::Object(schemas)
     });
+    if compact {
+        out["compact"] = json!(true);
+    }
     if let Some(t) = tier {
         out["tier"] = json!(t.as_str());
     }
@@ -603,6 +661,15 @@ pub fn describe_actions_batch(
 
 /// Returns a concise summary of all allowed actions in `group` (`GS2`).
 pub fn describe_group(group: &str, tier: Option<GroupTypeFile>) -> Result<Value, AiError> {
+    describe_group_with_options(group, tier, false)
+}
+
+/// Extended variant of [`describe_group`] supporting `compact: true` (`ER2`, `#11`).
+pub fn describe_group_with_options(
+    group: &str,
+    tier: Option<GroupTypeFile>,
+    compact: bool,
+) -> Result<Value, AiError> {
     if !is_grouped_tool_name(group) {
         return Err(AiError::InvalidArguments(format!(
             "unknown tool group '{group}'; valid groups: [{}]",
@@ -621,43 +688,64 @@ pub fn describe_group(group: &str, tier: Option<GroupTypeFile>) -> Result<Value,
                     continue;
                 }
             }
-            let summary = first_sentence(&rec.description, 120);
             let required = rec
                 .input_schema
                 .get("required")
                 .cloned()
                 .unwrap_or_else(|| json!([]));
-            let prop_count = rec
-                .input_schema
-                .get("properties")
-                .and_then(Value::as_object)
-                .map_or(0, Map::len);
-            let allowed_type_files: Vec<&'static str> =
-                allowed_type_files_for_action(rec.group, rec.action)
-                    .into_iter()
-                    .map(|t| t.as_str())
-                    .collect();
-            list.push(json!({
-                "action": rec.action,
-                "legacy_name": rec.legacy_name,
-                "domain": action_domain(rec.group, rec.action),
-                "allowed_type_files": allowed_type_files,
-                "required": required,
-                "param_count": prop_count,
-                "summary": summary
-            }));
+            if compact {
+                let signature = compact_action_signature(rec.group, rec.action, tier)
+                    .unwrap_or_else(|| format!("{}(action=\"{}\")", rec.group, rec.action));
+                list.push(json!({
+                    "action": rec.action,
+                    "required": required,
+                    "signature": signature
+                }));
+            } else {
+                let summary = first_sentence(&rec.description, 120);
+                let prop_count = rec
+                    .input_schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .map_or(0, Map::len);
+                let allowed_type_files: Vec<&'static str> =
+                    allowed_type_files_for_action(rec.group, rec.action)
+                        .into_iter()
+                        .map(|t| t.as_str())
+                        .collect();
+                list.push(json!({
+                    "action": rec.action,
+                    "legacy_name": rec.legacy_name,
+                    "domain": action_domain(rec.group, rec.action),
+                    "allowed_type_files": allowed_type_files,
+                    "required": required,
+                    "param_count": prop_count,
+                    "summary": summary
+                }));
+            }
         }
     }
-    let mut out = json!({
-        "ok": true,
-        "group": group,
-        "domain": action_domain(group, ""),
-        "action_count": list.len(),
-        "actions": list,
-        "hint": format!(
-            "Call {group}(action=\"describe\", target_action=\"<action>\") or read tessel://tools/{group}/<action> for full parameter schema."
-        )
-    });
+    let mut out = if compact {
+        json!({
+            "ok": true,
+            "compact": true,
+            "group": group,
+            "domain": action_domain(group, ""),
+            "action_count": list.len(),
+            "actions": list
+        })
+    } else {
+        json!({
+            "ok": true,
+            "group": group,
+            "domain": action_domain(group, ""),
+            "action_count": list.len(),
+            "actions": list,
+            "hint": format!(
+                "Call {group}(action=\"describe\", target_action=\"<action>\") or read tessel://tools/{group}/<action> for full parameter schema."
+            )
+        })
+    };
     if let Some(t) = tier {
         out["tier"] = json!(t.as_str());
     }

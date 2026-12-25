@@ -117,7 +117,7 @@ pub(super) fn character_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "bone_id": { "type": "integer", "minimum": 0 },
-                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local Euler degrees [pitch_x, yaw_y, roll_z] (Right-Handed +Y Up/+Z Front/+X Left: +X pitch tilts +Y forward/+Z, +Y yaw turns +Z toward +X/Left, +Z roll tilts +X toward +Y)" },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local Euler degrees [pitch_x, yaw_y, roll_z] using intrinsic XYZ order (Rx * Ry * Rz, NOT YXZ; Right-Handed +Y Up/+Z Front/+X Left: +X pitch tilts +Y forward/+Z, +Y yaw turns +Z toward +X/Left, +Z roll tilts +X toward +Y)" },
                     "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional local translation offset [dx, dy, dz] relative to rest pose" },
                     "dry_run": { "type": "boolean", "description": "When true, returns resulting local/world orientation vectors and world position without mutating the scene or undo history (default false)" }
                 },
@@ -312,7 +312,7 @@ pub(super) fn character_tools() -> Vec<Value> {
                     "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 },
                     "bone_id": { "type": "integer", "minimum": 0 },
                     "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
-                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local bone Euler degrees [pitch_x, yaw_y, roll_z] using intrinsic XYZ order (Rx * Ry * Rz, NOT YXZ)" },
                     "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Delta offset [dx, dy, dz] relative to the bone's rest position" },
                     "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "interpolation": { "type": "string", "enum": ["linear", "step", "ease_in", "ease_out", "ease_in_out", "cubic_bezier"] },
@@ -327,7 +327,7 @@ pub(super) fn character_tools() -> Vec<Value> {
                             "properties": {
                                 "bone_id": { "type": "integer", "minimum": 0 },
                                 "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
-                                "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local bone Euler degrees [pitch_x, yaw_y, roll_z] using intrinsic XYZ order (Rx * Ry * Rz, NOT YXZ)" },
                                 "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Delta offset [dx, dy, dz] relative to the bone's rest position" },
                                 "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                                 "interpolation": { "type": "string", "enum": ["linear", "step", "ease_in", "ease_out", "ease_in_out", "cubic_bezier"] },
@@ -665,7 +665,7 @@ pub(super) fn character_tools() -> Vec<Value> {
                     "remove": { "type": "boolean", "description": "When true, removes the named socket" },
                     "bone_id": { "type": "integer", "minimum": 0 },
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local bone Euler degrees [pitch_x, yaw_y, roll_z] using intrinsic XYZ order (Rx * Ry * Rz, NOT YXZ)" },
                     "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
                 },
                 "required": ["name"]
@@ -900,7 +900,7 @@ pub(super) fn character_tools() -> Vec<Value> {
                     "include_default_clips": { "type": "boolean", "description": "Include default Idle/Walk clips (default true)" },
                     "bone_id": { "type": "integer", "minimum": 0 },
                     "bone_name": { "type": "string" },
-                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local bone Euler degrees [pitch_x, yaw_y, roll_z] using intrinsic XYZ order (Rx * Ry * Rz, NOT YXZ)" },
                     "clip_index": { "type": "integer", "minimum": 0 },
                     "clip_name": { "type": "string" },
                     "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },

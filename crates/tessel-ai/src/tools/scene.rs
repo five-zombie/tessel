@@ -237,7 +237,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_batch",
-            "description": "Execute up to 512 tool calls in one MCP request with automatic scene warnings (z-fighting, negative scale, out-of-bounds). Supports \"$N.field\" placeholders, continue_on_error (partial commit), compact response mode, and dry_run validation + polygon delta preview.",
+            "description": "Execute up to 512 tool calls in one MCP request with automatic scene warnings (true coplanar face-overlap z_fighting, negative_scale, out_of_bounds) and optional AABB overlapping_bounds info. Each call accepts either { \"name\", \"arguments\" } or grouped { \"tool\", \"action\", \"arguments\" }. Supports \"$N.field\" placeholders, continue_on_error (partial commit), compact response mode, and dry_run validation + polygon delta preview.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -248,10 +248,11 @@ pub(super) fn scene_tools() -> Vec<Value> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "name": { "type": "string" },
+                                "name": { "type": "string", "description": "Legacy or grouped tool name (alternative to 'tool')" },
+                                "tool": { "type": "string", "description": "Grouped domain tool name (e.g. 'mesh_create') paired with 'action'" },
+                                "action": { "type": "string", "description": "Action name when using grouped { \"tool\", \"action\", \"arguments\" } format" },
                                 "arguments": { "type": "object" }
-                            },
-                            "required": ["name"]
+                            }
                         }
                     },
                     "continue_on_error": {
@@ -265,6 +266,10 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "dry_run": {
                         "type": "boolean",
                         "description": "When true, validates arguments, \"$N.field\" references, and estimates triangle/node delta on an isolated copy without mutating the scene, undo history, or disk (default false)"
+                    },
+                    "include_overlapping_bounds": {
+                        "type": "boolean",
+                        "description": "When true, also returns non-coplanar AABB overlap pairs in an 'overlapping_bounds' info array separate from coplanar 'z_fighting' warnings (default false)"
                     }
                 },
                 "required": ["calls"]
@@ -272,7 +277,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "tessel_change",
-            "description": "Execute paginated, deadline-bounded, group-aware mutations across a .tessel or .tesselstudio scene with zero-clone Delta-Journal page rollback, strict type_file & View Renderer guards, max_targets (default 250, ceiling 500), execution_deadline_ms (default 2500ms), gpu_rebuild_budget (max 32 dirty refs/page), cursor/next_cursor pagination, server-side session_token for multi-thousand target batches (up to 16384), and dry_run preview.",
+            "description": "Execute paginated, deadline-bounded, group-aware mutations across a .tessel or .tesselstudio scene with zero-clone Delta-Journal page rollback, strict type_file & View Renderer guards, max_targets (default 250, ceiling 500), execution_deadline_ms (default 2500ms), gpu_rebuild_budget (max 32 dirty refs/page), cursor/next_cursor pagination, server-side session_token for multi-thousand target batches (up to 16384), and dry_run preview. Each target accepts { \"name\", \"arguments\" } or grouped { \"tool\", \"action\", \"arguments\" }.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -288,10 +293,11 @@ pub(super) fn scene_tools() -> Vec<Value> {
                                     "type": "string",
                                     "description": "Optional canonical modular GroupPath (e.g. 'group-scene' or 'group-scenes/zona_f/car')"
                                 },
-                                "name": { "type": "string" },
+                                "name": { "type": "string", "description": "Legacy or grouped tool name (alternative to 'tool')" },
+                                "tool": { "type": "string", "description": "Grouped domain tool name paired with 'action'" },
+                                "action": { "type": "string", "description": "Action name when using grouped { \"tool\", \"action\", \"arguments\" } format" },
                                 "arguments": { "type": "object" }
-                            },
-                            "required": ["name"]
+                            }
                         }
                     },
                     "session_token": {
@@ -336,6 +342,10 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "compact": {
                         "type": "boolean",
                         "description": "When true, omits verbose per-target 'results' array (default false)"
+                    },
+                    "include_overlapping_bounds": {
+                        "type": "boolean",
+                        "description": "When true, also returns non-coplanar AABB overlap pairs in an 'overlapping_bounds' info array separate from coplanar 'z_fighting' warnings (default false)"
                     }
                 }
             }
@@ -412,8 +422,8 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target node" },
                     "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
-                    "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Delta offset [dx, dy, dz] added to the node's base position (NOT absolute world coordinates; use [0,0,0] to stay at base position)" },
-                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local delta offset [dx, dy, dz] added to the node's base position (NOT absolute world coordinates; use [0,0,0] to stay at base position)" },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local Euler rotation [rx, ry, rz] in degrees using intrinsic XYZ order (Rx * Ry * Rz, NOT YXZ)" },
                     "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "interpolation": { "type": "string", "enum": ["linear", "step", "ease_in", "ease_out", "ease_in_out", "cubic_bezier"] },
                     "bezier": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4, "description": "Optional [p1x, p1y, p2x, p2y] control points when interpolation is 'cubic_bezier'" },
@@ -457,19 +467,19 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_set_node_transform",
-            "description": "Set local position/rotation_deg/scale or apply relative delta_position/delta_rotation_deg/delta_scale (in 'world' default or 'local' space). Supports node_id or node_name (including * / ? glob for atomic bulk transforms). Pass dry_run=true to preview without mutating.",
+            "description": "Set a node's local position/rotation_deg/scale (relative to its parent; equal to world space for root nodes) OR apply relative delta_position/delta_rotation_deg/delta_scale (in 'world' default or 'local' space). All Euler rotations use intrinsic XYZ order (Rx * Ry * Rz, NOT YXZ) in degrees [pitch_x, yaw_y, roll_z]. Supports node_id or node_name (including * / ? glob for atomic bulk transforms). Pass dry_run=true to preview without mutating.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "node_name": { "type": "string", "description": "Exact node name or glob pattern (e.g. 'House_*') for bulk transform" },
-                    "space": { "type": "string", "enum": ["world", "local"], "description": "Coordinate space for delta_position and delta_rotation_deg (default 'world')" },
-                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "delta_position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative translation offset [dx, dy, dz] applied in 'space'" },
-                    "delta_rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative Euler rotation offset [dpitch, dyaw, droll] applied in 'space'" },
-                    "delta_scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative additive scale offset [dsx, dsy, dsz]" },
+                    "space": { "type": "string", "enum": ["world", "local"], "description": "Coordinate space for relative delta_position and delta_rotation_deg only (default 'world'; absolute position/rotation_deg/scale are always local to parent)" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Absolute local position [x, y, z] relative to parent (world space when unparented)" },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Absolute local Euler rotation [rx, ry, rz] in degrees using intrinsic XYZ order (Rx * Ry * Rz, NOT YXZ)" },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Absolute local non-zero scale [sx, sy, sz]" },
+                    "delta_position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative translation offset [dx, dy, dz] applied in 'space' ('world' default or 'local')" },
+                    "delta_rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative intrinsic XYZ Euler rotation offset [dpitch_x, dyaw_y, droll_z] in degrees applied in 'space'" },
+                    "delta_scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative additive local scale offset [dsx, dsy, dsz]" },
                     "dry_run": { "type": "boolean", "description": "When true, previews resulting transform, orientation vectors, and bounds without mutating the scene or undo history (default false)" }
                 }
             }

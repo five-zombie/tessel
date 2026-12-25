@@ -16504,3 +16504,223 @@ fn er1_issue11_cyclic_parent_required_kind_spatial_bounds_exclude_and_curve_tube
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn er2_issue11_coplanar_zfighting_schema_clarity_compact_describe_and_grouped_batch() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join("tessel_er2_issue11_test");
+    let _ = std::fs::create_dir_all(&dir);
+
+    // 1. Grouped calls `{ "tool", "action", "arguments" }` in `tessel_change(action="batch")` with `$N.field` chaining.
+    //    Also test ZERO false-positive `z_fighting` on:
+    //    - Sphere sitting flush on a cube at y=0
+    //    - Two cubes stacked flush face-to-face (opposite normals +Y vs -Y)
+    //    - Two crossed non-coplanar intersecting beams (overlapping AABBs, orthogonal faces)
+    let non_coplanar_batch = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "batch",
+            "include_overlapping_bounds": true,
+            "calls": [
+                {
+                    "tool": "mesh_create",
+                    "action": "primitive",
+                    "arguments": { "name": "FloorBlock", "kind": "cube", "size": [4.0, 1.0, 4.0], "position": [0.0, 0.0, 0.0] }
+                },
+                {
+                    "tool": "mesh_create",
+                    "action": "primitive",
+                    "arguments": { "name": "StackedBlock", "kind": "cube", "size": [1.0, 1.0, 1.0], "position": [0.0, 1.0, 0.0] }
+                },
+                {
+                    "tool": "mesh_create",
+                    "action": "primitive",
+                    "arguments": { "name": "SphereOnFloor", "kind": "sphere", "size": 1.0, "position": [1.2, 1.0, 0.0] }
+                },
+                {
+                    "tool": "mesh_create",
+                    "action": "primitive",
+                    "arguments": { "name": "BeamX", "kind": "cube", "size": [3.0, 0.3, 0.3], "position": [0.0, 3.0, 0.0] }
+                },
+                {
+                    "tool": "mesh_create",
+                    "action": "primitive",
+                    "arguments": { "name": "BeamZ", "kind": "cube", "size": [0.3, 0.5, 3.0], "position": [0.0, 2.9, 0.0] }
+                },
+                {
+                    "tool": "scene_node",
+                    "action": "rename_node",
+                    "arguments": { "node_id": "$0.node_id", "name": "FloorBase" }
+                }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(non_coplanar_batch["ok"], true);
+    assert_eq!(non_coplanar_batch["count"], 6);
+
+    // Zero false-positive z_fighting warnings on non-coplanar overlaps / flush stacked opposite faces!
+    let warn_codes: Vec<&str> = non_coplanar_batch["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["code"].as_str())
+        .collect();
+    assert!(
+        !warn_codes.contains(&"z_fighting"),
+        "non-coplanar overlaps must NOT emit z_fighting warnings, got {warn_codes:?}"
+    );
+    // Intersecting beams appear in optional `overlapping_bounds` info list instead.
+    let overlaps = non_coplanar_batch["overlapping_bounds"].as_array().unwrap();
+    assert!(
+        overlaps.iter().any(|o| {
+            o["code"] == "overlapping_bounds"
+                && o["severity"] == "info"
+                && o["names"]
+                    .as_array()
+                    .is_some_and(|ns| ns.contains(&json!("BeamX")) && ns.contains(&json!("BeamZ")))
+        }),
+        "expected BeamX/BeamZ in overlapping_bounds info, got {overlaps:?}"
+    );
+
+    // By default (without include_overlapping_bounds), overlapping_bounds is omitted to reduce noise.
+    let default_batch = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "batch",
+            "calls": [
+                {
+                    "tool": "mesh_create",
+                    "action": "primitive",
+                    "arguments": { "name": "CoplanarPlate", "kind": "plane", "size": 1.0, "position": [0.0, 1.0, 0.0] }
+                }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert!(default_batch.get("overlapping_bounds").is_none());
+    // CoplanarPlate (+Y normal at y=1.0) vs FloorBase top face (+Y normal at y=1.0) MUST trigger true z_fighting!
+    let coplanar_warns = default_batch["warnings"].as_array().unwrap();
+    assert!(
+        coplanar_warns.iter().any(|w| {
+            w["code"] == "z_fighting"
+                && w["coplanar_face_pairs"].as_u64().unwrap_or(0) >= 1
+                && w["names"].as_array().is_some_and(|ns| {
+                    ns.contains(&json!("FloorBase")) && ns.contains(&json!("CoplanarPlate"))
+                })
+        }),
+        "expected true coplanar z_fighting warning between FloorBase and CoplanarPlate, got {coplanar_warns:?}"
+    );
+
+    // 2. `describe(compact: true)` across single action, batch actions, and group summary.
+    let full_desc = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "describe", "target_action": "primitive" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let compact_desc = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "describe", "target_action": "primitive", "compact": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(compact_desc["ok"], true);
+    assert_eq!(compact_desc["compact"], true);
+    assert!(compact_desc["signature"]
+        .as_str()
+        .unwrap()
+        .contains("mesh_create(action=\"primitive\")"));
+    assert!(compact_desc["params"].is_object());
+    assert!(compact_desc.get("parameters").is_none());
+    assert!(
+        compact_desc.to_string().len() < full_desc.to_string().len(),
+        "compact describe should be smaller than full describe"
+    );
+
+    let compact_batch_desc = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "describe", "actions": ["primitive", "curve_tube"], "compact": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(compact_batch_desc["compact"], true);
+    assert_eq!(compact_batch_desc["schemas"]["primitive"]["compact"], true);
+
+    let compact_group_desc = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "describe", "compact": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(compact_group_desc["compact"], true);
+    assert!(compact_group_desc["actions"][0]["signature"].is_string());
+
+    // 3. Schema clarity checks: canonical axes (torus/capsule/cone), Euler XYZ vs YXZ, local vs world space, mesh_bend sign.
+    let prim_desc_str = full_desc.to_string();
+    assert!(prim_desc_str.contains("torus"));
+    assert!(prim_desc_str.contains("capsule"));
+    assert!(prim_desc_str.contains("cone"));
+    assert!(prim_desc_str.contains("XYZ") && prim_desc_str.contains("YXZ"));
+
+    let bend_desc = execute_tool_call(
+        "mesh_edit",
+        &json!({ "action": "describe", "target_action": "bend" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()
+    .to_string();
+    assert!(bend_desc.contains("+curve_axis") && bend_desc.contains("-curve_axis"));
+
+    let xform_desc = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "describe", "target_action": "set_node_transform" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()
+    .to_string();
+    assert!(xform_desc.contains("XYZ") && xform_desc.contains("YXZ"));
+    assert!(xform_desc.contains("local") && xform_desc.contains("world"));
+
+    // 4. `tessel_change(action="apply")` also supports `{ "tool", "action", "arguments" }` targets.
+    let tc_apply = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "apply",
+            "targets": [
+                {
+                    "tool": "mesh_create",
+                    "action": "primitive",
+                    "arguments": { "name": "ApplyGroupedBox", "kind": "cube", "size": 0.5, "position": [10.0, 0.0, 0.0] }
+                }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(tc_apply["ok"], true);
+    assert_eq!(tc_apply["succeeded"], 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

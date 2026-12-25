@@ -53,6 +53,7 @@ pub(super) fn execute(
             let continue_on_error = parse_opt_bool(args, "continue_on_error")?;
             let compact = parse_opt_bool(args, "compact")?;
             let dry_run = parse_opt_bool(args, "dry_run")?;
+            let include_overlapping_bounds = parse_opt_bool(args, "include_overlapping_bounds")?;
 
             let initial_node_ids: std::collections::BTreeSet<NodeId> =
                 scene.nodes.keys().copied().collect();
@@ -125,20 +126,24 @@ pub(super) fn execute(
 
             let mut batch_err: Option<AiError> = None;
             for (idx, item) in calls.iter().enumerate() {
-                let Some(sub_name) = item.get("name").and_then(Value::as_str) else {
-                    if let Err(e) = abort_or_record(
-                        idx,
-                        "<missing>",
-                        format!("calls[{idx}] missing 'name'"),
-                        &disk_side_effects,
-                        &mut results,
-                        &mut errors,
-                    ) {
-                        batch_err = Some(e);
-                        break;
+                let (sub_name_owned, raw_args) = match extract_batch_call_spec(item, idx, "calls") {
+                    Ok(pair) => pair,
+                    Err(spec_err) => {
+                        if let Err(e) = abort_or_record(
+                            idx,
+                            "<missing>",
+                            spec_err.to_string(),
+                            &disk_side_effects,
+                            &mut results,
+                            &mut errors,
+                        ) {
+                            batch_err = Some(e);
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
                 };
+                let sub_name = sub_name_owned.as_str();
                 if matches!(sub_name, "scene_batch" | "tessel_change") {
                     if let Err(e) = abort_or_record(
                         idx,
@@ -181,24 +186,6 @@ pub(super) fn execute(
                     }
                     continue;
                 }
-                let raw_args = match item.get("arguments") {
-                    None | Some(Value::Null) => json!({}),
-                    Some(v @ Value::Object(_)) => v.clone(),
-                    Some(_) => {
-                        if let Err(e) = abort_or_record(
-                            idx,
-                            sub_name,
-                            format!("calls[{idx}] 'arguments' must be a JSON object"),
-                            &disk_side_effects,
-                            &mut results,
-                            &mut errors,
-                        ) {
-                            batch_err = Some(e);
-                            break;
-                        }
-                        continue;
-                    }
-                };
                 let sub_args = match resolve_batch_refs(&raw_args, &results) {
                     Ok(v) => v,
                     Err(err) => {
@@ -492,7 +479,7 @@ pub(super) fn execute(
                 .collect();
             let nodes_after = work_scene.nodes.len();
             let triangles_after = total_scene_triangles(work_scene);
-            let warnings = collect_scene_batch_warnings(work_scene);
+            let (warnings, overlapping_bounds) = collect_scene_batch_warnings(work_scene);
 
             let ok = errors.is_empty();
             let partial = !errors.is_empty() && succeeded > 0;
@@ -501,6 +488,9 @@ pub(super) fn execute(
                 "count": results.len(),
                 "warnings": warnings
             });
+            if include_overlapping_bounds {
+                response["overlapping_bounds"] = json!(overlapping_bounds);
+            }
             if compact {
                 response["succeeded"] = json!(succeeded);
                 response["failed"] = json!(errors.len());
@@ -546,22 +536,26 @@ const OVERLAP_EPS: f32 = 1e-3;
 
 /// Scans only `touched_nodes` (plus pairwise overlap within touched nodes) for lightweight
 /// geometric hazards after a paginated `tessel_change`, avoiding O(N^2) full-scene scans (`F1`).
+///
+/// Separates true coplanar face-overlap `z_fighting` warnings from AABB proximity
+/// `overlapping_bounds` info entries (`ER2`, `#11`).
 pub(crate) fn collect_scoped_batch_warnings(
     scene: &SceneState,
     touched_nodes: &std::collections::BTreeSet<NodeId>,
-) -> Vec<Value> {
+) -> (Vec<Value>, Vec<Value>) {
     if touched_nodes.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     const MAX_WARNINGS: usize = MAX_BATCH_WARNINGS;
 
     let table = scene.cached_world_matrices();
     let mut warnings = Vec::new();
+    let mut overlapping_bounds = Vec::new();
     let mut visible_bounds: Vec<(NodeId, &str, glam::Vec3, glam::Vec3)> = Vec::new();
 
     for &id in touched_nodes {
         if warnings.len() >= MAX_WARNINGS {
-            return warnings;
+            return (warnings, overlapping_bounds);
         }
         let Some(node) = scene.nodes.get(&id) else {
             continue;
@@ -576,7 +570,7 @@ pub(crate) fn collect_scoped_batch_warnings(
                 "message": "node has negative scale which can invert face normals or winding"
             }));
             if warnings.len() >= MAX_WARNINGS {
-                return warnings;
+                return (warnings, overlapping_bounds);
             }
         }
 
@@ -603,7 +597,7 @@ pub(crate) fn collect_scoped_batch_warnings(
             }
             warnings.push(w);
             if warnings.len() >= MAX_WARNINGS {
-                return warnings;
+                return (warnings, overlapping_bounds);
             }
         }
 
@@ -620,39 +614,34 @@ pub(crate) fn collect_scoped_batch_warnings(
         }
     }
 
-    for i in 0..visible_bounds.len() {
-        let (id_a, name_a, a_min, a_max) = visible_bounds[i];
-        for &(id_b, name_b, b_min, b_max) in &visible_bounds[(i + 1)..] {
-            if warnings.len() >= MAX_WARNINGS {
-                return warnings;
-            }
-            if has_coplanar_z_fighting(a_min, a_max, b_min, b_max, COPLANAR_EPS, OVERLAP_EPS) {
-                warnings.push(json!({
-                    "code": "z_fighting",
-                    "node_ids": [id_a.0, id_b.0],
-                    "names": [name_a, name_b],
-                    "message": "nodes share coplanar overlapping bounds that may cause z-fighting"
-                }));
-            }
-        }
-    }
+    collect_pairwise_zfight_and_bounds(
+        scene,
+        table,
+        &visible_bounds,
+        &mut warnings,
+        &mut overlapping_bounds,
+        MAX_WARNINGS,
+    );
 
-    warnings
+    (warnings, overlapping_bounds)
 }
 
 /// Scans the scene for lightweight geometric hazards after a `scene_batch`:
 /// - `negative_scale`: any node with negative scale component
 /// - `out_of_bounds`: any node extending beyond `±500m` recommended scene extent
-/// - `z_fighting`: pairs of visible 3D nodes sharing a coplanar overlapping boundary plane
-pub(super) fn collect_scene_batch_warnings(scene: &SceneState) -> Vec<Value> {
+/// - `z_fighting`: pairs of visible 3D nodes sharing true coplanar overlapping faces (plane distance + parallel normals + positive 2D overlap area)
+/// - `overlapping_bounds` (optional info list): pairs whose AABBs overlap without coplanar z-fighting (`ER2`, `#11`)
+pub(super) fn collect_scene_batch_warnings(scene: &SceneState) -> (Vec<Value>, Vec<Value>) {
     const MAX_WARNINGS: usize = MAX_BATCH_WARNINGS;
 
+    let table = scene.cached_world_matrices();
     let mut warnings = Vec::new();
+    let mut overlapping_bounds = Vec::new();
     let mut visible_bounds: Vec<(NodeId, &str, glam::Vec3, glam::Vec3)> = Vec::new();
 
     for (&id, node) in &scene.nodes {
         if warnings.len() >= MAX_WARNINGS {
-            return warnings;
+            return (warnings, overlapping_bounds);
         }
         let s = node.transform.scale;
         if s.x < 0.0 || s.y < 0.0 || s.z < 0.0 {
@@ -664,16 +653,16 @@ pub(super) fn collect_scene_batch_warnings(scene: &SceneState) -> Vec<Value> {
                 "message": "node has negative scale which can invert face normals or winding"
             }));
             if warnings.len() >= MAX_WARNINGS {
-                return warnings;
+                return (warnings, overlapping_bounds);
             }
         }
 
-        let wb = scene.node_world_bounds(id);
+        let wb = scene.node_world_bounds_with_table(id, table);
         let max_abs = if let Some((wmin, wmax)) = wb {
             wmin.abs().max(wmax.abs()).max_element()
         } else {
-            scene
-                .node_world_matrix(id)
+            table
+                .matrix_or_identity(id)
                 .transform_point3(glam::Vec3::ZERO)
                 .abs()
                 .max_element()
@@ -691,7 +680,7 @@ pub(super) fn collect_scene_batch_warnings(scene: &SceneState) -> Vec<Value> {
             }
             warnings.push(w);
             if warnings.len() >= MAX_WARNINGS {
-                return warnings;
+                return (warnings, overlapping_bounds);
             }
         }
 
@@ -708,62 +697,80 @@ pub(super) fn collect_scene_batch_warnings(scene: &SceneState) -> Vec<Value> {
         }
     }
 
+    collect_pairwise_zfight_and_bounds(
+        scene,
+        table,
+        &visible_bounds,
+        &mut warnings,
+        &mut overlapping_bounds,
+        MAX_WARNINGS,
+    );
+
+    (warnings, overlapping_bounds)
+}
+
+fn collect_pairwise_zfight_and_bounds(
+    scene: &SceneState,
+    table: &tessel_core::WorldMatrixTable,
+    visible_bounds: &[(NodeId, &str, glam::Vec3, glam::Vec3)],
+    warnings: &mut Vec<Value>,
+    overlapping_bounds: &mut Vec<Value>,
+    max_warnings: usize,
+) {
     for i in 0..visible_bounds.len() {
         let (id_a, name_a, a_min, a_max) = visible_bounds[i];
         for &(id_b, name_b, b_min, b_max) in &visible_bounds[(i + 1)..] {
-            if warnings.len() >= MAX_WARNINGS {
-                return warnings;
+            if warnings.len() >= max_warnings && overlapping_bounds.len() >= max_warnings {
+                return;
             }
-            if has_coplanar_z_fighting(a_min, a_max, b_min, b_max, COPLANAR_EPS, OVERLAP_EPS) {
-                warnings.push(json!({
-                    "code": "z_fighting",
+            let aabb_close = a_min.x <= b_max.x + COPLANAR_EPS
+                && b_min.x <= a_max.x + COPLANAR_EPS
+                && a_min.y <= b_max.y + COPLANAR_EPS
+                && b_min.y <= a_max.y + COPLANAR_EPS
+                && a_min.z <= b_max.z + COPLANAR_EPS
+                && b_min.z <= a_max.z + COPLANAR_EPS;
+            if !aabb_close {
+                continue;
+            }
+            if let Some(hit) =
+                tessel_core::detect_coplanar_z_fighting_pair(scene, id_a, id_b, table, COPLANAR_EPS)
+            {
+                if warnings.len() < max_warnings {
+                    warnings.push(json!({
+                        "code": "z_fighting",
+                        "node_ids": [id_a.0, id_b.0],
+                        "names": [name_a, name_b],
+                        "coplanar_face_pairs": hit.coplanar_face_pairs,
+                        "plane_distance": hit.min_plane_distance,
+                        "normal_dot": hit.max_normal_dot,
+                        "overlap_area": hit.max_overlap_area,
+                        "message": "nodes share coplanar overlapping faces that may cause z-fighting"
+                    }));
+                }
+            } else if overlapping_bounds.len() < max_warnings
+                && has_overlapping_bounds(a_min, a_max, b_min, b_max, OVERLAP_EPS)
+            {
+                let pen = (a_max.min(b_max) - a_min.max(b_min)).max(glam::Vec3::ZERO);
+                overlapping_bounds.push(json!({
+                    "code": "overlapping_bounds",
+                    "severity": "info",
                     "node_ids": [id_a.0, id_b.0],
                     "names": [name_a, name_b],
-                    "message": "nodes share coplanar overlapping bounds that may cause z-fighting"
+                    "overlap_extents": pen.to_array(),
+                    "message": "nodes have overlapping or touching world AABBs without coplanar face z-fighting"
                 }));
             }
         }
     }
-
-    warnings
 }
 
-pub(super) fn has_coplanar_z_fighting(
+fn has_overlapping_bounds(
     a_min: glam::Vec3,
     a_max: glam::Vec3,
     b_min: glam::Vec3,
     b_max: glam::Vec3,
-    coplanar_eps: f32,
     overlap_eps: f32,
 ) -> bool {
-    let a_min_arr = a_min.to_array();
-    let a_max_arr = a_max.to_array();
-    let b_min_arr = b_min.to_array();
-    let b_max_arr = b_max.to_array();
-
-    for axis in 0..3 {
-        let same_min = (a_min_arr[axis] - b_min_arr[axis]).abs() <= coplanar_eps;
-        let same_max = (a_max_arr[axis] - b_max_arr[axis]).abs() <= coplanar_eps;
-        if !same_min && !same_max {
-            continue;
-        }
-        // Require positive overlap on the other two axes so adjacent non-overlapping objects
-        // (e.g. floor tiles side-by-side at y=0) do not trigger false positives.
-        let mut other_overlap = true;
-        for other in 0..3 {
-            if other == axis {
-                continue;
-            }
-            let overlap =
-                a_max_arr[other].min(b_max_arr[other]) - a_min_arr[other].max(b_min_arr[other]);
-            if overlap <= overlap_eps {
-                other_overlap = false;
-                break;
-            }
-        }
-        if other_overlap {
-            return true;
-        }
-    }
-    false
+    let overlap = a_max.min(b_max) - a_min.max(b_min);
+    overlap.x > overlap_eps && overlap.y > overlap_eps && overlap.z > overlap_eps
 }

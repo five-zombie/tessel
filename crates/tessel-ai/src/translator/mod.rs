@@ -613,6 +613,15 @@ pub(crate) fn execute_describe_action(
         Value::Object(m) => dispatch::flatten_grouped_args(m)?,
         _ => serde_json::Map::new(),
     };
+    let compact = match flat.get("compact") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(AiError::InvalidArguments(
+                "'compact' must be a boolean".into(),
+            ));
+        }
+    };
     let tier = match flat.get("tier").or_else(|| flat.get("type_file")) {
         None | Some(Value::Null) => scene.standalone_asset_type_file_lock(),
         Some(Value::String(s)) => Some(tessel_core::GroupTypeFile::parse(s)?),
@@ -634,7 +643,9 @@ pub(crate) fn execute_describe_action(
             })?;
             names.push(s.to_string());
         }
-        return crate::tools::schema_registry::describe_actions_batch(group, &names, tier);
+        return crate::tools::schema_registry::describe_actions_batch_with_options(
+            group, &names, tier, compact,
+        );
     }
 
     if let Some(target_val) = flat.get("target_action").filter(|v| !v.is_null()) {
@@ -645,10 +656,12 @@ pub(crate) fn execute_describe_action(
             .ok_or_else(|| {
                 AiError::InvalidArguments("'target_action' must be a non-empty string".into())
             })?;
-        return crate::tools::schema_registry::describe_action(group, target, tier);
+        return crate::tools::schema_registry::describe_action_with_options(
+            group, target, tier, compact,
+        );
     }
 
-    crate::tools::schema_registry::describe_group(group, tier)
+    crate::tools::schema_registry::describe_group_with_options(group, tier, compact)
 }
 
 /// Filtering, scoping, pagination, and verbosity options for `scene_inspect` / `scene_summary_json_with_options` (`B8`).

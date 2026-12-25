@@ -928,6 +928,327 @@ pub fn check_scene_overlaps(
 
 use crate::math::transform_aabb_finite;
 
+/// Diagnostic metrics for a verified coplanar overlapping face pair that can cause GPU z-fighting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoplanarZFightingHit {
+    pub coplanar_face_pairs: usize,
+    pub min_plane_distance: f32,
+    pub max_normal_dot: f32,
+    pub max_overlap_area: f32,
+}
+
+#[derive(Clone, Copy)]
+struct WorldTri {
+    verts: [Vec3; 3],
+    normal: Vec3,
+    plane_d: f32,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+}
+
+const MAX_ZFIGHT_CANDIDATE_TRIS: usize = 512;
+const ZFIGHT_NORMAL_PARALLEL_MIN_DOT: f32 = 0.998;
+const ZFIGHT_MIN_OVERLAP_AREA: f32 = 1e-6;
+
+fn build_world_tri(v0: Vec3, v1: Vec3, v2: Vec3) -> Option<WorldTri> {
+    if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() {
+        return None;
+    }
+    let cross = (v1 - v0).cross(v2 - v0);
+    let len_sq = cross.length_squared();
+    if len_sq <= 1e-12 {
+        return None;
+    }
+    let normal = cross / len_sq.sqrt();
+    let plane_d = normal.dot(v0);
+    let aabb_min = v0.min(v1).min(v2);
+    let aabb_max = v0.max(v1).max(v2);
+    Some(WorldTri {
+        verts: [v0, v1, v2],
+        normal,
+        plane_d,
+        aabb_min,
+        aabb_max,
+    })
+}
+
+fn aabbs_overlap_padded(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3, eps: f32) -> bool {
+    a_min.x <= b_max.x + eps
+        && b_min.x <= a_max.x + eps
+        && a_min.y <= b_max.y + eps
+        && b_min.y <= a_max.y + eps
+        && a_min.z <= b_max.z + eps
+        && b_min.z <= a_max.z + eps
+}
+
+fn collect_world_tris_in_region(
+    scene: &SceneState,
+    node_id: NodeId,
+    world_table: &WorldMatrixTable,
+    region_min: Vec3,
+    region_max: Vec3,
+    pad: f32,
+) -> (Vec<WorldTri>, bool) {
+    if let Some(mesh) = scene.lowpoly_meshes.get(&node_id) {
+        let mat = world_table.matrix_or_identity(node_id);
+        let flip_winding = mat.determinant() < 0.0;
+        let mut tris = Vec::new();
+        for face in &mesh.faces {
+            if face.vertices.len() < 3 {
+                continue;
+            }
+            let Some(&p0_local) = mesh.vertices.get(face.vertices[0]) else {
+                continue;
+            };
+            let v0 = mat.transform_point3(p0_local);
+            for idx in 1..(face.vertices.len() - 1) {
+                let (Some(&p1_local), Some(&p2_local)) = (
+                    mesh.vertices.get(face.vertices[idx]),
+                    mesh.vertices.get(face.vertices[idx + 1]),
+                ) else {
+                    continue;
+                };
+                let (v1, v2) = if flip_winding {
+                    (
+                        mat.transform_point3(p2_local),
+                        mat.transform_point3(p1_local),
+                    )
+                } else {
+                    (
+                        mat.transform_point3(p1_local),
+                        mat.transform_point3(p2_local),
+                    )
+                };
+                if let Some(tri) = build_world_tri(v0, v1, v2) {
+                    if aabbs_overlap_padded(tri.aabb_min, tri.aabb_max, region_min, region_max, pad)
+                    {
+                        tris.push(tri);
+                        if tris.len() >= MAX_ZFIGHT_CANDIDATE_TRIS {
+                            return (tris, mesh.material.double_sided);
+                        }
+                    }
+                }
+            }
+        }
+        return (tris, mesh.material.double_sided);
+    }
+
+    // Fallback for VoxelVolume nodes: test against the 12 outward triangles of their world AABB.
+    if let Some((bmin, bmax)) = scene.node_world_bounds_with_table(node_id, world_table) {
+        let c = [
+            Vec3::new(bmin.x, bmin.y, bmax.z), // 0
+            Vec3::new(bmax.x, bmin.y, bmax.z), // 1
+            Vec3::new(bmax.x, bmax.y, bmax.z), // 2
+            Vec3::new(bmin.x, bmax.y, bmax.z), // 3
+            Vec3::new(bmin.x, bmin.y, bmin.z), // 4
+            Vec3::new(bmax.x, bmin.y, bmin.z), // 5
+            Vec3::new(bmax.x, bmax.y, bmin.z), // 6
+            Vec3::new(bmin.x, bmax.y, bmin.z), // 7
+        ];
+        let quads = [
+            [0, 1, 2, 3], // +Z
+            [5, 4, 7, 6], // -Z
+            [1, 5, 6, 2], // +X
+            [4, 0, 3, 7], // -X
+            [3, 2, 6, 7], // +Y
+            [4, 5, 1, 0], // -Y
+        ];
+        let mut tris = Vec::with_capacity(12);
+        for [i0, i1, i2, i3] in quads {
+            for [a, b, d] in [[i0, i1, i2], [i0, i2, i3]] {
+                if let Some(tri) = build_world_tri(c[a], c[b], c[d]) {
+                    if aabbs_overlap_padded(tri.aabb_min, tri.aabb_max, region_min, region_max, pad)
+                    {
+                        tris.push(tri);
+                    }
+                }
+            }
+        }
+        return (tris, false);
+    }
+
+    (Vec::new(), false)
+}
+
+fn cross_2d(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// Computes the 2D intersection area of two coplanar triangles projected into a plane basis `(u, v)`.
+fn coplanar_triangle_overlap_area_2d(a: [Vec3; 3], b: [Vec3; 3], origin: Vec3, n: Vec3) -> f32 {
+    let seed = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+    let u = seed.cross(n).normalize_or_zero();
+    let v = n.cross(u).normalize_or_zero();
+    if u.length_squared() < 1e-6 || v.length_squared() < 1e-6 {
+        return 0.0;
+    }
+    let proj = |p: Vec3| -> [f32; 2] {
+        let d = p - origin;
+        [d.dot(u), d.dot(v)]
+    };
+
+    let mut poly: Vec<[f32; 2]> = vec![proj(a[0]), proj(a[1]), proj(a[2])];
+    let mut clip: [[f32; 2]; 3] = [proj(b[0]), proj(b[1]), proj(b[2])];
+    // Ensure clip triangle is CCW in (u, v) so left-of-edge is interior.
+    if cross_2d(clip[0], clip[1], clip[2]) < 0.0 {
+        clip.swap(1, 2);
+    }
+
+    for i in 0..3 {
+        if poly.is_empty() {
+            return 0.0;
+        }
+        let e0 = clip[i];
+        let e1 = clip[(i + 1) % 3];
+        let mut next = Vec::with_capacity(poly.len() + 1);
+        let mut prev = *poly.last().unwrap_or(&poly[0]);
+        let mut prev_in = cross_2d(e0, e1, prev) >= -1e-6;
+        for &curr in &poly {
+            let curr_in = cross_2d(e0, e1, curr) >= -1e-6;
+            if curr_in {
+                if !prev_in {
+                    if let Some(hit) = intersect_segment_line_2d(prev, curr, e0, e1) {
+                        next.push(hit);
+                    }
+                }
+                next.push(curr);
+            } else if prev_in {
+                if let Some(hit) = intersect_segment_line_2d(prev, curr, e0, e1) {
+                    next.push(hit);
+                }
+            }
+            prev = curr;
+            prev_in = curr_in;
+        }
+        poly = next;
+    }
+
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut area2 = 0.0f32;
+    for i in 0..poly.len() {
+        let p0 = poly[i];
+        let p1 = poly[(i + 1) % poly.len()];
+        area2 += p0[0] * p1[1] - p1[0] * p0[1];
+    }
+    0.5 * area2.abs()
+}
+
+fn intersect_segment_line_2d(
+    p0: [f32; 2],
+    p1: [f32; 2],
+    l0: [f32; 2],
+    l1: [f32; 2],
+) -> Option<[f32; 2]> {
+    let d0 = cross_2d(l0, l1, p0);
+    let d1 = cross_2d(l0, l1, p1);
+    let denom = d0 - d1;
+    if denom.abs() <= 1e-10 {
+        return None;
+    }
+    let t = (d0 / denom).clamp(0.0, 1.0);
+    Some([p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t])
+}
+
+/// Detects true coplanar overlapping face pairs between `id_a` and `id_b` using world-space
+/// face plane distance (`<= plane_eps`), normal parallelism (`dot >= 0.998`, or `|dot| >= 0.998`
+/// when either mesh is `double_sided`), and exact 2D polygon intersection area (`> 1e-6 m²`).
+///
+/// Non-coplanar intersecting solids, flush opposite-facing stacked boxes, and spheres resting on
+/// flat floors return `None`, eliminating AABB-proximity false positives (`ER2`, `#11`).
+pub fn detect_coplanar_z_fighting_pair(
+    scene: &SceneState,
+    id_a: NodeId,
+    id_b: NodeId,
+    world_table: &WorldMatrixTable,
+    plane_eps: f32,
+) -> Option<CoplanarZFightingHit> {
+    if id_a == id_b || !plane_eps.is_finite() || plane_eps <= 0.0 {
+        return None;
+    }
+    let (a_min, a_max) = scene.node_world_bounds_with_table(id_a, world_table)?;
+    let (b_min, b_max) = scene.node_world_bounds_with_table(id_b, world_table)?;
+    if !aabbs_overlap_padded(a_min, a_max, b_min, b_max, plane_eps) {
+        return None;
+    }
+
+    let inter_min = a_min.max(b_min) - Vec3::splat(plane_eps);
+    let inter_max = a_max.min(b_max) + Vec3::splat(plane_eps);
+    let (tris_a, ds_a) =
+        collect_world_tris_in_region(scene, id_a, world_table, inter_min, inter_max, plane_eps);
+    if tris_a.is_empty() {
+        return None;
+    }
+    let (tris_b, ds_b) =
+        collect_world_tris_in_region(scene, id_b, world_table, inter_min, inter_max, plane_eps);
+    if tris_b.is_empty() {
+        return None;
+    }
+    let double_sided = ds_a || ds_b;
+
+    let mut pairs = 0usize;
+    let mut min_plane_dist = f32::INFINITY;
+    let mut max_normal_dot = 0.0f32;
+    let mut max_overlap_area = 0.0f32;
+
+    for ta in &tris_a {
+        for tb in &tris_b {
+            if !aabbs_overlap_padded(
+                ta.aabb_min,
+                ta.aabb_max,
+                tb.aabb_min,
+                tb.aabb_max,
+                plane_eps,
+            ) {
+                continue;
+            }
+            let dot = ta.normal.dot(tb.normal);
+            let parallel_ok = if double_sided {
+                dot.abs() >= ZFIGHT_NORMAL_PARALLEL_MIN_DOT
+            } else {
+                dot >= ZFIGHT_NORMAL_PARALLEL_MIN_DOT
+            };
+            if !parallel_ok {
+                continue;
+            }
+
+            let dist_b_to_a = tb
+                .verts
+                .iter()
+                .map(|&v| (ta.normal.dot(v) - ta.plane_d).abs())
+                .fold(0.0f32, f32::max);
+            if dist_b_to_a > plane_eps {
+                continue;
+            }
+            let dist_a_to_b = ta
+                .verts
+                .iter()
+                .map(|&v| (tb.normal.dot(v) - tb.plane_d).abs())
+                .fold(0.0f32, f32::max);
+            if dist_a_to_b > plane_eps {
+                continue;
+            }
+
+            let area =
+                coplanar_triangle_overlap_area_2d(ta.verts, tb.verts, ta.verts[0], ta.normal);
+            if area > ZFIGHT_MIN_OVERLAP_AREA {
+                pairs += 1;
+                min_plane_dist = min_plane_dist.min(dist_b_to_a.max(dist_a_to_b));
+                max_normal_dot = max_normal_dot.max(dot.abs());
+                max_overlap_area = max_overlap_area.max(area);
+            }
+        }
+    }
+
+    (pairs > 0).then_some(CoplanarZFightingHit {
+        coplanar_face_pairs: pairs,
+        min_plane_distance: min_plane_dist,
+        max_normal_dot,
+        max_overlap_area,
+    })
+}
+
 fn extract_world_rotation(mat: Mat4) -> Quat {
     let (_s, rot, _t) = crate::character::safe_decompose_trs(mat);
     safe_quat_normalize(rot)
@@ -1213,5 +1534,57 @@ mod tests {
         );
         assert!(GroupTypeFile::parse("low-poly\n").is_err());
         assert!(GroupTypeFile::parse("\u{FEFF}voxel").is_err());
+    }
+
+    #[test]
+    fn er2_coplanar_z_fighting_separates_true_coplanar_faces_from_non_coplanar_overlaps() {
+        let mut scene = SceneState::new();
+        let floor = add_cube(&mut scene, "Floor", Vec3::new(0.0, 0.0, 0.0), 2.0);
+        let stacked = add_cube(&mut scene, "Stacked", Vec3::new(0.0, 2.0, 0.0), 1.0);
+        let coincident = add_cube(&mut scene, "Coincident", Vec3::new(0.0, 0.0, 0.0), 2.0);
+        let side_by_side = add_cube(&mut scene, "Adjacent", Vec3::new(2.0, 0.0, 0.0), 2.0);
+
+        let sphere_id = scene.allocate_node_id();
+        let sphere_mesh =
+            mesh_ops::create_primitive(PrimitiveKind::Sphere, 1.0, PaletteIndex::DEFAULT_ACTIVE);
+        scene.nodes.insert(
+            sphere_id,
+            SceneNode {
+                id: sphere_id,
+                name: "Sphere".into(),
+                kind: NodeKind::PolyMesh,
+                visible: true,
+                parent: None,
+                transform: Transform {
+                    translation: Vec3::new(0.0, 2.0, 0.0),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                },
+            },
+        );
+        scene
+            .lowpoly_meshes
+            .insert(sphere_id, std::sync::Arc::new(sphere_mesh));
+
+        let table = scene.cached_world_matrices();
+
+        // Coincident cubes share 6 same-facing coplanar faces -> true z-fighting.
+        let hit = detect_coplanar_z_fighting_pair(&scene, floor, coincident, table, 1e-3)
+            .expect("coincident cubes must trigger z-fighting");
+        assert!(hit.coplanar_face_pairs >= 6);
+        assert!(hit.min_plane_distance <= 1e-4);
+        assert!(hit.max_normal_dot >= 0.999);
+        assert!(hit.max_overlap_area > 0.5);
+
+        // Flush stacked single-sided cubes (+Y vs -Y) -> ZERO z-fighting.
+        assert!(detect_coplanar_z_fighting_pair(&scene, floor, stacked, table, 1e-3).is_none());
+
+        // Sphere resting on floor top at y=2 -> ZERO z-fighting.
+        assert!(detect_coplanar_z_fighting_pair(&scene, floor, sphere_id, table, 1e-3).is_none());
+
+        // Adjacent side-by-side cubes touching along x=1 (opposite normals +X vs -X) -> ZERO z-fighting.
+        assert!(
+            detect_coplanar_z_fighting_pair(&scene, floor, side_by_side, table, 1e-3).is_none()
+        );
     }
 }
