@@ -60,6 +60,7 @@ pub fn pre_check_command(cmd: &Command, scene: &SceneState) -> Result<(), CoreEr
         // Explicit lock/unlock & read-only/viewport/scene-replace commands stay permitted.
         Command::SetNodeLocked { .. }
         | Command::SetGroupLocked { .. }
+        | Command::RepairStudioScene
         | Command::SelectNode(_)
         | Command::SetViewRenderer { .. }
         | Command::ReplaceSceneState(_)
@@ -429,6 +430,82 @@ pub fn post_check_studio_invariants(scene: &SceneState, cmd: &Command) -> Result
     validate_studio_hierarchy(scene)?;
     validate_studio_unique_sibling_names(scene)?;
     Ok(())
+}
+
+/// Deterministically marks every studio `RenderRefEntry` affected by `(cmd, delta)` as
+/// `dirty = true` so atomic dirty-group saves (`SaveBundleOptions::incremental_dirty_only()`)
+/// never miss a node transform, geometry edit, metadata edit, lock, or undo (`TS2`).
+pub fn mark_affected_groups_dirty(scene: &mut SceneState, cmd: &Command, delta: &UndoDelta) {
+    if scene.render_refs.is_empty() {
+        return;
+    }
+    match cmd {
+        Command::SelectNode(_)
+        | Command::SetViewRenderer { .. }
+        | Command::SetMode(_)
+        | Command::SetShadingMode(_)
+        | Command::SetDraftMode(_)
+        | Command::SetLookDevPreset { .. }
+        | Command::SaveCameraBookmark { .. }
+        | Command::DeleteCameraBookmark { .. }
+        | Command::SetStudioRenderConfig(_)
+        | Command::SetPostProcess(_)
+        | Command::SetSumieSettings(_)
+        | Command::SetEnvironmentSettings(_)
+        | Command::SetLightingSettings(_)
+        | Command::SetNprLookParams { .. }
+        | Command::SetLightDirection { .. } => return,
+        Command::Transaction(cmds) => {
+            if let UndoDelta::Transaction(deltas) = delta {
+                for (c, d) in cmds.iter().zip(deltas.iter()) {
+                    mark_affected_groups_dirty(scene, c, d);
+                }
+            } else {
+                for c in cmds {
+                    mark_affected_groups_dirty(scene, c, delta);
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    if let Some(gp) = infer_command_group_path(scene, cmd, delta) {
+        if let Some(entry) = scene.render_refs.get_mut(&gp) {
+            entry.dirty = true;
+        }
+    }
+    mark_delta_groups_dirty(scene, delta);
+}
+
+/// Marks any `RenderRefEntry` referenced by a reverted or applied [`UndoDelta`] as `dirty = true`.
+pub fn mark_delta_groups_dirty(scene: &mut SceneState, delta: &UndoDelta) {
+    if scene.render_refs.is_empty() {
+        return;
+    }
+    match delta {
+        UndoDelta::Transaction(deltas) => {
+            for d in deltas {
+                mark_delta_groups_dirty(scene, d);
+            }
+        }
+        UndoDelta::RestoreRenderRef { group_path, .. }
+        | UndoDelta::RestoreGroupTypeFile { group_path, .. }
+        | UndoDelta::RestoreGroupLocked { group_path, .. } => {
+            if let Some(entry) = scene.render_refs.get_mut(group_path) {
+                entry.dirty = true;
+            }
+        }
+        _ => {
+            if let Some(nid) = primary_node_id_from_delta(delta) {
+                if let Some(gp) = scene.group_path_for_node(nid).cloned() {
+                    if let Some(entry) = scene.render_refs.get_mut(&gp) {
+                        entry.dirty = true;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Deterministically infers the owning [`GroupPath`] of an applied `(cmd, delta)` pair so every

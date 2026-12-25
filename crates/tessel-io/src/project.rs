@@ -139,6 +139,7 @@ pub(crate) fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoErro
             curr = scene.nodes.get(&id).and_then(|n| n.parent);
         }
     }
+    scene.locked_nodes.retain(|id| scene.nodes.contains_key(id));
     scene.post_process = scene
         .post_process
         .validated()

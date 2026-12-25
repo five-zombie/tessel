@@ -97,14 +97,27 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "project_save",
-            "description": "Atomically save the current editable scene (nodes, palette, rig, animations) to a .tessel project archive inside the allowed export directory (or active authorized workspace root when workspace_id / X-Tessel-Workspace-Id is supplied).",
+            "description": "Atomically save the current editable scene to a modular .tessel or .tesselstudio bundle inside exports/ (or active authorized workspace). For .tesselstudio bundles, performs atomic dirty-group incremental writes by default and emits a deterministic Git-friendly studio/manifest.json.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string" },
+                    "full_rewrite": { "type": "boolean", "description": "Force full content-hash scan instead of O(1) dirty-group fast path (default false)" },
                     "workspace_id": { "type": "string", "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)" }
                 },
                 "required": ["filename"]
+            }
+        }),
+        json!({
+            "name": "project_studio_doctor",
+            "description": "Diagnose and optionally auto-repair a .tesselstudio scene or on-disk bundle: checks orphaned/misplaced nodes, dangling render_refs, type_file mismatches, duplicate sibling names, missing external links, corrupt bundle files, and studio/manifest.json drift. With repair=true, salvages orphans into group-scenes/_recovered/orphans and repairs invariants atomically (undoable on active scene).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repair": { "type": "boolean", "description": "Auto-repair detected structural/bundle issues (default false; read-only diagnostics allowed in View Renderer mode)" },
+                    "filename": { "type": "string", "description": "Optional relative path to an on-disk .tesselstudio bundle directory (omit to diagnose/repair the active in-memory scene)" },
+                    "workspace_id": { "type": "string", "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)" }
+                }
             }
         }),
         json!({

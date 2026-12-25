@@ -1184,6 +1184,7 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             out.push(CausalEntityId::Node(*node_id));
             "SetNodeLocked"
         }
+        Command::RepairStudioScene => "RepairStudioScene",
         Command::RenameNode { node_id, .. } => {
             out.push(CausalEntityId::Node(*node_id));
             "RenameNode"

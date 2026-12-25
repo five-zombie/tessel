@@ -15,9 +15,11 @@ use zip::{CompressionMethod, DateTime, ZipWriter};
 
 use crate::bundle::codec::{compress_zstd, decompress_zstd_bounded, encode_msgpack_named};
 use crate::bundle::{
-    convert_legacy_tessel, inspect_bundle_kind, load_asset_bundle, load_modular_bundle,
-    load_studio_bundle, save_asset_bundle, save_modular_bundle, save_studio_bundle,
+    convert_legacy_tessel, decode_studio_manifest_json, diagnose_studio_bundle_on_disk,
+    inspect_bundle_kind, load_asset_bundle, load_modular_bundle, load_studio_bundle,
+    repair_studio_bundle_on_disk, save_asset_bundle, save_modular_bundle, save_studio_bundle,
     save_studio_bundle_and_mark_clean, BundleKind, LegacyConversionOptions, SaveBundleOptions,
+    STUDIO_MANIFEST_FILENAME,
 };
 use crate::error::IoError;
 use crate::project::{save_tessel_project_atomic, save_tessel_project_with_thumbnail};
@@ -2405,6 +2407,182 @@ fn pn2_bundle_canonical_poly_write_and_legacy_msgpack_alias_roundtrip() {
     assert_eq!(loaded.scene.active_mode, tessel_core::AppMode::Poly);
     assert_eq!(loaded.scene.nodes[&mesh_id].kind, NodeKind::PolyMesh);
     assert!(loaded.scene.lowpoly_meshes.contains_key(&mesh_id));
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn ts2_canonical_manifest_determinism_dirty_group_save_locks_and_on_disk_doctor() {
+    use tessel_core::{Command, GroupPath, GroupTypeFile, HistoryStack, PrimitiveKind, Transform};
+
+    let work_dir = unique_test_dir("ts2_doctor_manifest");
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    history
+        .execute(&mut scene, Command::SetStudioWorkspace(true))
+        .unwrap();
+
+    let main_a = GroupPath::studio_group("zone_a").unwrap();
+    let child_a = main_a.join("props").unwrap();
+    let main_b = GroupPath::studio_group("zone_b").unwrap();
+    let child_b = main_b.join("props").unwrap();
+    for (gp, name) in [
+        (&main_a, "ZoneA"),
+        (&child_a, "PropsA"),
+        (&main_b, "ZoneB"),
+        (&child_b, "PropsB"),
+    ] {
+        history
+            .execute(
+                &mut scene,
+                Command::CreateStudioGroup {
+                    group_path: gp.clone(),
+                    name: name.into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+    }
+
+    history
+        .execute(
+            &mut scene,
+            Command::CreateInStudioChildGroup {
+                child_group_path: child_a.clone(),
+                parent_node: None,
+                command: Box::new(Command::CreatePrimitiveMesh {
+                    name: "CrateA".into(),
+                    kind: PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: PaletteIndex::DEFAULT_ACTIVE,
+                }),
+            },
+        )
+        .unwrap();
+    let crate_a_id = scene.selected_node.unwrap();
+
+    history
+        .execute(
+            &mut scene,
+            Command::CreateInStudioChildGroup {
+                child_group_path: child_b.clone(),
+                parent_node: None,
+                command: Box::new(Command::CreatePrimitiveMesh {
+                    name: "CrateB".into(),
+                    kind: PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: PaletteIndex::DEFAULT_ACTIVE,
+                }),
+            },
+        )
+        .unwrap();
+    let crate_b_id = scene.selected_node.unwrap();
+
+    // Lock crate_a and main_a to verify lock persistence across save/load and canonical manifest.
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeLocked {
+                node_id: crate_a_id,
+                locked: true,
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::SetGroupLocked {
+                group_path: main_a.clone(),
+                locked: true,
+            },
+        )
+        .unwrap();
+
+    // 1. Byte-for-byte deterministic `studio/manifest.json` across two independent saves.
+    let bundle_1 = work_dir.join("det_1.tesselstudio");
+    let bundle_2 = work_dir.join("det_2.tesselstudio");
+    let rep1 = save_studio_bundle(&bundle_1, &scene, &SaveBundleOptions::default()).unwrap();
+    let rep2 = save_studio_bundle(&bundle_2, &scene, &SaveBundleOptions::default()).unwrap();
+    assert!(rep1.manifest_written && rep2.manifest_written);
+    let m1 = fs::read(bundle_1.join("studio").join(STUDIO_MANIFEST_FILENAME)).unwrap();
+    let m2 = fs::read(bundle_2.join("studio").join(STUDIO_MANIFEST_FILENAME)).unwrap();
+    assert_eq!(
+        m1, m2,
+        "studio/manifest.json must be byte-for-byte deterministic"
+    );
+    assert!(m1.ends_with(b"\n"));
+    let parsed = decode_studio_manifest_json(&m1).unwrap();
+    assert_eq!(parsed.group_count, 4);
+    assert!(parsed.locked_nodes.contains(&crate_a_id.0));
+    assert!(parsed.groups["group-scenes/zone_a"].locked);
+
+    // Reload preserves `locked_nodes` and `RenderRefEntry::locked`.
+    let loaded = load_studio_bundle(&bundle_1).unwrap();
+    assert!(loaded.scene.is_node_locked(crate_a_id));
+    assert!(loaded.scene.render_refs[&main_a].locked);
+
+    // 2. Atomic incremental dirty-group save skips clean groups in O(1) and writes only dirty group.
+    let bundle_inc = work_dir.join("incremental.tesselstudio");
+    let first = save_studio_bundle_and_mark_clean(
+        &bundle_inc,
+        &mut scene,
+        &SaveBundleOptions::incremental_dirty_only(),
+    )
+    .unwrap();
+    assert_eq!(first.written_groups, 4);
+
+    // Modify ONLY `crate_b` inside `zone_b/props`.
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeTransform {
+                node_id: crate_b_id,
+                transform: Transform {
+                    translation: Vec3::new(3.0, 0.0, 0.0),
+                    ..Transform::default()
+                },
+            },
+        )
+        .unwrap();
+    let second = save_studio_bundle_and_mark_clean(
+        &bundle_inc,
+        &mut scene,
+        &SaveBundleOptions::incremental_dirty_only(),
+    )
+    .unwrap();
+    assert_eq!(second.written_groups, 1);
+    assert_eq!(second.skipped_groups, 3);
+    assert_eq!(second.written_items, 1);
+    assert_eq!(second.commit_seq, 2);
+
+    // 3. On-disk bundle doctor detects missing manifest, corrupt type_file, and repairs atomically.
+    let manifest_p = bundle_inc.join("studio").join(STUDIO_MANIFEST_FILENAME);
+    fs::remove_file(&manifest_p).unwrap();
+    let tf_p = bundle_inc
+        .join("group-scenes")
+        .join("zone_b")
+        .join("props")
+        .join("type_file");
+    fs::write(&tf_p, "pixel\n").unwrap();
+
+    let diag = diagnose_studio_bundle_on_disk(&bundle_inc, Some(&work_dir)).unwrap();
+    assert!(!diag.healthy);
+    assert!(diag
+        .issues
+        .iter()
+        .any(|i| i.kind == tessel_core::StudioDoctorIssueKind::ManifestDrift));
+    assert!(diag
+        .issues
+        .iter()
+        .any(|i| i.kind == tessel_core::StudioDoctorIssueKind::GroupTypeMismatch));
+
+    let (repaired, saved_opt) = repair_studio_bundle_on_disk(&bundle_inc, Some(&work_dir)).unwrap();
+    assert!(repaired.healthy, "issues: {:?}", repaired.issues);
+    assert!(repaired.repaired_count >= 2);
+    assert!(saved_opt.is_some());
+    assert!(manifest_p.is_file());
+    assert!(load_studio_bundle(&bundle_inc).is_ok());
 
     let _ = fs::remove_dir_all(&work_dir);
 }

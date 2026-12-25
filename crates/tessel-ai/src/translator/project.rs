@@ -4,12 +4,13 @@ use std::sync::mpsc;
 use serde_json::{json, Value};
 use tessel_core::{AppMode, Command, GroupPath, GroupTypeFile, HistoryStack, SceneState};
 use tessel_io::{
-    convert_legacy_tessel, export_scene_to_dir_in_sandbox_with_glb_options,
-    import_module_into_scene, load_modular_bundle, load_tessel_project, resolve_sandbox_file_path,
-    resolve_workspace_path, save_modular_bundle, write_sandbox_bytes_atomic, BundleKind,
-    ContextualGroupPlacement, ExportFormat, ExportPreset, GlbExportOptions,
-    LegacyConversionOptions, ModuleImportOptions, ModuleImportTarget, SaveBundleOptions,
-    WorkspaceEntry,
+    check_external_links_in_scene, convert_legacy_tessel, diagnose_studio_bundle_on_disk,
+    export_scene_to_dir_in_sandbox_with_glb_options, import_module_into_scene, load_modular_bundle,
+    load_tessel_project, repair_studio_bundle_on_disk, resolve_sandbox_file_path,
+    resolve_workspace_path, save_modular_bundle, save_studio_bundle_and_mark_clean,
+    write_sandbox_bytes_atomic, BundleKind, ContextualGroupPlacement, ExportFormat, ExportPreset,
+    GlbExportOptions, LegacyConversionOptions, ModuleImportOptions, ModuleImportTarget,
+    SaveBundleOptions, WorkspaceEntry, STUDIO_MANIFEST_FILENAME,
 };
 
 use super::helpers::{
@@ -204,6 +205,7 @@ pub(super) fn execute(
         }
         "project_save" => {
             let filename = parse_required_filename(args)?;
+            let full_rewrite = parse_opt_bool_default(args, "full_rewrite", false)?;
             let target = resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
             let kind = if scene.is_studio_workspace()
                 || target
@@ -214,8 +216,17 @@ pub(super) fn execute(
             } else {
                 BundleKind::Asset
             };
-            let report = save_modular_bundle(&target, kind, scene, &SaveBundleOptions::default())?;
-            Ok(json!({
+            let report = if kind == BundleKind::Studio {
+                let save_opts = if full_rewrite {
+                    SaveBundleOptions::default()
+                } else {
+                    SaveBundleOptions::incremental_dirty_only()
+                };
+                save_studio_bundle_and_mark_clean(&target, scene, &save_opts)?
+            } else {
+                save_modular_bundle(&target, kind, scene, &SaveBundleOptions::default())?
+            };
+            let mut resp = json!({
                 "ok": true,
                 "output_path": display_sandbox_path(&target, active_workspace),
                 "file_size_bytes": report.total_bytes_written,
@@ -223,8 +234,93 @@ pub(super) fn execute(
                 "bundle_kind": match report.kind {
                     BundleKind::Asset => "asset",
                     BundleKind::Studio => "studio",
+                },
+                "written_groups": report.written_groups,
+                "skipped_groups": report.skipped_groups,
+                "written_items": report.written_items,
+                "skipped_items": report.skipped_items,
+                "written_animations": report.written_animations,
+                "skipped_animations": report.skipped_animations,
+                "removed_files": report.removed_files,
+                "commit_seq": report.commit_seq,
+                "manifest_written": report.manifest_written
+            });
+            if kind == BundleKind::Studio {
+                let manifest_target = target.join("studio").join(STUDIO_MANIFEST_FILENAME);
+                resp["manifest_path"] =
+                    json!(display_sandbox_path(&manifest_target, active_workspace));
+            }
+            Ok(resp)
+        }
+        "project_studio_doctor" => {
+            let repair = parse_opt_bool_default(args, "repair", false)?;
+            let filename = parse_opt_str(args, "filename")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if let Some(fname) = filename {
+                let target = resolve_sandbox_file_path(allowed_export_dir, fname, is_ws)?;
+                let sandbox_root = active_workspace
+                    .map(|ws| ws.root_dir.as_path())
+                    .unwrap_or(allowed_export_dir);
+                if repair {
+                    let (report, save_report) =
+                        repair_studio_bundle_on_disk(&target, Some(sandbox_root))?;
+                    let mut val = serde_json::to_value(&report)?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("ok".into(), Value::Bool(true));
+                        obj.insert("target".into(), json!("bundle"));
+                        obj.insert("repair".into(), Value::Bool(true));
+                        obj.insert(
+                            "path".into(),
+                            json!(display_sandbox_path(&target, active_workspace)),
+                        );
+                        if let Some(sr) = save_report {
+                            obj.insert("commit_seq".into(), json!(sr.commit_seq));
+                            obj.insert("written_groups".into(), json!(sr.written_groups));
+                            obj.insert("skipped_groups".into(), json!(sr.skipped_groups));
+                            obj.insert("manifest_written".into(), json!(sr.manifest_written));
+                        }
+                    }
+                    Ok(val)
+                } else {
+                    let report = diagnose_studio_bundle_on_disk(&target, Some(sandbox_root))?;
+                    let mut val = serde_json::to_value(&report)?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("ok".into(), Value::Bool(true));
+                        obj.insert("target".into(), json!("bundle"));
+                        obj.insert("repair".into(), Value::Bool(false));
+                        obj.insert(
+                            "path".into(),
+                            json!(display_sandbox_path(&target, active_workspace)),
+                        );
+                    }
+                    Ok(val)
                 }
-            }))
+            } else {
+                let search_root = active_workspace
+                    .map(|ws| ws.root_dir.as_path())
+                    .unwrap_or(allowed_export_dir);
+                let mut report = if repair {
+                    let mut preview = scene.clone();
+                    let preview_report = tessel_core::repair_studio_scene(&mut preview)?;
+                    if preview_report.repaired_count > 0 {
+                        history.execute(scene, Command::RepairStudioScene)?;
+                    }
+                    preview_report
+                } else {
+                    tessel_core::diagnose_studio_scene(scene)
+                };
+                check_external_links_in_scene(scene, &[search_root], &mut report);
+                report.recompute_counts();
+                let mut val = serde_json::to_value(&report)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("ok".into(), Value::Bool(true));
+                    obj.insert("target".into(), json!("active_scene"));
+                    obj.insert("repair".into(), Value::Bool(repair));
+                }
+                Ok(val)
+            }
         }
         "project_open" => {
             let filename = parse_required_filename(args)?;

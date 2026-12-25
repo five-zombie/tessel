@@ -18,6 +18,9 @@ use super::codec::{
     MAX_COMPRESSED_FILE_BYTES, MAX_ITEM_BYTES, MAX_META_BYTES, MAX_THUMBNAIL_BYTES,
     MAX_TYPE_FILE_BYTES, STUDIO_FORMAT_ID,
 };
+use super::manifest::{
+    build_studio_canonical_manifest, encode_studio_manifest_json, STUDIO_MANIFEST_FILENAME,
+};
 use super::schema::{
     AnimRefRecord, BundleItemPayload, ItemRefRecord, RigSkeletonPayload, SceneSettingsSnapshot,
     StudioConfigFile, StudioGroupRefRecord, StudioRefFile,
@@ -140,7 +143,10 @@ fn can_skip_clean_group(
     if has_rig && prev.animations.len() != rig_anim_count {
         return false;
     }
-    if !is_regular_non_symlink_file(&group_dir.join("type_file")) {
+    let tf_bytes_ok = read_regular_file_bounded(&group_dir.join("type_file"), MAX_TYPE_FILE_BYTES)
+        .ok()
+        .is_some_and(|b| fnv1a_64(&b) == type_file_hash);
+    if !tf_bytes_ok {
         return false;
     }
     for rec in prev.items.values() {
@@ -359,10 +365,13 @@ pub fn save_studio_bundle(
 
         let mut group_had_writes = false;
 
-        // Write `type_file` only if missing or changed.
+        // Write `type_file` if missing or on-disk bytes differ (defeats external file tampering).
         let tf_path = group_dir.join("type_file");
         let tf_unchanged = prev_group.is_some_and(|pg| pg.type_file_hash == type_file_hash)
-            && is_regular_non_symlink_file(&tf_path);
+            && read_regular_file_bounded(&tf_path, MAX_TYPE_FILE_BYTES)
+                .ok()
+                .as_deref()
+                == Some(type_file_bytes.as_slice());
         if !tf_unchanged {
             write_file_bytes_atomic(&tf_path, &type_file_bytes)?;
             report.total_bytes_written = report
@@ -571,7 +580,8 @@ pub fn save_studio_bundle(
         report.total_bytes_written = report.total_bytes_written.saturating_add(png.len());
     }
 
-    // 8. ATOMIC COMMIT POINT: write `studio/ref` LAST via temp-file + `sync_all` + `rename`.
+    // 8. Write Git-friendly deterministic canonical JSON manifest (`studio/manifest.json`)
+    //    and ATOMIC COMMIT POINT `studio/ref` LAST via temp-file + `sync_all` + `rename`.
     let commit_seq = prev_ref
         .as_ref()
         .map_or(1, |r| r.commit_seq.saturating_add(1));
@@ -586,6 +596,21 @@ pub fn save_studio_bundle(
         revision: scene.revision,
         groups: new_groups.clone(),
     };
+    let canonical_manifest = build_studio_canonical_manifest(scene, &new_ref);
+    let manifest_bytes = encode_studio_manifest_json(&canonical_manifest)?;
+    let manifest_path = studio_dir.join(STUDIO_MANIFEST_FILENAME);
+    let manifest_unchanged = read_regular_file_bounded(&manifest_path, MAX_META_BYTES)
+        .ok()
+        .as_deref()
+        == Some(manifest_bytes.as_slice());
+    if !manifest_unchanged {
+        write_file_bytes_atomic(&manifest_path, &manifest_bytes)?;
+        report.total_bytes_written = report
+            .total_bytes_written
+            .saturating_add(manifest_bytes.len());
+        report.manifest_written = true;
+    }
+
     let ref_bytes = compress_zstd(&encode_msgpack_named(&new_ref)?, zstd_level)?;
     write_file_bytes_atomic(&studio_dir.join("ref"), &ref_bytes)?;
     report.total_bytes_written = report.total_bytes_written.saturating_add(ref_bytes.len());

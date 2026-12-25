@@ -113,6 +113,8 @@ pub struct SceneSettingsSnapshot {
         skip_serializing_if = "tessel_core::SceneAnimationState::is_empty"
     )]
     pub scene_animation: tessel_core::SceneAnimationState,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub locked_nodes: BTreeSet<NodeId>,
 }
 
 fn default_unit_scale() -> f32 {
@@ -197,6 +199,7 @@ impl SceneSettingsSnapshot {
             studio_render_config: scene.studio_render_config,
             view_renderer: scene.view_renderer,
             scene_animation: scene.scene_animation.clone(),
+            locked_nodes: scene.locked_nodes.clone(),
         }
     }
 
@@ -258,6 +261,7 @@ impl SceneSettingsSnapshot {
         scene.studio_render_config = self.studio_render_config;
         scene.view_renderer = self.view_renderer;
         scene.scene_animation = self.scene_animation;
+        scene.locked_nodes = self.locked_nodes;
     }
 }
 

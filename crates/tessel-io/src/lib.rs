@@ -21,18 +21,22 @@ use serde::{Deserialize, Serialize};
 use tessel_core::{NodeId, SceneState};
 
 pub use bundle::{
-    cleanup_legacy_palette, convert_legacy_tessel, detect_legacy_zip_archive,
-    export_modular_group_bytes, export_modular_studio, import_module_into_scene,
-    inspect_bundle_kind, load_asset_bundle, load_modular_bundle, load_studio_bundle,
-    prepare_module_import, save_asset_bundle, save_modular_bundle, save_studio_bundle,
-    save_studio_bundle_and_mark_clean, BundleKind, BundleSaveReport, ContextualGroupPlacement,
-    GodotGroupManifestEntry, GodotStudioManifest, GodotVisibilityRange, ImportedSourceKind,
-    LegacyConversionOptions, LegacyConversionReport, LoadedBundle, ModularExportFormat,
-    ModularExportOptions, ModularExportReport, ModuleImportOptions, ModuleImportReport,
-    ModuleImportTarget, PreparedModuleImport, SaveBundleOptions, ASSET_FORMAT_ID,
-    BUNDLE_SCHEMA_VERSION, DEFAULT_GODOT_MANIFEST_FILENAME, DEFAULT_ZSTD_LEVEL,
-    FAST_AUTOSAVE_ZSTD_LEVEL, GODOT_MODULAR_MANIFEST_FORMAT, GODOT_MODULAR_MANIFEST_SCHEMA_VERSION,
-    MAX_MODULAR_POLY_TRIANGLES, STUDIO_FORMAT_ID,
+    build_studio_canonical_manifest, check_external_links_in_scene, cleanup_legacy_palette,
+    convert_legacy_tessel, decode_studio_manifest_json, detect_legacy_zip_archive,
+    diagnose_studio_bundle_on_disk, encode_studio_manifest_json, export_modular_group_bytes,
+    export_modular_studio, import_module_into_scene, inspect_bundle_kind, load_asset_bundle,
+    load_modular_bundle, load_studio_bundle, prepare_module_import, repair_studio_bundle_on_disk,
+    save_asset_bundle, save_modular_bundle, save_studio_bundle, save_studio_bundle_and_mark_clean,
+    BundleKind, BundleSaveReport, ContextualGroupPlacement, GodotGroupManifestEntry,
+    GodotStudioManifest, GodotVisibilityRange, ImportedSourceKind, LegacyConversionOptions,
+    LegacyConversionReport, LoadedBundle, ModularExportFormat, ModularExportOptions,
+    ModularExportReport, ModuleImportOptions, ModuleImportReport, ModuleImportTarget,
+    PreparedModuleImport, SaveBundleOptions, StudioCanonicalManifest, StudioManifestAnimEntry,
+    StudioManifestGroupEntry, StudioManifestItemEntry, ASSET_FORMAT_ID, BUNDLE_SCHEMA_VERSION,
+    DEFAULT_GODOT_MANIFEST_FILENAME, DEFAULT_ZSTD_LEVEL, FAST_AUTOSAVE_ZSTD_LEVEL,
+    GODOT_MODULAR_MANIFEST_FORMAT, GODOT_MODULAR_MANIFEST_SCHEMA_VERSION,
+    MAX_MODULAR_POLY_TRIANGLES, STUDIO_FORMAT_ID, STUDIO_MANIFEST_FILENAME, STUDIO_MANIFEST_FORMAT,
+    STUDIO_MANIFEST_SCHEMA_VERSION,
 };
 pub use error::IoError;
 pub use gltf::{

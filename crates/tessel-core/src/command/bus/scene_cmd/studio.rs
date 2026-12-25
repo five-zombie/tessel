@@ -118,6 +118,14 @@ pub(super) fn try_apply(
                 previous,
             }
         }
+        Command::RepairStudioScene => {
+            let previous = scene.clone();
+            if let Err(err) = crate::scene::repair_studio_scene(scene) {
+                *scene = previous;
+                return Err(err);
+            }
+            UndoDelta::RestoreSceneState(Arc::new(previous))
+        }
         Command::ImportModuleGroup {
             group_path,
             type_file,

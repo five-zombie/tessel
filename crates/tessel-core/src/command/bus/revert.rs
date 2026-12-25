@@ -1366,6 +1366,7 @@ impl UndoDelta {
         }
         super::bump_mesh_versions_for_delta(self, scene);
         super::bump_generation_counters_for_delta(self, scene);
+        crate::command::studio_gate::mark_delta_groups_dirty(scene, self);
         scene.mark_command_revision();
         Ok(())
     }

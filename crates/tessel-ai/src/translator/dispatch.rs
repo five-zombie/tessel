@@ -115,6 +115,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "project",
+        action: "studio_doctor",
+        legacy_name: "project_studio_doctor",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "project",
         action: "open",
         legacy_name: "project_open",
         inner_action_key: None,

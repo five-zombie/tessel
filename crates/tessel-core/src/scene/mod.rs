@@ -10,6 +10,7 @@ pub mod scatter;
 pub mod spatial;
 mod state;
 pub mod studio;
+pub mod studio_doctor;
 pub mod studio_hierarchy;
 pub mod transform_cache;
 pub mod virtual_studio;
@@ -63,6 +64,10 @@ pub use studio::{
     BatchingMode, CollisionProfile, GroupPath, GroupTypeFile, OccluderRole, PolyTierProfile,
     RenderRefEntry, StudioRenderConfig, ViewRendererHelper, ViewRendererState,
     MAX_GROUP_PATH_DEPTH, MAX_GROUP_PATH_LEN, SINGLE_ASSET_GROUP_PATH, STUDIO_GROUPS_PREFIX,
+};
+pub use studio_doctor::{
+    diagnose_studio_scene, repair_studio_scene, StudioDoctorIssue, StudioDoctorIssueKind,
+    StudioDoctorRepair, StudioDoctorReport, StudioDoctorSeverity,
 };
 pub use studio_hierarchy::{
     allocate_unique_sibling_name, collect_node_subtree_ids, is_node_studio_child_group_root,

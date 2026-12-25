@@ -774,6 +774,9 @@ pub enum Command {
         group_path: crate::scene::GroupPath,
         locked: bool,
     },
+    /// Deterministically repairs structural `.tesselstudio` hierarchy, `render_refs`, `type_file`,
+    /// and duplicate sibling names atomically (`TS2`).
+    RepairStudioScene,
     RenameNode {
         node_id: NodeId,
         name: String,
@@ -1729,6 +1732,7 @@ impl Command {
                 let _ = delta.revert(scene);
                 return Err(err);
             }
+            crate::command::studio_gate::mark_affected_groups_dirty(scene, self, &delta);
         }
         Ok(delta)
     }
@@ -1743,6 +1747,7 @@ impl Command {
             | Self::SetNodeParent { .. }
             | Self::SetNodeLocked { .. }
             | Self::SetGroupLocked { .. }
+            | Self::RepairStudioScene
             | Self::SetLightDirection { .. }
             | Self::SetShadingMode(..)
             | Self::SetDraftMode(..)

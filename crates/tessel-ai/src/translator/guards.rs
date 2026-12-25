@@ -94,6 +94,10 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
         }
+        "project_studio_doctor" => !args
+            .get("repair")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         _ => false,
     }
 }
@@ -137,6 +141,7 @@ pub(super) fn enforce_locked_guard(
                 | "project_open"
                 | "project_restore"
                 | "project_convert_legacy"
+                | "project_studio_doctor"
                 | "history_undo"
                 | "history_redo"
                 | "tessel_change_history"

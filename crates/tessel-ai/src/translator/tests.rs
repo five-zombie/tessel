@@ -15179,3 +15179,214 @@ fn ts1_studio_invariant_gate_mcp_locks_clear_conversion_and_unified_history() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ts2_studio_doctor_mcp_dirty_group_save_and_canonical_manifest() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join(format!(
+        "tessel_ts2_mcp_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    execute_tool_call(
+        "project",
+        &json!({
+            "action": "new",
+            "workspace_kind": "tesselstudio",
+            "type_file": "low-poly",
+            "group_name": "alpha",
+            "child_group_name": "props"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "Crate", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let crate_id = scene.selected_node.unwrap();
+
+    // Create a second MainGroup/ChildGroup to verify dirty-group skipping on MCP project(save).
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "create_studio_group",
+            "main_group_name": "beta",
+            "child_group_name": "props",
+            "type_file": "low-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "Barrel", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    let save1 = execute_tool_call(
+        "project",
+        &json!({ "action": "save", "filename": "city.tesselstudio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(save1["ok"], true);
+    assert_eq!(save1["bundle_kind"], "studio");
+    assert_eq!(save1["written_groups"], 4);
+    assert_eq!(save1["manifest_written"], true);
+    assert!(dir.join("city.tesselstudio/studio/manifest.json").is_file());
+
+    // Mutate only alpha's crate -> incremental save skips clean groups!
+    execute_tool_call(
+        "scene_node",
+        &json!({ "action": "set_node_transform", "node_id": crate_id.0, "position": [4.0, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let save2 = execute_tool_call(
+        "project",
+        &json!({ "action": "save", "filename": "city.tesselstudio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(save2["written_groups"], 1);
+    assert_eq!(save2["skipped_groups"], 3);
+
+    // View Renderer read-only mode allows studio_doctor(repair=false) and blocks repair=true!
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let ro_diag = execute_tool_call(
+        "project",
+        &json!({ "action": "studio_doctor", "repair": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(ro_diag["healthy"], true);
+    let ro_err = execute_tool_call(
+        "project",
+        &json!({ "action": "studio_doctor", "repair": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(ro_err.structured_code(), "VIEW_RENDERER_READ_ONLY");
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // Inject an orphaned root node & missing reference plane -> diagnose then auto-repair via MCP!
+    let orphan_id = scene.allocate_node_id();
+    scene.nodes.insert(
+        orphan_id,
+        tessel_core::SceneNode {
+            id: orphan_id,
+            name: "StrayCube".into(),
+            kind: tessel_core::NodeKind::PolyMesh,
+            visible: true,
+            parent: None,
+            transform: tessel_core::Transform::default(),
+        },
+    );
+    scene.lowpoly_meshes.insert(
+        orphan_id,
+        std::sync::Arc::new(tessel_core::mesh::ops::create_primitive(
+            tessel_core::PrimitiveKind::Cube,
+            1.0,
+            tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+        )),
+    );
+    scene
+        .reference_planes
+        .push(tessel_core::ReferenceImagePlane {
+            name: "MissingRef".into(),
+            path: "refs/does_not_exist.png".into(),
+            position: [0.0, 0.0, 0.0],
+            size: [1.0, 1.0],
+            opacity: 0.5,
+        });
+
+    let diag = execute_tool_call(
+        "project",
+        &json!({ "action": "studio_doctor", "repair": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(diag["healthy"], false);
+    assert!(diag["error_count"].as_u64().unwrap() >= 1);
+    assert!(diag["warning_count"].as_u64().unwrap() >= 1);
+
+    let repaired = execute_tool_call(
+        "project",
+        &json!({ "action": "studio_doctor", "repair": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(repaired["healthy"], true);
+    assert!(repaired["repaired_count"].as_u64().unwrap() >= 1);
+    assert!(scene.nodes.contains_key(&orphan_id));
+    assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+
+    // On-disk bundle doctor via `filename` also works cleanly!
+    std::fs::remove_file(dir.join("city.tesselstudio/studio/manifest.json")).unwrap();
+    let disk_diag = execute_tool_call(
+        "project",
+        &json!({ "action": "studio_doctor", "filename": "city.tesselstudio", "repair": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert!(disk_diag["warning_count"].as_u64().unwrap() >= 1);
+    let disk_fix = execute_tool_call(
+        "project",
+        &json!({ "action": "studio_doctor", "filename": "city.tesselstudio", "repair": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(disk_fix["healthy"], true);
+    assert!(dir.join("city.tesselstudio/studio/manifest.json").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
