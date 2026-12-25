@@ -261,6 +261,7 @@ pub fn tool_annotations_for_name(name: &str) -> Value {
             | "camera_get"
             | "camera_list_bookmarks"
             | "viewport_screenshot_read_chunk"
+            | "project_describe_tiers"
             | "project_prefab_list"
             | "workspace_verify"
             | "workspace_list_files"
@@ -335,10 +336,10 @@ fn enrich_tool_annotations(tools: &mut [Value]) {
     }
 }
 
-/// Returns all 314 flat legacy tool schemas (retained internally for backward-compatibility
+/// Returns all 315 flat legacy tool schemas (retained internally for backward-compatibility
 /// validation and parity testing).
 pub fn legacy_tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(314);
+    let mut tools = Vec::with_capacity(315);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -540,7 +541,7 @@ mod tests {
         assert!(!names.contains("workspace_list"));
 
         let legacy_defs = super::legacy_tool_definitions();
-        assert_eq!(legacy_defs.len(), 314);
+        assert_eq!(legacy_defs.len(), 315);
         let legacy_names: HashSet<&str> = legacy_defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -4246,7 +4247,7 @@ mod tests {
         let legacy = super::legacy_tool_definitions();
 
         assert_eq!(grouped.len(), 17);
-        assert_eq!(legacy.len(), 314);
+        assert_eq!(legacy.len(), 315);
 
         let grouped_bytes = serde_json::to_vec(&grouped)
             .expect("serialize grouped tools")
@@ -4312,7 +4313,7 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|n| n.as_str()).map(|n| (n, d)))
             .collect();
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 314);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 315);
 
         for entry in GROUPED_TOOL_DISPATCH {
             let desc = super::schema_registry::describe_action(entry.group, entry.action, None)
@@ -4407,8 +4408,8 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(legacy_names.len(), 314);
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 314);
+        assert_eq!(legacy_names.len(), 315);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 315);
 
         let mut seen_group_actions = HashSet::new();
         let mut seen_legacy = HashSet::new();
@@ -5163,7 +5164,7 @@ mod tests {
         )
         .expect("project describe group");
         assert_eq!(summary["ok"], json!(true));
-        assert_eq!(summary["action_count"], json!(17));
+        assert_eq!(summary["action_count"], json!(18));
 
         let single = execute_tool_call(
             "project",
@@ -6276,5 +6277,113 @@ mod tests {
         assert_eq!(idle["froude_number"], json!(0.0));
         assert_eq!(idle["duty_factor"], json!(1.0));
         assert_eq!(idle["stride_length_m"], json!(0.0));
+    }
+
+    #[test]
+    fn dt1_mcp_tiers_resource_describe_tiers_and_describe_metadata() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_dt1_mcp_test");
+
+        // 1. `resources/list` exposes `tessel://tiers`.
+        let list_res = dispatch_mcp_message(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "resources/list"}),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("resources/list");
+        let resources = list_res["result"]["resources"].as_array().unwrap();
+        assert!(resources.iter().any(|r| r["uri"] == "tessel://tiers"));
+
+        // 2. `resources/read` on `tessel://tiers` returns all 6 authoritative tiers.
+        let tiers_res = dispatch_mcp_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": { "uri": "tessel://tiers" }
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("resources/read tessel://tiers");
+        let tiers_doc: serde_json::Value =
+            serde_json::from_str(tiers_res["result"]["contents"][0]["text"].as_str().unwrap())
+                .expect("valid tiers json");
+        assert_eq!(tiers_doc["ok"], json!(true));
+        assert_eq!(tiers_doc["tier_count"], json!(6));
+        assert_eq!(
+            tiers_doc["by_type_file"]["low-poly"]["max_triangles_per_mesh"],
+            json!(10_000)
+        );
+        assert_eq!(
+            tiers_doc["by_type_file"]["mid-high-poly"]["max_triangles_per_mesh"],
+            json!(250_000)
+        );
+        assert_eq!(tiers_doc["rejected_type_files"], json!(["high-poly"]));
+
+        // 3. `project(action="describe_tiers")` works both unfiltered and filtered, even in View Renderer mode.
+        scene.view_renderer.active = true;
+        let full_tool = execute_tool_call(
+            "project",
+            &json!({ "action": "describe_tiers" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("project(describe_tiers) allowed in View Renderer");
+        assert_eq!(full_tool["tier_count"], json!(6));
+
+        let single_tool = execute_tool_call(
+            "project",
+            &json!({ "action": "describe_tiers", "type_file": "mid-poly" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("project(describe_tiers, mid-poly)");
+        assert_eq!(single_tool["type_file"], json!("mid-poly"));
+        assert_eq!(
+            single_tool["spec"]["max_triangles_per_mesh"],
+            json!(100_000)
+        );
+        assert!(execute_tool_call(
+            "project",
+            &json!({ "action": "describe_tiers", "type_file": "high-poly" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+
+        // 4. `<group>(action="describe", target_action=...)` includes domain, allowed_type_files, tier_limits.
+        let desc_sculpt = execute_tool_call(
+            "mesh_edit",
+            &json!({ "action": "describe", "target_action": "sculpt_stroke" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("describe mesh_edit.sculpt_stroke");
+        assert_eq!(desc_sculpt["domain"], json!("poly"));
+        assert_eq!(
+            desc_sculpt["allowed_type_files"],
+            json!(["low-mid-poly", "mid-poly", "mid-high-poly"])
+        );
+        assert!(desc_sculpt["tier_limits"]["mid-poly"]["max_triangles_per_mesh"] == json!(100_000));
+
+        let desc_voxel = execute_tool_call(
+            "voxel",
+            &json!({ "action": "describe", "target_action": "fill_box" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("describe voxel.fill_box");
+        assert_eq!(desc_voxel["domain"], json!("voxel"));
+        assert_eq!(desc_voxel["allowed_type_files"], json!(["voxel"]));
+        assert!(desc_voxel["tier_limits"]["voxel"]["max_voxel_coord_abs"].is_number());
     }
 }

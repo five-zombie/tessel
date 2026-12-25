@@ -99,8 +99,14 @@ pub const GROUPED_TOOL_NAMES: [&str; 17] = [
 /// Complete 1:1 canonical dispatch table covering all 299 legacy tools across the 17 domain tools.
 pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     // -------------------------------------------------------------------------
-    // 1. project (13) — ToolMode::Project
+    // 1. project (18) — ToolMode::Project
     // -------------------------------------------------------------------------
+    GroupedActionEntry {
+        group: "project",
+        action: "describe_tiers",
+        legacy_name: "project_describe_tiers",
+        inner_action_key: None,
+    },
     GroupedActionEntry {
         group: "project",
         action: "new",

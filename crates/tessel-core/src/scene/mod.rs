@@ -70,8 +70,9 @@ pub use studio::{
     default_type_file_for_mode, validate_group_type_file_transition, validate_type_file_for_mode,
     BatchingMode, CollisionProfile, GroupLoadState, GroupPath, GroupTypeFile, LinkedModuleOverride,
     LinkedModuleRef, OccluderRole, PolyTierProfile, RenderRefEntry, SectionPlaneState,
-    StudioRenderConfig, ViewRendererHelper, ViewRendererState, MAX_GROUP_PATH_DEPTH,
-    MAX_GROUP_PATH_LEN, SINGLE_ASSET_GROUP_PATH, STUDIO_GROUPS_PREFIX,
+    StudioRenderConfig, TierCapabilityMatrix, TierCapabilitySpec, ViewRendererHelper,
+    ViewRendererState, MAX_GROUP_PATH_DEPTH, MAX_GROUP_PATH_LEN, SINGLE_ASSET_GROUP_PATH,
+    STUDIO_GROUPS_PREFIX,
 };
 pub use studio_doctor::{
     diagnose_studio_scene, repair_studio_scene, StudioDoctorIssue, StudioDoctorIssueKind,

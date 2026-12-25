@@ -30,7 +30,7 @@ pub use workspace::{
 const MCP_SERVER_INSTRUCTIONS: &str = "\
 Tessel is a 3D & 2D asset creation studio (Pixel, Voxel, Poly, Character) using a Right-Handed +Y Up, +Z Front coordinate system (1 voxel = 0.1m; Left = +X, Right = -X).
 Recommended workflow:
-0. Progressive Disclosure: `tools/list` exposes 17 compact domain routers. For exact parameter schemas of any action, call `<group>(action=\"describe\", target_action=\"<action>\")` (or batch `actions: [...]`) or read `tessel://tools/{group}/{action}` (all 299 legacy tool names also work directly).
+0. Progressive Disclosure: `tools/list` exposes 17 compact domain routers. For exact parameter schemas of any action (including `domain`, `allowed_type_files`, and `tier_limits`), call `<group>(action=\"describe\", target_action=\"<action>\")` (or batch `actions: [...]`) or read `tessel://tools/{group}/{action}` (all legacy tool names also work directly). Read `tessel://tiers` or call `project(action=\"describe_tiers\")` for the authoritative 6-tier domain & poly capability matrix.
 1. Call `scene_inspect` (supports `group_path`, `limit`/`offset` pagination, `include_bounds: false` to read O(1) `studio/ref` `world_aabb`, `summary_only`, and `include_palette: false`) or read `tessel://scene/summary`, `tessel://palette/current`, and `tessel://recipes/scene_batch` before editing, or call `scene_clear` to start fresh. Add custom colors to slots 1..=255 with `palette_set_color` (`rgb` or `hex` `#RRGGBB`/`#RRGGBBAA`, optional `alpha`/`roughness`/`metallic`/`emissive`). Use `tessel_change` (paginated `max_targets` 250–500, `execution_deadline_ms` 2500ms, `gpu_rebuild_budget <= 32`, `cursor`/`next_cursor`, `dry_run`, zero-clone Delta-Journal rollback) or `scene_batch` (up to 512 calls, `\"$N.field\"` chaining) for fast multi-step builds, `project_import_module` (contextual `.tessel`/`.glb`/`.obj` import rejecting nested `.tesselstudio`), `project_convert_legacy` (legacy v1/v2 `.tessel` converter with `.bak`), `viewport_set_view_renderer` (strict read-only walkthrough lock + `camera_walk_noclip`/`spawn_character_helper`), `scene_select_node` to focus a node, `scene_rename_node` to label parts, `scene_set_node_transform` to pose nodes, `scene_set_parent` to group, `scene_set_lighting` for studio key light, and `scene_add_light` / `scene_update_light` / `scene_list_lights` for multi-light `point` / `spot` / `rim` nodes, and `scene_add_decal` for screen-space depth-projected surface decals (`crack`/`moss`/`stain`/`custom`).
 2. Pixel & Voxel modes: in Pixel mode use `pixel_create_canvas` (default 32×32, up to 4096×4096, Top-Left origin), `pixel_resize_canvas`, `pixel_add_layer`, `pixel_set_layer` (`visible`/`opacity`), `pixel_delete_layer`, `pixel_rename_layer`, `pixel_reorder_layer`, `pixel_merge_layer_down`, `pixel_set_onion_skin`, `pixel_draw` (`mirror_x`/`mirror_y`, `palette_index: null` to erase), `pixel_draw_line`, `pixel_draw_rect`, `pixel_draw_circle`, `pixel_draw_ellipse`, `pixel_flood_fill` (contiguous or `global: true`), `pixel_add_frame`, `pixel_set_active_frame`, `pixel_delete_frame`, `pixel_duplicate_frame`, `pixel_reorder_frame`, `pixel_set_fps`, `pixel_inspect`, `pixel_export_sprite_sheet`, and `pixel_convert_to_voxel`. In Voxel mode use `voxel_create_volume`, `voxel_set_voxels`, `voxel_fill_box`, `voxel_fill_ellipsoid` (bounds ±256, `palette_index: null` to carve, `mirror_x`/`mirror_y`/`mirror_z`), `voxel_inspect`, `voxel_import` (`.vox`), and `voxel_convert_to_lowpoly` (blocky `greedy` or organic `dual_contouring`/`laplacian` smooth remesh).
 3. Poly mode (low-poly through mid-high-poly): build rotational shapes (helmets, visors, boots, domes) with `mesh_create_lathe` (`profile`, `segments`, `angle_deg`, `cap_ends`), build flat/extruded silhouettes (neckties, armor plates, buckles, weapons) with `mesh_create_extruded_polygon` (`points`, `depth`), build tapered organic shapes (torsos, limbs, backpacks, stocks) with `mesh_create_loft` (`sections`, `cap_ends`), generate poly heightmap/fBm terrains with `mesh_create_terrain` (`width`, `depth`, `subdiv_x`, `subdiv_z`, `height_scale`, `heights`, `palette_bands`), create bespoke geometry via `mesh_create_raw` (`vertices`, `faces` with per-face `palette_index` & optional `uvs`), compose primitives via `mesh_create_primitive` (`cube`, `plane`, `cylinder`, `cone`, `sphere`, `torus`, `capsule`; `size` accepts scalar >= 0.0005 or `[sx, sy, sz]`; optional `segments`, `smooth_shading`, `auto_smooth_angle_deg`; `anchor`: `\"bottom\"` default, `\"center\"`, or `\"top\"`), generate curved straps/cables with `mesh_create_curve_tube`, create alpha-textured crossed-plane or camera-facing cards (steam, foliage, flame, glow) with `mesh_create_billboard`, join parts with `mesh_join`, run manifold-safe CSG Booleans (`union`/`difference`/`intersection`) with `mesh_boolean`, bridge edge loops or run local SDF smooth-min voxel-remesh unions (`edge_loop`/`voxel_remesh`) with `mesh_bridge`, bake transforms before mirroring/bending via `mesh_apply_transform`, mirror symmetrically with `mesh_mirror`, collapse center seams with `mesh_weld_vertices`, fix inside-out faces with `mesh_flip_normals`, deform with `mesh_taper` / `mesh_bend`, shift pivots with `mesh_set_origin`, subdivide locally with `mesh_subdivide_face`, paint per-face colors with `mesh_set_face_material`, batch-update vertices with `mesh_set_vertices`, inspect with `mesh_inspect`, bevel/inset/extrude (`mesh_inset_face` & `mesh_extrude_face` with `mirror_x: true`, `mesh_bevel`), sculpt (`mesh_sculpt_stroke` with `smooth`/`inflate`/`grab`/`crease`/`flatten`/`pinch`/`draw_sharp`, `mesh_translate_face`, `mesh_move_vertices` with `mirror_x: true` & proportional falloff, `mesh_set_vertex`), author blend shapes (`mesh_morph_delta` with `vertex_ids` or spatial `bounds_min`/`bounds_max`), project UVs (`mesh_project_uvs`), auto-unwrap organic meshes into overlap-free packed islands (`mesh_unwrap_auto` with `angle_limit_deg`, LSCM `conformal`, `island_margin`, `normalize_texel_density`, `write_seams`), bake CPU AO/Curvature/Thickness/Normal & Single-Bounce GI Lightmap / Vertex Bounce maps (`mesh_bake_maps` with `maps: [\"lightmap\"|\"vertex_gi\"]`, `direct_intensity`, `bounce_intensity`, `sky_intensity`, `include_scene_occluders`, auto-attaches glTF `occlusionTexture`/`COLOR_0`/lightmap preview, Polycount Guard protected), generate procedural wear/dirt textures (`mesh_fill_smart_material`), manage non-destructive paint layers (`mesh_layer_add`, `mesh_layer_set`, `mesh_layer_delete`, `mesh_layer_list`), paint 3D textures (`mesh_fill_texture`, `mesh_paint_spot` with soft `falloff`/`hardness`/`opacity`, `mirror_x: true`, `across_seams: true`, `radius_world`, and `camera_pos` visibility culling, `mesh_paint_line`, `mesh_paint_rect`, `mesh_load_texture` & `mesh_load_normal_map` supporting `.png`/`.jpg`/`.tga`/`.tiff`/`.exr`), author NPR data (`mesh_set_vertex_colors` for `COLOR_0`, `mesh_set_crease_edges`, `mesh_validate_topology`), tune PBR/NPR (`mesh_set_material` with `cast_shadow`, `receive_shadow`, `alpha_mode`, `alpha_cutoff`, `unlit`), and smooth (`mesh_smooth_subdivide` with Polycount Guard & structured warnings, `mesh_set_shading`).
@@ -419,6 +419,11 @@ pub fn dispatch_mcp_message_with_renderer(
                     "uri": "tessel://tools",
                     "name": "Grouped Tool Schema Catalog",
                     "mimeType": "application/json"
+                },
+                {
+                    "uri": "tessel://tiers",
+                    "name": "Authoritative Domain & Poly Tier Capability Matrix",
+                    "mimeType": "application/json"
                 }
             ]
         })),
@@ -488,6 +493,25 @@ pub fn dispatch_mcp_message_with_renderer(
                             "uri": uri,
                             "mimeType": "application/json",
                             "text": catalog.to_string()
+                        }]
+                    }))
+                }
+                "tessel://tiers" => {
+                    let wk = if scene.is_studio_workspace() {
+                        "tesselstudio"
+                    } else {
+                        "tessel"
+                    };
+                    let doc = crate::tools::schema_registry::describe_tiers_json(
+                        Some(scene.active_type_file()),
+                        Some(wk),
+                        None,
+                    );
+                    Ok(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": doc.to_string()
                         }]
                     }))
                 }

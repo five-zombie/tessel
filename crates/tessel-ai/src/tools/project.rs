@@ -64,6 +64,20 @@ pub(super) fn project_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "project_describe_tiers",
+            "description": "Return the authoritative capability and limit matrix for all 6 Tessel type_file contracts (pixel, voxel, low-poly, low-mid-poly, mid-poly, mid-high-poly), or filter to a single type_file. Read-only; mirrors tessel://tiers and is always allowed in View Renderer mode.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type_file": {
+                        "type": "string",
+                        "enum": ["pixel", "voxel", "low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"],
+                        "description": "Optional specific type_file to inspect (omit to return the full 6-tier capability matrix)"
+                    }
+                }
+            }
+        }),
+        json!({
             "name": "project_new",
             "description": "Reset the active scene and undo history to a fresh empty standalone '.tessel' asset or modular '.tesselstudio' assembly workspace (optionally setting starting mode, medium/polygon-tier type_file lock, and initial studio MainGroup/ChildGroup).",
             "inputSchema": {

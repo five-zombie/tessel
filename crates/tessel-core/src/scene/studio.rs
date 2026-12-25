@@ -35,6 +35,54 @@ pub struct PolyTierProfile {
     pub default_auto_smooth_angle_deg: f32,
 }
 
+/// Authoritative capability & limit specification for a single [`GroupTypeFile`] (`DT1`, `#21`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TierCapabilitySpec {
+    pub type_file: GroupTypeFile,
+    pub label: String,
+    pub domain: String,
+    pub is_poly: bool,
+    pub entity_kind: String,
+    pub allowed_node_kinds: Vec<String>,
+    pub max_triangles_per_mesh: usize,
+    pub preflight_default_max_triangles: usize,
+    pub allows_dense_sculpt_or_smooth_subdivide: bool,
+    pub max_smooth_subdivide_levels: u32,
+    pub allows_volumetric_sdf_remesh: bool,
+    pub allows_sdf_cutout: bool,
+    pub allows_morph_targets: bool,
+    pub allows_cloth_bone_grid: bool,
+    pub allows_advanced_weight_paint: bool,
+    pub max_skin_influences: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upgrade_target: Option<GroupTypeFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_radial_segments: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_sphere_rings: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_smooth_shading: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_auto_smooth_angle_deg: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_canvas_dim: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_voxel_coord_abs: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_vox_export_dim: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_greedy_mesh_span: Option<i32>,
+}
+
+/// Authoritative matrix covering all 6 canonical [`GroupTypeFile`] contracts (`DT1`, `#21`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TierCapabilityMatrix {
+    pub schema_version: u32,
+    pub poly_entry_tiers: Vec<GroupTypeFile>,
+    pub rejected_type_files: Vec<String>,
+    pub tiers: Vec<TierCapabilitySpec>,
+}
+
 /// Nano-Unit: Cross-medium and geometry-tier contract stored in each group's `type_file`.
 ///
 /// Locks a `group-scene` or `child-group` to exactly one medium/tier and explicitly excludes
@@ -287,6 +335,73 @@ impl GroupTypeFile {
             cap
         } else {
             crate::mesh::DEFAULT_POLYGUARD_HARD_MAX_TRIANGLES
+        }
+    }
+
+    /// Canonical domain bucket for this `type_file` (`"pixel"`, `"voxel"`, or `"poly"`) (`DT1`, `#21`).
+    pub const fn domain(self) -> &'static str {
+        match self {
+            Self::Pixel => "pixel",
+            Self::Voxel => "voxel",
+            Self::LowPoly | Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly => "poly",
+        }
+    }
+
+    /// Node kinds permitted inside a group locked to this `type_file` (`DT1`, `#21`).
+    pub const fn allowed_node_kind_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Pixel => &["Group", "PixelCanvas"],
+            Self::Voxel => &["Group", "VoxelVolume", "RigRoot", "Light", "Decal"],
+            Self::LowPoly | Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly => {
+                &["Group", "PolyMesh", "RigRoot", "Light", "Decal"]
+            }
+        }
+    }
+
+    /// Builds the authoritative [`TierCapabilitySpec`] for this `type_file` (`DT1`, `#21`).
+    pub fn capability_spec(self) -> TierCapabilitySpec {
+        let poly = self.poly_tier_profile();
+        TierCapabilitySpec {
+            type_file: self,
+            label: self.label().to_string(),
+            domain: self.domain().to_string(),
+            is_poly: self.is_poly(),
+            entity_kind: self.mesh_entity_kind().to_string(),
+            allowed_node_kinds: self
+                .allowed_node_kind_names()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            max_triangles_per_mesh: self.max_triangles_per_mesh(),
+            preflight_default_max_triangles: self.preflight_default_max_triangles(),
+            allows_dense_sculpt_or_smooth_subdivide: self.allows_dense_sculpt_or_smooth_subdivide(),
+            max_smooth_subdivide_levels: self.max_smooth_subdivide_levels(),
+            allows_volumetric_sdf_remesh: self.allows_volumetric_sdf_remesh(),
+            allows_sdf_cutout: self.is_poly(),
+            allows_morph_targets: self.allows_morph_targets(),
+            allows_cloth_bone_grid: self.allows_cloth_bone_grid(),
+            allows_advanced_weight_paint: self.allows_advanced_weight_paint(),
+            max_skin_influences: self.max_skin_influences(),
+            upgrade_target: self.upgrade_target(),
+            default_radial_segments: poly.map(|p| p.default_radial_segments),
+            default_sphere_rings: poly.map(|p| p.default_sphere_rings),
+            default_smooth_shading: poly.map(|p| p.default_smooth_shading),
+            default_auto_smooth_angle_deg: poly.map(|p| p.default_auto_smooth_angle_deg),
+            max_canvas_dim: (self == Self::Pixel).then_some(crate::pixel::MAX_PIXEL_CANVAS_DIM),
+            max_voxel_coord_abs: (self == Self::Voxel).then_some(crate::voxel::MAX_VOXEL_COORD_ABS),
+            max_vox_export_dim: (self == Self::Voxel).then_some(crate::voxel::VOX_MAX_DIM),
+            max_greedy_mesh_span: (self == Self::Voxel)
+                .then_some(crate::voxel::GREEDY_MESH_MAX_SPAN),
+        }
+    }
+
+    /// Builds the authoritative [`TierCapabilityMatrix`] for all 6 canonical `type_file`s (`DT1`, `#21`).
+    pub fn capability_matrix() -> TierCapabilityMatrix {
+        TierCapabilityMatrix {
+            schema_version: 1,
+            poly_entry_tiers: Self::POLY_ENTRY_TIERS.to_vec(),
+            rejected_type_files: vec!["high-poly".to_string()],
+            tiers: Self::ALL.iter().map(|t| t.capability_spec()).collect(),
         }
     }
 }
@@ -1601,5 +1716,62 @@ mod tests {
         );
         assert_eq!(studio_scene.active_mode_label(), "Mid-High-Poly");
         assert_eq!(studio_scene.active_preflight_max_triangles(), 250_000);
+    }
+
+    #[test]
+    fn dt1_capability_matrix_covers_all_six_type_files_and_domain_limits() {
+        let matrix = GroupTypeFile::capability_matrix();
+        assert_eq!(matrix.schema_version, 1);
+        assert_eq!(matrix.tiers.len(), 6);
+        assert_eq!(
+            matrix.poly_entry_tiers,
+            vec![GroupTypeFile::LowPoly, GroupTypeFile::MidPoly]
+        );
+        assert_eq!(matrix.rejected_type_files, vec!["high-poly".to_string()]);
+
+        let pixel = &matrix.tiers[0];
+        assert_eq!(pixel.type_file, GroupTypeFile::Pixel);
+        assert_eq!(pixel.domain, "pixel");
+        assert!(!pixel.is_poly);
+        assert_eq!(pixel.max_triangles_per_mesh, 0);
+        assert_eq!(
+            pixel.max_canvas_dim,
+            Some(crate::pixel::MAX_PIXEL_CANVAS_DIM)
+        );
+        assert!(pixel.max_voxel_coord_abs.is_none());
+
+        let voxel = &matrix.tiers[1];
+        assert_eq!(voxel.type_file, GroupTypeFile::Voxel);
+        assert_eq!(voxel.domain, "voxel");
+        assert!(!voxel.is_poly);
+        assert_eq!(voxel.max_skin_influences, 1);
+        assert_eq!(
+            voxel.max_voxel_coord_abs,
+            Some(crate::voxel::MAX_VOXEL_COORD_ABS)
+        );
+        assert_eq!(voxel.max_vox_export_dim, Some(crate::voxel::VOX_MAX_DIM));
+        assert_eq!(
+            voxel.max_greedy_mesh_span,
+            Some(crate::voxel::GREEDY_MESH_MAX_SPAN)
+        );
+        assert!(!voxel.allows_sdf_cutout);
+
+        for (idx, expected_tf, expected_cap, expected_subdiv) in [
+            (2usize, GroupTypeFile::LowPoly, 10_000usize, 0u32),
+            (3, GroupTypeFile::LowMidPoly, 30_000, 1),
+            (4, GroupTypeFile::MidPoly, 100_000, 2),
+            (5, GroupTypeFile::MidHighPoly, 250_000, 2),
+        ] {
+            let spec = &matrix.tiers[idx];
+            assert_eq!(spec.type_file, expected_tf);
+            assert_eq!(spec.domain, "poly");
+            assert!(spec.is_poly);
+            assert!(spec.allows_sdf_cutout);
+            assert_eq!(spec.max_triangles_per_mesh, expected_cap);
+            assert_eq!(spec.max_smooth_subdivide_levels, expected_subdiv);
+            assert!(spec.default_radial_segments.is_some());
+            assert!(spec.max_canvas_dim.is_none());
+            assert!(spec.max_voxel_coord_abs.is_none());
+        }
     }
 }

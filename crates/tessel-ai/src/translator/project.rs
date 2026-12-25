@@ -68,6 +68,22 @@ pub(super) fn execute(
 ) -> Result<Value, AiError> {
     let is_ws = active_workspace.is_some();
     match name {
+        "project_describe_tiers" => {
+            let filter_tier = match parse_opt_str(args, "type_file")? {
+                None => None,
+                Some(raw) => Some(GroupTypeFile::parse(raw)?),
+            };
+            let wk = if scene.is_studio_workspace() {
+                "tesselstudio"
+            } else {
+                "tessel"
+            };
+            Ok(crate::tools::schema_registry::describe_tiers_json(
+                Some(scene.active_type_file()),
+                Some(wk),
+                filter_tier,
+            ))
+        }
         "project_new" => {
             let workspace_kind = match parse_opt_str(args, "workspace_kind")? {
                 None => "tessel",

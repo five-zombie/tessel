@@ -73,6 +73,7 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         | "viewport_set_section_plane"
         | "viewport_render_queue"
         // Non-mutating project/workspace read or export tools.
+        | "project_describe_tiers"
         | "project_save"
         | "project_export"
         | "project_prefab_save"
