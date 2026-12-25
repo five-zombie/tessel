@@ -589,6 +589,208 @@ pub(super) fn try_apply(
             scene.studio_scenarios.active_scenario = normalized;
             UndoDelta::RestoreStudioScenarios(Box::new(previous))
         }
+        Command::UpsertScopedRig {
+            rig_id,
+            group_path,
+            rig,
+        } => {
+            let valid_id = crate::scene::validate_rig_id(rig_id)?;
+            if !scene.scoped_rigs.contains_key(&valid_id)
+                && scene.scoped_rigs.len() >= crate::scene::MAX_SCOPED_RIGS
+            {
+                return Err(CoreError::OutOfBounds);
+            }
+            let entry = scene
+                .render_refs
+                .get(group_path)
+                .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
+            if !entry.type_file.allows_node_kind(NodeKind::RigRoot) {
+                return Err(CoreError::GroupTypeMismatch {
+                    group_path: group_path.to_string(),
+                    expected: entry.type_file.to_string(),
+                    kind: NodeKind::RigRoot,
+                });
+            }
+            if let Some((existing_id, _)) = scene
+                .scoped_rigs
+                .iter()
+                .find(|(id, sr)| *id != &valid_id && &sr.group_path == group_path)
+            {
+                return Err(CoreError::InvalidGroupPath(format!(
+                    "group '{}' already owns scoped rig '{}'",
+                    group_path.as_str(),
+                    existing_id
+                )));
+            }
+            let scoped = crate::scene::ScopedRig::new(
+                valid_id.clone(),
+                group_path.clone(),
+                (**rig).clone(),
+            )?;
+            let previous = scene
+                .scoped_rigs
+                .insert(valid_id.clone(), scoped)
+                .map(Box::new);
+            if let Some(rref) = scene.render_refs.get_mut(group_path) {
+                rref.dirty = true;
+            }
+            UndoDelta::RestoreScopedRig {
+                rig_id: valid_id,
+                previous,
+            }
+        }
+        Command::RemoveScopedRig { rig_id } => {
+            let key = rig_id.trim();
+            let removed = scene
+                .scoped_rigs
+                .remove(key)
+                .ok_or_else(|| CoreError::RenderRefNotFound(format!("scoped rig '{key}'")))?;
+            if let Some(rref) = scene.render_refs.get_mut(&removed.group_path) {
+                rref.dirty = true;
+            }
+            UndoDelta::RestoreScopedRig {
+                rig_id: key.to_string(),
+                previous: Some(Box::new(removed)),
+            }
+        }
+        Command::SetScopedRigPlayback {
+            rig_id,
+            clip_index,
+            time_secs,
+            playing,
+        } => {
+            let key = rig_id.trim();
+            if let Some(t) = time_secs {
+                if !t.is_finite() || *t < 0.0 {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            let previous = scene
+                .scoped_rigs
+                .get(key)
+                .cloned()
+                .ok_or_else(|| CoreError::RenderRefNotFound(format!("scoped rig '{key}'")))?;
+            let sr = scene
+                .scoped_rigs
+                .get_mut(key)
+                .ok_or_else(|| CoreError::RenderRefNotFound(format!("scoped rig '{key}'")))?;
+            if let Some(ci) = clip_index {
+                if *ci >= sr.rig.animations.len() {
+                    return Err(CoreError::OutOfBounds);
+                }
+                sr.rig.active_animation = *ci;
+            }
+            if let Some(t) = time_secs {
+                sr.rig.playback_time = *t;
+            }
+            if let Some(p) = playing {
+                sr.rig.playing = *p;
+            }
+            sr.rig.apply_active_animation();
+            let gp = sr.group_path.clone();
+            if let Some(rref) = scene.render_refs.get_mut(&gp) {
+                rref.dirty = true;
+            }
+            UndoDelta::RestoreScopedRig {
+                rig_id: key.to_string(),
+                previous: Some(Box::new(previous)),
+            }
+        }
+        Command::SetScopedRigBoneRotation {
+            rig_id,
+            bone_id,
+            rotation,
+        } => {
+            let key = rig_id.trim();
+            if !rotation.is_finite() {
+                return Err(CoreError::OutOfBounds);
+            }
+            let previous = scene
+                .scoped_rigs
+                .get(key)
+                .cloned()
+                .ok_or_else(|| CoreError::RenderRefNotFound(format!("scoped rig '{key}'")))?;
+            let sr = scene
+                .scoped_rigs
+                .get_mut(key)
+                .ok_or_else(|| CoreError::RenderRefNotFound(format!("scoped rig '{key}'")))?;
+            let Some(bone) = sr.rig.bones.iter_mut().find(|b| b.id == *bone_id) else {
+                return Err(CoreError::OutOfBounds);
+            };
+            bone.pose_local.rotation = crate::character::safe_quat_normalize(*rotation);
+            let gp = sr.group_path.clone();
+            if let Some(rref) = scene.render_refs.get_mut(&gp) {
+                rref.dirty = true;
+            }
+            UndoDelta::RestoreScopedRig {
+                rig_id: key.to_string(),
+                previous: Some(Box::new(previous)),
+            }
+        }
+        Command::UpsertMasterSequencerTrack(track) => {
+            let valid = track.clone().validated()?;
+            let previous = scene.master_sequencer.clone();
+            scene.master_sequencer.upsert_track(valid)?;
+            UndoDelta::RestoreMasterSequencer {
+                previous: Box::new(previous),
+                previous_scoped_rigs: None,
+                previous_global_rig: None,
+                previous_scene_anim: None,
+            }
+        }
+        Command::RemoveMasterSequencerTrack { track_id } => {
+            let previous = scene.master_sequencer.clone();
+            if !scene.master_sequencer.remove_track(track_id) {
+                return Err(CoreError::RenderRefNotFound(format!(
+                    "sequencer track '{}'",
+                    track_id.trim()
+                )));
+            }
+            UndoDelta::RestoreMasterSequencer {
+                previous: Box::new(previous),
+                previous_scoped_rigs: None,
+                previous_global_rig: None,
+                previous_scene_anim: None,
+            }
+        }
+        Command::SetMasterSequencerPlayback {
+            time_secs,
+            playing,
+            duration_secs,
+            looping,
+        } => {
+            if let Some(t) = time_secs {
+                if !t.is_finite() || *t < 0.0 {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            if let Some(d) = duration_secs {
+                if !d.is_finite() || !(0.05..=600.0).contains(d) {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            let previous = scene.master_sequencer.clone();
+            let prev_scoped = scene.scoped_rigs.clone();
+            let prev_global = scene.character_rig.clone().map(Box::new);
+            let prev_scene_anim = scene.scene_animation.clone();
+            if let Some(d) = duration_secs {
+                scene.master_sequencer.duration_secs = *d;
+            }
+            if let Some(l) = looping {
+                scene.master_sequencer.looping = *l;
+            }
+            if let Some(p) = playing {
+                scene.master_sequencer.playing = *p;
+            }
+            let eval_t = time_secs.unwrap_or(scene.master_sequencer.playback_time);
+            let _ = scene.evaluate_master_sequencer(eval_t);
+            UndoDelta::RestoreMasterSequencer {
+                previous: Box::new(previous),
+                previous_scoped_rigs: Some(prev_scoped),
+                previous_global_rig: Some(prev_global),
+                previous_scene_anim: Some(Box::new(prev_scene_anim)),
+            }
+        }
         Command::ImportModuleGroup {
             group_path,
             type_file,

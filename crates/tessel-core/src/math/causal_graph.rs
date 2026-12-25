@@ -1282,6 +1282,19 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
         }
         Command::RemoveStudioScenario { .. } => "RemoveStudioScenario",
         Command::SetActiveStudioScenario(_) => "SetActiveStudioScenario",
+        Command::UpsertScopedRig { group_path, .. } => {
+            push_group(&mut out, group_path);
+            "UpsertScopedRig"
+        }
+        Command::RemoveScopedRig { .. } => "RemoveScopedRig",
+        Command::SetScopedRigPlayback { .. } => "SetScopedRigPlayback",
+        Command::SetScopedRigBoneRotation { bone_id, .. } => {
+            out.push(CausalEntityId::Bone(*bone_id));
+            "SetScopedRigBoneRotation"
+        }
+        Command::UpsertMasterSequencerTrack(_) => "UpsertMasterSequencerTrack",
+        Command::RemoveMasterSequencerTrack { .. } => "RemoveMasterSequencerTrack",
+        Command::SetMasterSequencerPlayback { .. } => "SetMasterSequencerPlayback",
         Command::CreateStudioGroup { group_path, .. } => {
             push_group(&mut out, group_path);
             "CreateStudioGroup"

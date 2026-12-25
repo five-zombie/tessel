@@ -7948,3 +7948,181 @@ fn smoke_ts4_group_palette_namespacing_and_studio_scenario_rendering() {
         "unexpected wgpu validation error on TS4 GPU smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_ts5_scoped_multi_rig_gpu_skinning_isolation() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping TS5 GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::Poly;
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    scene.environment.background_color = [0.02, 0.02, 0.03];
+    scene.post_process.bloom_enabled = false;
+    scene.post_process.ssao_enabled = false;
+
+    let main_a = tessel_core::GroupPath::studio_group("rig_left").unwrap();
+    let child_a = main_a.join("mesh").unwrap();
+    let main_b = tessel_core::GroupPath::studio_group("rig_right").unwrap();
+    let child_b = main_b.join("mesh").unwrap();
+
+    tessel_core::Command::SetStudioWorkspace(true)
+        .apply(&mut scene)
+        .unwrap();
+    for (gp, label, x) in [
+        (&main_a, "RigLeft", -1.4_f32),
+        (&child_a, "MeshL", 0.0),
+        (&main_b, "RigRight", 1.4_f32),
+        (&child_b, "MeshR", 0.0),
+    ] {
+        tessel_core::Command::CreateStudioGroup {
+            group_path: gp.clone(),
+            name: label.into(),
+            type_file: tessel_core::GroupTypeFile::LowPoly,
+            transform: Transform {
+                translation: Vec3::new(x, 0.0, 0.0),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+    }
+    let red_slot = PaletteIndex::new(1).unwrap();
+    let blue_slot = PaletteIndex::new(2).unwrap();
+    scene.palette.set(
+        red_slot,
+        tessel_core::PaletteEntry::matte("LeftRed", tessel_core::Rgba8::rgb(240, 30, 30)),
+    );
+    scene.palette.set(
+        blue_slot,
+        tessel_core::PaletteEntry::matte("RightBlue", tessel_core::Rgba8::rgb(30, 60, 240)),
+    );
+
+    for (child, name, slot) in [
+        (&child_a, "CubeA", red_slot),
+        (&child_b, "CubeB", blue_slot),
+    ] {
+        tessel_core::Command::CreateInStudioChildGroup {
+            child_group_path: child.clone(),
+            parent_node: None,
+            command: Box::new(tessel_core::Command::CreatePrimitiveMesh {
+                name: name.into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: slot,
+            }),
+        }
+        .apply(&mut scene)
+        .unwrap();
+    }
+
+    let mut rig_a = tessel_core::CharacterRig::biped_template();
+    for b in &mut rig_a.bones {
+        if b.parent.is_none() {
+            b.rest_local.translation = Vec3::new(-1.4, 0.0, 0.0);
+            b.pose_local.translation = b.rest_local.translation;
+        }
+    }
+    let mut rig_b = tessel_core::CharacterRig::biped_template();
+    for b in &mut rig_b.bones {
+        if b.parent.is_none() {
+            b.rest_local.translation = Vec3::new(1.4, 0.0, 0.0);
+            b.pose_local.translation = b.rest_local.translation;
+        }
+    }
+    tessel_core::Command::UpsertScopedRig {
+        rig_id: "rig_a".into(),
+        group_path: main_a,
+        rig: Box::new(rig_a),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    tessel_core::Command::UpsertScopedRig {
+        rig_id: "rig_b".into(),
+        group_path: main_b,
+        rig: Box::new(rig_b),
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 0.5, 0.0);
+    cam.distance = 5.5;
+    cam.yaw = 0.0;
+    cam.pitch = 0.0;
+    let cam_2d = PixelCamera2D::default();
+
+    let render = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ts5-smoke"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .unwrap()
+            .2
+    };
+
+    let base_rgba = render(&mut viewport, &scene);
+    let rest_uploads_0 = viewport.gpu_skinning_rest_upload_count();
+    let dispatches_0 = viewport.gpu_skinning_dispatch_count();
+    assert!(
+        rest_uploads_0 >= 2,
+        "both scoped-rig cubes must upload rest skin buffers"
+    );
+    assert!(
+        dispatches_0 >= 2,
+        "both scoped-rig cubes must dispatch GPU compute skinning"
+    );
+
+    // Shift ONLY rig_a root bone upward out of frame via pose_local; rig_b must stay put!
+    scene.scoped_rigs.get_mut("rig_a").unwrap().rig.bones[0]
+        .pose_local
+        .translation += Vec3::new(0.0, 12.0, 0.0);
+    scene.mark_modified();
+    let moved_rgba = render(&mut viewport, &scene);
+    assert!(
+        viewport.gpu_skinning_dispatch_count() > dispatches_0,
+        "moving rig_a must re-dispatch GPU compute skinning"
+    );
+    assert_eq!(
+        viewport.gpu_skinning_rest_upload_count(),
+        rest_uploads_0,
+        "pose change must NOT re-upload rest-pose vertices"
+    );
+
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 64 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+    let left_before = px(&base_rgba, 16, 32);
+    let left_after = px(&moved_rgba, 16, 32);
+    let right_before = px(&base_rgba, 48, 32);
+    let right_after = px(&moved_rgba, 48, 32);
+
+    assert!(
+        left_before[0] > left_before[2] + 40,
+        "left scoped-rig cube must render red before pose, got {left_before:?}"
+    );
+    assert!(
+        left_after[0] + 30 < left_before[0],
+        "moving rig_a must deform/move left cube out of view (before={left_before:?}, after={left_after:?})"
+    );
+    assert_eq!(
+        right_before, right_after,
+        "moving rig_a must NOT affect isolated rig_b pixels (before={right_before:?}, after={right_after:?})"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on TS5 GPU smoke test: {validation_err:?}"
+    );
+}

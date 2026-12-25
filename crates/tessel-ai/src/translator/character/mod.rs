@@ -55,7 +55,8 @@ pub(super) fn execute(
         | "character_set_socket"
         | "character_pose_preset"
         | "character_export_rig"
-        | "character_import_rig" => rig::execute(name, args, &mut ctx),
+        | "character_import_rig"
+        | "character_scope_rig" => rig::execute(name, args, &mut ctx),
         "character_bake_cloth_wind"
         | "character_stick_gizmo_pose"
         | "character_solve_chain_ik"

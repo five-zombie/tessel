@@ -104,6 +104,18 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
                 .and_then(Value::as_str),
             None | Some("list") | Some("apply") | Some("reset")
         ),
+        "character_scope_rig" => matches!(
+            args.get("action")
+                .or_else(|| args.get("rig_action"))
+                .and_then(Value::as_str),
+            Some("list")
+        ),
+        "scene_sequencer" => matches!(
+            args.get("action")
+                .or_else(|| args.get("sequencer_action"))
+                .and_then(Value::as_str),
+            None | Some("inspect")
+        ),
         _ => false,
     }
 }

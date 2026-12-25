@@ -1382,6 +1382,15 @@ pub struct SceneState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub decal_normal_maps: BTreeMap<String, crate::mesh::MeshTexture>,
     pub character_rig: Option<CharacterRig>,
+    /// Group-scoped isolated `CharacterRig`s keyed by unique `rig_id` (`TS5`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scoped_rigs: BTreeMap<String, super::sequencer::ScopedRig>,
+    /// Synchronized multi-rig & `SceneClip` Master Sequencer timeline (`TS5`).
+    #[serde(
+        default,
+        skip_serializing_if = "super::sequencer::MasterSequencerState::is_empty"
+    )]
+    pub master_sequencer: super::sequencer::MasterSequencerState,
     /// Standalone scene-level animation clips (node transforms, visibility, morphs, camera, events)
     /// independent of [`CharacterRig`] (`CH-01`).
     #[serde(
@@ -1594,6 +1603,8 @@ impl SceneState {
             decal_textures: BTreeMap::new(),
             decal_normal_maps: BTreeMap::new(),
             character_rig: None,
+            scoped_rigs: BTreeMap::new(),
+            master_sequencer: super::sequencer::MasterSequencerState::default(),
             scene_animation: super::animation::SceneAnimationState::default(),
             selected_node: None,
             selected_face: None,
@@ -2511,26 +2522,227 @@ impl SceneState {
         self.dirty_viewport = true;
     }
 
+    /// Resolves the most specific [`super::sequencer::ScopedRig`] governing `group_path` (`TS5`).
+    /// Exact `ChildGroup` ownership takes precedence over enclosing `MainGroup` ownership.
+    pub fn scoped_rig_for_group(
+        &self,
+        group_path: &GroupPath,
+    ) -> Option<&super::sequencer::ScopedRig> {
+        self.scoped_rigs
+            .values()
+            .filter(|sr| sr.owns_group(group_path))
+            .max_by(|a, b| {
+                a.group_path
+                    .depth()
+                    .cmp(&b.group_path.depth())
+                    .then_with(|| a.rig_id.cmp(&b.rig_id))
+            })
+    }
+
+    /// Resolves the governing `(Option<&str /* rig_id */>, &CharacterRig)` for `node_id` (`TS5`).
+    ///
+    /// Guarantees strict group isolation:
+    /// 1. If `node_id` resides inside a group owned by a [`super::sequencer::ScopedRig`], ONLY that
+    ///    scoped rig can govern it (never another scoped rig or the legacy global `character_rig`).
+    /// 2. Otherwise, falls back to legacy `self.character_rig` if present.
+    pub fn rig_for_node(&self, node_id: NodeId) -> Option<(Option<&str>, &CharacterRig)> {
+        if let Some(gp) = self.group_path_for_node(node_id) {
+            if let Some(sr) = self.scoped_rig_for_group(gp) {
+                return Some((Some(sr.rig_id.as_str()), &sr.rig));
+            }
+        }
+        self.character_rig.as_ref().map(|r| (None, r))
+    }
+
+    /// Resolves the active rig skinning `node_id` if and only if that rig permits skinning `node_id`
+    /// within its isolated group boundary (`TS5`).
+    pub fn should_skin_node_with_active_rig(
+        &self,
+        node_id: NodeId,
+    ) -> Option<(Option<&str>, &CharacterRig)> {
+        let (rig_id, rig) = self.rig_for_node(node_id)?;
+        if rig_id.is_some() {
+            let gp = self.group_path_for_node(node_id)?;
+            let sr = rig_id.and_then(|id| self.scoped_rigs.get(id))?;
+            if !sr.owns_group(gp) {
+                return None;
+            }
+        }
+        rig.should_skin_node_in_scene(self, node_id)
+            .then_some((rig_id, rig))
+    }
+
+    /// Evaluates [`Self::master_sequencer`] at `time_secs`, synchronizing playback time and poses
+    /// across all non-muted bound `ScopedRig`, global `CharacterRig`, and `SceneClip` tracks (`TS5`).
+    /// Returns the number of tracks evaluated.
+    pub fn evaluate_master_sequencer(&mut self, time_secs: f32) -> usize {
+        let dur = if self.master_sequencer.duration_secs.is_finite() {
+            self.master_sequencer.duration_secs.max(0.05)
+        } else {
+            2.0
+        };
+        let t = if !time_secs.is_finite() || time_secs < 0.0 {
+            0.0
+        } else if self.master_sequencer.looping {
+            crate::character::CharacterRig::normalized_playback_time(time_secs, dur)
+        } else {
+            time_secs.min(dur)
+        };
+        self.master_sequencer.playback_time = t;
+
+        let tracks = self.master_sequencer.tracks.clone();
+        let mut evaluated = 0usize;
+        for track in &tracks {
+            if track.muted {
+                continue;
+            }
+            let rel = (t - track.start_offset_secs) * track.time_scale;
+            if !rel.is_finite() || rel < 0.0 {
+                continue;
+            }
+            match &track.target {
+                super::sequencer::MasterSequencerTarget::ScopedRig { rig_id, clip_index } => {
+                    if let Some(sr) = self.scoped_rigs.get_mut(rig_id) {
+                        if let Some(clip) = sr.rig.animations.get(*clip_index) {
+                            let clip_dur = clip.duration_secs.max(0.05);
+                            let local_t = if track.looping {
+                                crate::character::CharacterRig::normalized_playback_time(
+                                    rel, clip_dur,
+                                )
+                            } else {
+                                rel.min(clip_dur)
+                            };
+                            sr.rig.active_animation = *clip_index;
+                            sr.rig.playback_time = local_t;
+                            sr.rig.apply_active_animation();
+                            evaluated += 1;
+                        }
+                    }
+                }
+                super::sequencer::MasterSequencerTarget::GlobalRig { clip_index } => {
+                    if let Some(rig) = self.character_rig.as_mut() {
+                        if let Some(clip) = rig.animations.get(*clip_index) {
+                            let clip_dur = clip.duration_secs.max(0.05);
+                            let local_t = if track.looping {
+                                crate::character::CharacterRig::normalized_playback_time(
+                                    rel, clip_dur,
+                                )
+                            } else {
+                                rel.min(clip_dur)
+                            };
+                            rig.active_animation = *clip_index;
+                            rig.playback_time = local_t;
+                            rig.apply_active_animation();
+                            evaluated += 1;
+                        }
+                    }
+                }
+                super::sequencer::MasterSequencerTarget::SceneClip { clip_index } => {
+                    if let Some(clip) = self.scene_animation.clips.get(*clip_index) {
+                        let clip_dur = clip.duration_secs.max(0.05);
+                        let local_t = if track.looping {
+                            crate::character::CharacterRig::normalized_playback_time(rel, clip_dur)
+                        } else {
+                            rel.min(clip_dur)
+                        };
+                        self.scene_animation.active_clip = *clip_index;
+                        self.scene_animation.playback_time = local_t;
+                        self.scene_animation.apply_active_clip();
+                        evaluated += 1;
+                    }
+                }
+            }
+        }
+        if evaluated > 0 {
+            self.bump_geometry_gen();
+            self.bump_transform_gen();
+            self.bump_lighting_gen();
+            self.bump_render_settings_gen();
+            self.dirty_viewport = true;
+        }
+        evaluated
+    }
+
     /// Ephemeral live-playback tick (non-undoable by design): advances `playback_time`
-    /// wrapped within the active clip duration and evaluates both rig and standalone
-    /// [`SceneAnimationState`] clips without bumping `revision` or polluting `HistoryStack`.
+    /// wrapped within the active clip duration and evaluates Master Sequencer, group-scoped rigs,
+    /// legacy `character_rig`, and standalone [`SceneAnimationState`] clips without bumping
+    /// `revision` or polluting `HistoryStack`.
     /// Returns `true` when the viewport needs a repaint.
     pub fn advance_animation_playback(&mut self, dt_secs: f32) -> bool {
         let mut updated = false;
-        if let Some(rig) = self.character_rig.as_mut() {
-            if rig.animations.is_empty() {
-                rig.playing = false;
-            } else if rig.playing && dt_secs.is_finite() && dt_secs >= 0.0 {
-                let dur = rig
+        let mut driven_scoped: BTreeSet<String> = BTreeSet::new();
+        let mut driven_global = false;
+        let mut driven_scene_anim = false;
+
+        if self.master_sequencer.playing
+            && !self.master_sequencer.tracks.is_empty()
+            && dt_secs.is_finite()
+            && dt_secs >= 0.0
+        {
+            let dur = self.master_sequencer.duration_secs.max(0.05);
+            let next_t = if self.master_sequencer.looping {
+                (self.master_sequencer.playback_time + dt_secs).rem_euclid(dur)
+            } else {
+                let clamped = (self.master_sequencer.playback_time + dt_secs).min(dur);
+                if clamped >= dur - 1e-5 {
+                    self.master_sequencer.playing = false;
+                }
+                clamped
+            };
+            for track in &self.master_sequencer.tracks {
+                if track.muted {
+                    continue;
+                }
+                match &track.target {
+                    super::sequencer::MasterSequencerTarget::ScopedRig { rig_id, .. } => {
+                        driven_scoped.insert(rig_id.clone());
+                    }
+                    super::sequencer::MasterSequencerTarget::GlobalRig { .. } => {
+                        driven_global = true;
+                    }
+                    super::sequencer::MasterSequencerTarget::SceneClip { .. } => {
+                        driven_scene_anim = true;
+                    }
+                }
+            }
+            let _ = self.evaluate_master_sequencer(next_t);
+            updated = true;
+        }
+
+        for (rig_id, sr) in &mut self.scoped_rigs {
+            if driven_scoped.contains(rig_id) {
+                continue;
+            }
+            if sr.rig.animations.is_empty() {
+                sr.rig.playing = false;
+            } else if sr.rig.playing && dt_secs.is_finite() && dt_secs >= 0.0 {
+                let dur = sr
+                    .rig
                     .animations
-                    .get(rig.active_animation)
+                    .get(sr.rig.active_animation)
                     .map_or(1.0, |c| c.duration_secs.max(0.05));
-                rig.playback_time = (rig.playback_time + dt_secs).rem_euclid(dur);
-                rig.apply_active_animation();
+                sr.rig.playback_time = (sr.rig.playback_time + dt_secs).rem_euclid(dur);
+                sr.rig.apply_active_animation();
                 updated = true;
             }
         }
-        if self.scene_animation.advance_playback(dt_secs) {
+
+        if !driven_global {
+            if let Some(rig) = self.character_rig.as_mut() {
+                if rig.animations.is_empty() {
+                    rig.playing = false;
+                } else if rig.playing && dt_secs.is_finite() && dt_secs >= 0.0 {
+                    let dur = rig
+                        .animations
+                        .get(rig.active_animation)
+                        .map_or(1.0, |c| c.duration_secs.max(0.05));
+                    rig.playback_time = (rig.playback_time + dt_secs).rem_euclid(dur);
+                    rig.apply_active_animation();
+                    updated = true;
+                }
+            }
+        }
+        if !driven_scene_anim && self.scene_animation.advance_playback(dt_secs) {
             updated = true;
         }
         if !updated {
@@ -2563,15 +2775,14 @@ impl SceneState {
         true
     }
 
-    /// Returns the live per-node transform delta override from either the active `CharacterRig`
-    /// or standalone [`SceneAnimationState`] (`CH-01`).
+    /// Returns the live per-node transform delta override from the node's governing rig
+    /// (`ScopedRig` or legacy `CharacterRig`) or standalone [`SceneAnimationState`] (`CH-01`, `TS5`).
     pub fn effective_node_transform_override(
         &self,
         id: NodeId,
     ) -> Option<crate::character::Keyframe> {
-        self.character_rig
-            .as_ref()
-            .and_then(|r| r.node_transform_overrides.get(&id).copied())
+        self.rig_for_node(id)
+            .and_then(|(_, r)| r.node_transform_overrides.get(&id).copied())
             .or_else(|| {
                 self.scene_animation
                     .node_transform_overrides
@@ -2580,30 +2791,32 @@ impl SceneState {
             })
     }
 
-    /// Returns the live per-node visibility override from either the active `CharacterRig`
-    /// or standalone [`SceneAnimationState`] (`CH-01`).
+    /// Returns the live per-node visibility override from the node's governing rig
+    /// (`ScopedRig` or legacy `CharacterRig`) or standalone [`SceneAnimationState`] (`CH-01`, `TS5`).
     pub fn effective_node_visibility_override(&self, id: NodeId) -> Option<bool> {
-        self.character_rig
-            .as_ref()
-            .and_then(|r| r.node_visibility.get(&id).copied())
+        self.rig_for_node(id)
+            .and_then(|(_, r)| r.node_visibility.get(&id).copied())
             .or_else(|| self.scene_animation.node_visibility.get(&id).copied())
     }
 
-    /// Returns the live morph target weight override from either the active `CharacterRig`
-    /// or standalone [`SceneAnimationState`] (`CH-01`).
+    /// Returns the live morph target weight override from the node's governing rig
+    /// (`ScopedRig` or legacy `CharacterRig`) or standalone [`SceneAnimationState`] (`CH-01`, `TS5`).
     pub fn effective_morph_weight(&self, node_id: NodeId, target: &str) -> Option<f32> {
         let key = (node_id, target.to_string());
-        self.character_rig
-            .as_ref()
-            .and_then(|r| r.morph_weights.get(&key).copied())
+        self.rig_for_node(node_id)
+            .and_then(|(_, r)| r.morph_weights.get(&key).copied())
             .or_else(|| self.scene_animation.morph_weights.get(&key).copied())
     }
 
-    /// Returns `true` when either the active `CharacterRig` or [`SceneAnimationState`] has live morph weights.
+    /// Returns `true` when any active rig (`ScopedRig` or `CharacterRig`) or [`SceneAnimationState`] has live morph weights.
     pub fn has_live_morph_weights(&self) -> bool {
         self.character_rig
             .as_ref()
             .is_some_and(|r| !r.morph_weights.is_empty())
+            || self
+                .scoped_rigs
+                .values()
+                .any(|sr| !sr.rig.morph_weights.is_empty())
             || !self.scene_animation.morph_weights.is_empty()
     }
 
@@ -2656,6 +2869,7 @@ impl SceneState {
             .character_rig
             .as_ref()
             .is_some_and(|rig| !rig.bones.is_empty())
+            || self.scoped_rigs.values().any(|sr| !sr.rig.bones.is_empty())
         {
             return true;
         }

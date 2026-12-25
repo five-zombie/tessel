@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use rayon::prelude::*;
 use tessel_core::voxel::greedy_mesh_chunk_split;
@@ -17,7 +17,7 @@ use super::cache::{
     hash_node_override_c2b, hash_node_skin_binding, hash_palette_rgba, make_chunk_draw_id,
     merge_bounds, resolve_node_group_meta, voxel_custom_node_override, CachedVoxelChunk,
 };
-use super::sync::{ArenaVoxelEntry, Sync3DFrameState};
+use super::sync::{ArenaVoxelEntry, RigSkinEntry, Sync3DFrameState};
 use super::vertex_build::fill_smooth_outline_normals_rest_skin;
 use super::ViewportRenderer;
 
@@ -29,6 +29,8 @@ struct VoxelNodeSyncInfo<'a> {
     rest_node_mat: glam::Mat4,
     gpu_model_mat: glam::Mat4,
     is_skinned: bool,
+    rig_key: Option<&'a str>,
+    bone_offset: u16,
     flipped_winding: bool,
     voxel_inst_start: u32,
     needs_opaque_custom: bool,
@@ -118,7 +120,7 @@ fn pack_skinned_voxel_vertices(
         sum += glam::Vec3::from_array(v.position);
         let (uv, vcol) =
             voxel_palette_uv_and_color(scene, info.node_id, v.palette_index, use_group_palette);
-        let skin_w = if let Some(solver) = skin_solver {
+        let mut skin_w = if let Some(solver) = skin_solver {
             let rest_wp = info
                 .rest_node_mat
                 .transform_point3(glam::Vec3::from_array(v.position));
@@ -129,9 +131,12 @@ fn pack_skinned_voxel_vertices(
                 weights: [0.0; 4],
             }
         };
-        for (j, w) in skin_w.joints.iter().zip(skin_w.weights.iter()) {
-            if *w > 1e-6 && !bones.contains(j) {
-                bones.push(*j);
+        for (j, w) in skin_w.joints.iter_mut().zip(skin_w.weights.iter()) {
+            if *w > 1e-6 {
+                *j = j.saturating_add(info.bone_offset);
+                if !bones.contains(j) {
+                    bones.push(*j);
+                }
             }
         }
         out.push(GpuRestSkinVertex::new(
@@ -161,10 +166,11 @@ fn build_dirty_voxel_chunk(
     task: &DirtyVoxelTask,
     voxel_nodes_info: &[VoxelNodeSyncInfo<'_>],
     scene: &tessel_core::SceneState,
-    skin_solver: Option<&tessel_core::AutoSkinSolver>,
+    rig_skins: &BTreeMap<Option<&str>, RigSkinEntry>,
     need_outline_normals: bool,
 ) -> BuiltVoxelChunk {
     let info = &voxel_nodes_info[task.node_idx];
+    let skin_solver = rig_skins.get(&info.rig_key).map(|e| &e.solver);
     let use_group_palette = scene.has_group_palette_override(info.node_id);
     let effective_palette = scene.palette_for_node(info.node_id);
     let split = greedy_mesh_chunk_split(info.vol, task.cc, effective_palette, scene.unit_scale);
@@ -322,7 +328,7 @@ impl ViewportRenderer {
             0
         };
         let scene = frame.scene;
-        let skin_solver = frame.skin_solver.as_ref();
+        let rig_skins = &frame.rig_skins;
         let need_outline_normals = frame.need_outline_normals;
         let built_voxel_chunks: Vec<BuiltVoxelChunk> = if dirty_voxel_tasks.len() >= 2 {
             dirty_voxel_tasks
@@ -332,7 +338,7 @@ impl ViewportRenderer {
                         task,
                         &voxel_nodes_info,
                         scene,
-                        skin_solver,
+                        rig_skins,
                         need_outline_normals,
                     )
                 })
@@ -345,7 +351,7 @@ impl ViewportRenderer {
                         task,
                         &voxel_nodes_info,
                         scene,
-                        skin_solver,
+                        rig_skins,
                         need_outline_normals,
                     )
                 })
@@ -379,12 +385,23 @@ impl ViewportRenderer {
                 continue;
             }
             let (node_mat, has_parent_override) = frame.effective_node_world(*node_id);
-            let skip_skin = has_parent_override
-                || !scene
-                    .character_rig
-                    .as_ref()
-                    .is_some_and(|r| r.should_skin_node_in_scene(scene, *node_id));
-            let is_skinned = !skip_skin && frame.skin_solver.is_some();
+            let node_skin = if has_parent_override {
+                None
+            } else {
+                frame.node_rig_skin(*node_id)
+            };
+            let is_skinned = node_skin.is_some();
+            let (rig_key, bone_offset, node_rest_skin_fp) = match node_skin {
+                Some((rk, rig, entry)) => (
+                    rk,
+                    entry.bone_offset,
+                    fnv1a_u64(
+                        fnv1a_u64(entry.config_hash, u64::from(entry.bone_offset)),
+                        hash_node_skin_binding(Some(rig), *node_id),
+                    ),
+                ),
+                None => (None, 0, 0),
+            };
             let normal_mat = if is_skinned && node_mat.determinant().abs() > 1e-8 {
                 node_mat.inverse().transpose()
             } else {
@@ -394,14 +411,6 @@ impl ViewportRenderer {
                 scene.node_rest_world_matrix(*node_id)
             } else {
                 glam::Mat4::IDENTITY
-            };
-            let node_rest_skin_fp = if !is_skinned {
-                0
-            } else {
-                fnv1a_u64(
-                    frame.rig_skin_config_hash,
-                    hash_node_skin_binding(scene.character_rig.as_ref(), *node_id),
-                )
             };
             let node_ov = scene.effective_node_material_override(*node_id);
             let needs_opaque_custom =
@@ -505,6 +514,8 @@ impl ViewportRenderer {
                 rest_node_mat,
                 gpu_model_mat,
                 is_skinned,
+                rig_key,
+                bone_offset,
                 flipped_winding,
                 voxel_inst_start,
                 needs_opaque_custom,

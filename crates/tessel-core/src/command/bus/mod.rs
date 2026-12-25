@@ -1243,6 +1243,43 @@ pub enum Command {
         clip_index: usize,
         event_index: usize,
     },
+    /// Inserts or replaces an isolated group-scoped [`CharacterRig`] (`TS5`).
+    UpsertScopedRig {
+        rig_id: String,
+        group_path: crate::scene::GroupPath,
+        rig: Box<CharacterRig>,
+    },
+    /// Removes a group-scoped [`CharacterRig`] by `rig_id` (`TS5`).
+    RemoveScopedRig {
+        rig_id: String,
+    },
+    /// Updates playback clip/time/playing state on a group-scoped [`CharacterRig`] and evaluates its pose (`TS5`).
+    SetScopedRigPlayback {
+        rig_id: String,
+        clip_index: Option<usize>,
+        time_secs: Option<f32>,
+        playing: Option<bool>,
+    },
+    /// Rotates a bone on a group-scoped [`CharacterRig`] (`TS5`).
+    SetScopedRigBoneRotation {
+        rig_id: String,
+        bone_id: BoneId,
+        rotation: glam::Quat,
+    },
+    /// Upserts a synchronized track on [`crate::scene::MasterSequencerState`] (`TS5`).
+    UpsertMasterSequencerTrack(crate::scene::MasterSequencerTrack),
+    /// Removes a track by `track_id` from [`crate::scene::MasterSequencerState`] (`TS5`).
+    RemoveMasterSequencerTrack {
+        track_id: String,
+    },
+    /// Updates Master Sequencer playback state (`time_secs`, `playing`, `duration_secs`, `looping`)
+    /// and evaluates all synchronized tracks (`TS5`).
+    SetMasterSequencerPlayback {
+        time_secs: Option<f32>,
+        playing: Option<bool>,
+        duration_secs: Option<f32>,
+        looping: Option<bool>,
+    },
     Transaction(Vec<Command>),
 }
 
@@ -1676,6 +1713,16 @@ pub enum UndoDelta {
         previous: Option<crate::palette::Palette>,
     },
     RestoreStudioScenarios(Box<crate::scene::StudioScenarioState>),
+    RestoreScopedRig {
+        rig_id: String,
+        previous: Option<Box<crate::scene::ScopedRig>>,
+    },
+    RestoreMasterSequencer {
+        previous: Box<crate::scene::MasterSequencerState>,
+        previous_scoped_rigs: Option<std::collections::BTreeMap<String, crate::scene::ScopedRig>>,
+        previous_global_rig: Option<Option<Box<CharacterRig>>>,
+        previous_scene_anim: Option<Box<crate::scene::SceneAnimationState>>,
+    },
     Transaction(Vec<UndoDelta>),
 }
 
@@ -1800,6 +1847,13 @@ impl Command {
             | Self::UpsertStudioScenario(..)
             | Self::RemoveStudioScenario { .. }
             | Self::SetActiveStudioScenario(..)
+            | Self::UpsertScopedRig { .. }
+            | Self::RemoveScopedRig { .. }
+            | Self::SetScopedRigPlayback { .. }
+            | Self::SetScopedRigBoneRotation { .. }
+            | Self::UpsertMasterSequencerTrack(..)
+            | Self::RemoveMasterSequencerTrack { .. }
+            | Self::SetMasterSequencerPlayback { .. }
             | Self::SetLightDirection { .. }
             | Self::SetShadingMode(..)
             | Self::SetDraftMode(..)
@@ -2137,7 +2191,9 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         | UndoDelta::RestoreDecalTexture { .. }
         | UndoDelta::RestoreNodeVisibility { .. }
         | UndoDelta::RestoreAnimationPlayback { .. }
-        | UndoDelta::RestoreSceneAnimation(..) => {
+        | UndoDelta::RestoreSceneAnimation(..)
+        | UndoDelta::RestoreScopedRig { .. }
+        | UndoDelta::RestoreMasterSequencer { .. } => {
             scene.bump_lighting_gen();
             scene.bump_render_settings_gen();
             scene.bump_transform_gen();

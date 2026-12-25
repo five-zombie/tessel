@@ -2932,3 +2932,184 @@ fn ts4_group_palette_namespacing_overflow_import_and_scenarios_bundle_roundtrip(
 
     let _ = fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn ts5_multi_rig_studio_bundle_roundtrip_and_multi_skin_glb_parseback() {
+    use crate::bundle::{decode_studio_manifest_json, STUDIO_MANIFEST_FILENAME};
+    use crate::gltf::export_glb_bytes;
+    use crate::ExportPreset;
+    use tessel_core::{
+        CharacterRig, Command, GroupPath, GroupTypeFile, HistoryStack, MasterSequencerTarget,
+        MasterSequencerTrack, PaletteIndex, PrimitiveKind, SceneState, Transform,
+    };
+
+    let work_dir = unique_test_dir("ts5_multi_rig_bundle_glb");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let mut studio = SceneState::new();
+    let mut history = HistoryStack::new();
+    history
+        .execute(&mut studio, Command::SetStudioWorkspace(true))
+        .unwrap();
+
+    let main_a = GroupPath::studio_group("hero_a").unwrap();
+    let child_a = main_a.join("body").unwrap();
+    let main_b = GroupPath::studio_group("hero_b").unwrap();
+    let child_b = main_b.join("body").unwrap();
+    let main_stage = GroupPath::studio_group("stage").unwrap();
+    let child_stage = main_stage.join("floor").unwrap();
+
+    for (gp, label, x) in [
+        (&main_a, "HeroA", -2.0),
+        (&child_a, "BodyA", 0.0),
+        (&main_b, "HeroB", 2.0),
+        (&child_b, "BodyB", 0.0),
+        (&main_stage, "Stage", 0.0),
+        (&child_stage, "Floor", 0.0),
+    ] {
+        history
+            .execute(
+                &mut studio,
+                Command::CreateStudioGroup {
+                    group_path: gp.clone(),
+                    name: label.into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform {
+                        translation: glam::Vec3::new(x, 0.0, 0.0),
+                        ..Transform::default()
+                    },
+                },
+            )
+            .unwrap();
+    }
+
+    for (child, name) in [
+        (&child_a, "HeroAMesh"),
+        (&child_b, "HeroBMesh"),
+        (&child_stage, "StageFloor"),
+    ] {
+        history
+            .execute(
+                &mut studio,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: child.clone(),
+                    parent_node: None,
+                    command: Box::new(Command::CreatePrimitiveMesh {
+                        name: name.into(),
+                        kind: PrimitiveKind::Cube,
+                        size: 1.2,
+                        material: PaletteIndex::DEFAULT_ACTIVE,
+                    }),
+                },
+            )
+            .unwrap();
+    }
+
+    // Attach 2 independent scoped rigs + Master Sequencer tracks.
+    let mut rig_a = CharacterRig::biped_template();
+    for bone in &mut rig_a.bones {
+        if bone.parent.is_none() {
+            bone.rest_local.translation.x = -2.0;
+        }
+    }
+    let mut rig_b = CharacterRig::biped_template();
+    for bone in &mut rig_b.bones {
+        if bone.parent.is_none() {
+            bone.rest_local.translation.x = 2.0;
+        }
+    }
+    history
+        .execute(
+            &mut studio,
+            Command::UpsertScopedRig {
+                rig_id: "hero_a_rig".into(),
+                group_path: main_a.clone(),
+                rig: Box::new(rig_a),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut studio,
+            Command::UpsertScopedRig {
+                rig_id: "hero_b_rig".into(),
+                group_path: main_b.clone(),
+                rig: Box::new(rig_b),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut studio,
+            Command::UpsertMasterSequencerTrack(MasterSequencerTrack::new(
+                "lane_a",
+                MasterSequencerTarget::ScopedRig {
+                    rig_id: "hero_a_rig".into(),
+                    clip_index: 1,
+                },
+            )),
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut studio,
+            Command::UpsertMasterSequencerTrack(MasterSequencerTrack::new(
+                "lane_b",
+                MasterSequencerTarget::ScopedRig {
+                    rig_id: "hero_b_rig".into(),
+                    clip_index: 0,
+                },
+            )),
+        )
+        .unwrap();
+
+    // 1. `.tesselstudio` multi-rig bundle save, manifest inspection, and full load roundtrip.
+    let bundle_dir = work_dir.join("multi_rig_scene.tesselstudio");
+    save_studio_bundle(&bundle_dir, &studio, &SaveBundleOptions::default()).unwrap();
+    let manifest_bytes =
+        fs::read(bundle_dir.join("studio").join(STUDIO_MANIFEST_FILENAME)).unwrap();
+    let manifest = decode_studio_manifest_json(&manifest_bytes).unwrap();
+    assert_eq!(manifest.scoped_rig_count, 2);
+    assert_eq!(manifest.master_sequencer_tracks, 2);
+    assert_eq!(
+        manifest.groups["group-scenes/hero_a"].rig_id.as_deref(),
+        Some("hero_a_rig")
+    );
+    assert_eq!(
+        manifest.groups["group-scenes/hero_b"].rig_id.as_deref(),
+        Some("hero_b_rig")
+    );
+
+    let reloaded = load_studio_bundle(&bundle_dir).unwrap().scene;
+    assert_eq!(reloaded.scoped_rigs.len(), 2);
+    assert_eq!(reloaded.master_sequencer.tracks.len(), 2);
+    assert!(reloaded.scoped_rigs.contains_key("hero_a_rig"));
+    assert!(reloaded.scoped_rigs.contains_key("hero_b_rig"));
+
+    // 2. `.glb` export parse-back verifies 2 isolated glTF skins with disjoint joint indices!
+    let (glb_bytes, tri_count) = export_glb_bytes(&reloaded, ExportPreset::default()).unwrap();
+    assert!(
+        tri_count >= 36,
+        "expected 3 cubes (36 tris), got {tri_count}"
+    );
+    let gltf_doc = gltf::Gltf::from_slice(&glb_bytes).expect("multi-rig GLB must parse cleanly");
+    assert_eq!(
+        gltf_doc.skins().count(),
+        2,
+        "expected exactly 2 isolated glTF skins for 2 scoped rigs"
+    );
+    let skin_joints: Vec<std::collections::BTreeSet<usize>> = gltf_doc
+        .skins()
+        .map(|s| s.joints().map(|j| j.index()).collect())
+        .collect();
+    assert!(
+        skin_joints[0].is_disjoint(&skin_joints[1]),
+        "scoped rig skins must have strictly disjoint joint node indices"
+    );
+    assert!(
+        gltf_doc.animations().count() >= 4,
+        "expected namespaced animation clips from both scoped rigs"
+    );
+
+    let _ = fs::remove_dir_all(&work_dir);
+}

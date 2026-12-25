@@ -1377,6 +1377,43 @@ impl UndoDelta {
             Self::RestoreStudioScenarios(prev) => {
                 scene.studio_scenarios = (**prev).clone();
             }
+            Self::RestoreScopedRig { rig_id, previous } => {
+                if let Some(existing) = scene.scoped_rigs.get(rig_id) {
+                    let gp = existing.group_path.clone();
+                    if let Some(rref) = scene.render_refs.get_mut(&gp) {
+                        rref.dirty = true;
+                    }
+                }
+                match previous {
+                    Some(sr) => {
+                        let gp = sr.group_path.clone();
+                        scene.scoped_rigs.insert(rig_id.clone(), (**sr).clone());
+                        if let Some(rref) = scene.render_refs.get_mut(&gp) {
+                            rref.dirty = true;
+                        }
+                    }
+                    None => {
+                        scene.scoped_rigs.remove(rig_id);
+                    }
+                }
+            }
+            Self::RestoreMasterSequencer {
+                previous,
+                previous_scoped_rigs,
+                previous_global_rig,
+                previous_scene_anim,
+            } => {
+                scene.master_sequencer = (**previous).clone();
+                if let Some(prev_rigs) = previous_scoped_rigs {
+                    scene.scoped_rigs = prev_rigs.clone();
+                }
+                if let Some(prev_global) = previous_global_rig {
+                    scene.character_rig = prev_global.as_deref().cloned();
+                }
+                if let Some(prev_anim) = previous_scene_anim {
+                    scene.scene_animation = (**prev_anim).clone();
+                }
+            }
             Self::Transaction(deltas) => {
                 for delta in deltas.iter().rev() {
                     delta.revert(scene)?;

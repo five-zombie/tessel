@@ -32,6 +32,7 @@ pub(super) struct DedicatedMeshCtx<'a> {
     pub inv_weight_xform: Mat4,
     pub skin_solver: &'a Option<AutoSkinSolver>,
     pub node_is_skinned: &'a dyn Fn(tessel_core::NodeId) -> bool,
+    pub scoped_rig_owned_nodes: &'a std::collections::BTreeSet<tessel_core::NodeId>,
     pub instanced_nodes: &'a std::collections::BTreeSet<tessel_core::NodeId>,
     pub vis_animated_nodes: &'a std::collections::BTreeSet<tessel_core::NodeId>,
     pub node_trs_animated: &'a std::collections::BTreeSet<tessel_core::NodeId>,
@@ -100,6 +101,7 @@ pub(super) fn emit_dedicated_meshes(
         inv_weight_xform,
         skin_solver,
         node_is_skinned,
+        scoped_rig_owned_nodes,
         instanced_nodes,
         vis_animated_nodes,
         node_trs_animated,
@@ -160,6 +162,9 @@ pub(super) fn emit_dedicated_meshes(
     let mut morphed: Vec<(tessel_core::NodeId, DedicatedMeshPayload)> = Vec::new();
     let mut instanced_exports: Vec<(tessel_core::NodeId, DedicatedMeshPayload)> = Vec::new();
     for (node_id, lp_mesh) in &scene.lowpoly_meshes {
+        if scoped_rig_owned_nodes.contains(node_id) {
+            continue;
+        }
         let is_instanced = instanced_nodes.contains(node_id);
         let is_local_trs_node = node_trs_animated.contains(node_id)
             || has_group_ancestor(scene, *node_id)

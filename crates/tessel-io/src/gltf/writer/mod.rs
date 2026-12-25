@@ -555,6 +555,54 @@ fn export_glb_bytes_inner(
     };
     let scene: &SceneState = owned_lod0_scene.as_ref().unwrap_or(lod_source_scene);
 
+    // TS5: Prepare isolated per-group `ScopedRig` export buckets so each scoped character rig
+    // receives its own glTF `skin`, `joints`, and skinned mesh without cross-group contamination.
+    let mut scoped_rig_exports: Vec<(
+        String,
+        tessel_core::CharacterRig,
+        AutoSkinSolver,
+        CollectedMesh,
+    )> = Vec::new();
+    let mut scoped_rig_owned_nodes: std::collections::BTreeSet<tessel_core::NodeId> =
+        std::collections::BTreeSet::new();
+    for (rig_id, scoped) in &scene.scoped_rigs {
+        let weight_rig = orig_scene
+            .scoped_rigs
+            .get(rig_id)
+            .map(|orig| &orig.rig)
+            .filter(|orig| orig.bones.len() == scoped.rig.bones.len())
+            .unwrap_or(&scoped.rig);
+        let Some(solver) = AutoSkinSolver::from_rig_with_export_space(
+            weight_rig,
+            &scoped.rig,
+            scale,
+            inv_weight_xform,
+        ) else {
+            continue;
+        };
+        let mut owned_for_this_rig = std::collections::BTreeSet::new();
+        for &nid in scene
+            .voxel_volumes
+            .keys()
+            .chain(scene.lowpoly_meshes.keys())
+        {
+            if let Some(gp) = scene.group_path_for_node(nid) {
+                if scoped.owns_group(gp)
+                    && solver.node_has_skin_influence(nid)
+                    && scoped.rig.should_skin_node_in_scene(scene, nid)
+                {
+                    owned_for_this_rig.insert(nid);
+                    scoped_rig_owned_nodes.insert(nid);
+                }
+            }
+        }
+        let collected =
+            CollectedMesh::from_scene_nodes_skinned(scene, scale, &solver, &owned_for_this_rig);
+        if !collected.positions.is_empty() && !collected.indices.is_empty() {
+            scoped_rig_exports.push((rig_id.clone(), scoped.rig.clone(), solver, collected));
+        }
+    }
+
     let skin_solver = scene.character_rig.as_ref().and_then(|export_rig| {
         let weight_rig = orig_scene
             .character_rig
@@ -564,16 +612,19 @@ fn export_glb_bytes_inner(
         AutoSkinSolver::from_rig_with_export_space(weight_rig, export_rig, scale, inv_weight_xform)
     });
     let node_is_skinned = |node_id: tessel_core::NodeId| -> bool {
-        skin_solver
-            .as_ref()
-            .is_some_and(|s| s.node_has_skin_influence(node_id))
+        !scoped_rig_owned_nodes.contains(&node_id)
+            && skin_solver
+                .as_ref()
+                .is_some_and(|s| s.node_has_skin_influence(node_id))
             && scene
                 .character_rig
                 .as_ref()
                 .is_some_and(|rig| rig.should_skin_node_in_scene(scene, node_id))
     };
     let instanced_nodes =
-        collect_instanced_lowpoly_nodes(scene, glb_opts.preserve_instances, node_is_skinned);
+        collect_instanced_lowpoly_nodes(scene, glb_opts.preserve_instances, |nid| {
+            node_is_skinned(nid) || scoped_rig_owned_nodes.contains(&nid)
+        });
     let (mesh, static_mesh) = if skin_solver.is_some() {
         (
             CollectedMesh::from_scene_untextured_filtered(
@@ -583,13 +634,15 @@ fn export_glb_bytes_inner(
                 &node_is_skinned,
             ),
             CollectedMesh::from_scene_untextured_filtered(scene, scale, None, |nid| {
-                !node_is_skinned(nid) && !instanced_nodes.contains(&nid)
+                !node_is_skinned(nid)
+                    && !scoped_rig_owned_nodes.contains(&nid)
+                    && !instanced_nodes.contains(&nid)
             }),
         )
     } else {
         (
             CollectedMesh::from_scene_untextured_filtered(scene, scale, None, |nid| {
-                !instanced_nodes.contains(&nid)
+                !scoped_rig_owned_nodes.contains(&nid) && !instanced_nodes.contains(&nid)
             }),
             CollectedMesh::empty(),
         )
@@ -1008,7 +1061,8 @@ fn export_glb_bytes_inner(
         .lowpoly_meshes
         .iter()
         .filter(|(id, m)| {
-            is_morphed_export_node(scene, **id, m, &vis_animated_nodes, &node_trs_animated)
+            !scoped_rig_owned_nodes.contains(id)
+                && is_morphed_export_node(scene, **id, m, &vis_animated_nodes, &node_trs_animated)
         })
         .map(|(id, _)| *id)
         .collect();
@@ -1126,6 +1180,7 @@ fn export_glb_bytes_inner(
         inv_weight_xform,
         skin_solver: &skin_solver,
         node_is_skinned: &node_is_skinned,
+        scoped_rig_owned_nodes: &scoped_rig_owned_nodes,
         instanced_nodes: &instanced_nodes,
         vis_animated_nodes: &vis_animated_nodes,
         node_trs_animated: &node_trs_animated,
@@ -1155,6 +1210,7 @@ fn export_glb_bytes_inner(
         && static_primitives.is_empty()
         && morphed.is_empty()
         && instanced_exports.is_empty()
+        && scoped_rig_exports.is_empty()
     {
         return Err(IoError::EmptyCanvas);
     }
@@ -1433,6 +1489,219 @@ fn export_glb_bytes_inner(
         }
         nodes.push(static_node);
         root_nodes.push(static_node_idx);
+    }
+
+    // TS5: Emit each isolated `ScopedRig` with its own bone hierarchy, glTF `skin`, skinned mesh,
+    // and namespaced animation clips so multi-character `.tesselstudio` exports stay strictly isolated.
+    let empty_node_map: BTreeMap<tessel_core::NodeId, usize> = BTreeMap::new();
+    for (rig_id, mut scoped_rig, scoped_solver, collected_rig_mesh) in scoped_rig_exports {
+        for clip in &mut scoped_rig.animations {
+            clip.name = format!("{rig_id}::{}", clip.name);
+        }
+        let mut scoped_bone_to_node: BTreeMap<tessel_core::BoneId, usize> = BTreeMap::new();
+        let scoped_export_rig = Some(scoped_rig.clone());
+        rig_anim::emit_rig_and_animations(rig_anim::RigAnimCtx {
+            export_rig: &scoped_export_rig,
+            scene,
+            opts: &opts,
+            scale,
+            up_rot: prepared.up_rot,
+            pivot_shift: prepared.pivot_shift,
+            node_is_skinned: &|_| false,
+            group_to_gltf: &empty_node_map,
+            scene_node_to_gltf: &empty_node_map,
+            morphed_order: &[],
+            morph_base_node: 0,
+            nodes: &mut nodes,
+            root_nodes: &mut root_nodes,
+            bone_to_node: &mut scoped_bone_to_node,
+            animations: &mut animations,
+            bin: &mut bin,
+            buffer_views: &mut buffer_views,
+            accessors: &mut accessors,
+            push_view: &push_view,
+        })?;
+
+        let joint_nodes: Vec<usize> = scoped_rig
+            .bones
+            .iter()
+            .filter_map(|b| scoped_bone_to_node.get(&b.id).copied())
+            .collect();
+        let ibm = scoped_solver.inverse_bind_matrices();
+        if joint_nodes.is_empty() || joint_nodes.len() != ibm.len() {
+            continue;
+        }
+        let ibm_bv = push_view(&mut bin, &mut buffer_views, bytemuck::cast_slice(ibm), None);
+        let ibm_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": ibm_bv,
+            "componentType": 5126,
+            "count": ibm.len(),
+            "type": "MAT4"
+        }));
+        let mut skin_json = json!({
+            "name": format!("TesselSkin_{rig_id}"),
+            "inverseBindMatrices": ibm_acc,
+            "joints": joint_nodes
+        });
+        if let Some(skel) = scoped_rig
+            .bones
+            .iter()
+            .find(|b| b.parent.is_none())
+            .and_then(|b| scoped_bone_to_node.get(&b.id).copied())
+        {
+            skin_json["skeleton"] = json!(skel);
+        }
+        let skin_idx = skins.len();
+        skins.push(skin_json);
+
+        let mut scoped_prims: Vec<Value> = Vec::new();
+        let entries: Vec<(Option<u8>, PaletteMaterialGroup, CollectedMesh)> =
+            if glb_opts.split_palette_materials {
+                collected_rig_mesh
+                    .split_by_palette_slot(&scene.palette)
+                    .into_iter()
+                    .map(|(slot, grp, sub)| (Some(slot), grp, sub))
+                    .collect()
+            } else {
+                collected_rig_mesh
+                    .split_by_palette_material(&scene.palette)
+                    .into_iter()
+                    .map(|(grp, sub)| (None, grp, sub))
+                    .collect()
+            };
+        for (slot_opt, group, mut sub) in entries {
+            if sub.positions.is_empty() || sub.indices.is_empty() {
+                continue;
+            }
+            if glb_opts.deduplicate_vertices {
+                deduplicate_collected_mesh(&mut sub);
+            }
+            let p_acc = push_positions_accessor(
+                &mut bin,
+                &mut buffer_views,
+                &mut accessors,
+                &sub.positions,
+                None,
+                &mut ext_flags,
+            );
+            let n_acc = push_normals_accessor(
+                &mut bin,
+                &mut buffer_views,
+                &mut accessors,
+                &sub.normals,
+                glb_opts.quantize_mesh,
+                &mut ext_flags,
+            );
+            let u_acc = push_uvs_accessor(
+                &mut bin,
+                &mut buffer_views,
+                &mut accessors,
+                &sub.uvs,
+                glb_opts.quantize_mesh,
+            );
+            let i_acc = push_indices_accessor(
+                &mut bin,
+                &mut buffer_views,
+                &mut accessors,
+                &sub.indices,
+                sub.positions.len(),
+            );
+            let tex_idx = ensure_palette_tex(
+                &mut palette_tex_index,
+                &mut bin,
+                &mut buffer_views,
+                &mut images,
+                &mut textures,
+            );
+            let mat_idx = if let Some(slot) = slot_opt {
+                if let Some(&existing) = palette_slot_materials.get(&slot) {
+                    existing
+                } else {
+                    let m_idx = materials.len();
+                    let entry = tessel_core::PaletteIndex::new(slot)
+                        .ok()
+                        .and_then(|idx| scene.palette.get(idx));
+                    let mat_name = format_palette_material_name(slot, entry);
+                    materials.push(build_palette_group_material_json(
+                        mat_name,
+                        tex_idx,
+                        group,
+                        &mut ext_flags,
+                    ));
+                    palette_slot_materials.insert(slot, m_idx);
+                    m_idx
+                }
+            } else if let Some(&existing) = palette_group_materials.get(&group) {
+                existing
+            } else {
+                let m_idx = materials.len();
+                let mat_name = format!("TesselPaletteMaterial_{m_idx}");
+                materials.push(build_palette_group_material_json(
+                    mat_name,
+                    tex_idx,
+                    group,
+                    &mut ext_flags,
+                ));
+                palette_group_materials.insert(group, m_idx);
+                m_idx
+            };
+            let mut prim_attrs = json!({
+                "POSITION": p_acc,
+                "NORMAL": n_acc,
+                "TEXCOORD_0": u_acc
+            });
+            if sub.joints.len() == sub.positions.len() {
+                let j_bv = push_view(
+                    &mut bin,
+                    &mut buffer_views,
+                    bytemuck::cast_slice(&sub.joints),
+                    Some(34962),
+                );
+                let w_bv = push_view(
+                    &mut bin,
+                    &mut buffer_views,
+                    bytemuck::cast_slice(&sub.weights),
+                    Some(34962),
+                );
+                let j_acc = accessors.len();
+                accessors.push(json!({
+                    "bufferView": j_bv,
+                    "componentType": 5123,
+                    "count": sub.joints.len(),
+                    "type": "VEC4"
+                }));
+                let w_acc = accessors.len();
+                accessors.push(json!({
+                    "bufferView": w_bv,
+                    "componentType": 5126,
+                    "count": sub.weights.len(),
+                    "type": "VEC4"
+                }));
+                prim_attrs["JOINTS_0"] = json!(j_acc);
+                prim_attrs["WEIGHTS_0"] = json!(w_acc);
+            }
+            scoped_prims.push(json!({
+                "attributes": prim_attrs,
+                "indices": i_acc,
+                "material": mat_idx
+            }));
+            total_triangles += sub.indices.len() / 3;
+        }
+        if !scoped_prims.is_empty() {
+            let mesh_idx = meshes.len();
+            meshes.push(json!({
+                "name": format!("TesselRigMesh_{rig_id}"),
+                "primitives": scoped_prims
+            }));
+            let node_idx = nodes.len();
+            nodes.push(json!({
+                "name": format!("TesselRigAsset_{rig_id}"),
+                "mesh": mesh_idx,
+                "skin": skin_idx
+            }));
+            root_nodes.push(node_idx);
+        }
     }
 
     lods_pack::emit_lods_and_pack_glb(lods_pack::LodPackCtx {

@@ -276,6 +276,23 @@ pub(crate) fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoErro
         rig.validate_and_sanitize()
             .map_err(|e| IoError::InvalidFormat(format!("invalid character rig: {e}")))?;
     }
+    if scene.scoped_rigs.len() > tessel_core::MAX_SCOPED_RIGS {
+        return Err(IoError::PayloadTooLarge(format!(
+            "scoped rig count {} exceeds limit {}",
+            scene.scoped_rigs.len(),
+            tessel_core::MAX_SCOPED_RIGS
+        )));
+    }
+    for (rig_id, scoped) in &mut scene.scoped_rigs {
+        *scoped = scoped
+            .clone()
+            .validated()
+            .map_err(|e| IoError::InvalidFormat(format!("invalid scoped rig '{rig_id}': {e}")))?;
+    }
+    scene
+        .master_sequencer
+        .validated()
+        .map_err(|e| IoError::InvalidFormat(format!("invalid master_sequencer: {e}")))?;
     for canvas in scene.pixel_canvases.values() {
         if canvas.width == 0
             || canvas.height == 0

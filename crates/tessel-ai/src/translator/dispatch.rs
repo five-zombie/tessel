@@ -1691,6 +1691,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         legacy_name: "character_import_rig",
         inner_action_key: None,
     },
+    GroupedActionEntry {
+        group: "character_rig",
+        action: "scope_rig",
+        legacy_name: "character_scope_rig",
+        inner_action_key: Some("rig_action"),
+    },
     // -------------------------------------------------------------------------
     // 16. scene_anim (16) — ToolMode::Scene (`CH-01`)
     // -------------------------------------------------------------------------
@@ -1789,6 +1795,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         action: "remove_event",
         legacy_name: "scene_remove_event",
         inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "sequencer",
+        legacy_name: "scene_sequencer",
+        inner_action_key: Some("sequencer_action"),
     },
     // -------------------------------------------------------------------------
     // 17. character_anim (33) — ToolMode::Character

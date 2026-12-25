@@ -838,13 +838,20 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                 }
                 _ => json!({}),
             };
-            let skinned = scene.character_rig.as_ref().and_then(|rig| {
-                matches!(
-                    n.kind,
-                    tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::PolyMesh
-                )
-                .then(|| rig.should_skin_node_in_scene(scene, n.id))
-            });
+            let (skinned, rig_id) = if matches!(
+                n.kind,
+                tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::PolyMesh
+            ) {
+                match scene.should_skin_node_with_active_rig(n.id) {
+                    Some((rid, _)) => (Some(true), rid),
+                    None if scene.character_rig.is_some() || !scene.scoped_rigs.is_empty() => {
+                        (Some(false), None)
+                    }
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
             let node_tf = scene.resolve_node_type_file(n.id);
             let mut obj = json!({
                 "id": n.id.0,
@@ -860,6 +867,9 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                 "scale": n.transform.scale.to_array(),
                 "stats": detail
             });
+            if let Some(rid) = rig_id {
+                obj["rig_id"] = json!(rid);
+            }
             if let Some(wb) = world_bounds {
                 obj["world_bounds"] = wb;
             }
@@ -999,6 +1009,30 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         out["studio_scenarios"] = json!({
             "active_scenario": scene.studio_scenarios.active_scenario,
             "scenarios": sc_names
+        });
+    }
+    if !scene.scoped_rigs.is_empty() {
+        let rigs: Vec<Value> = scene
+            .scoped_rigs
+            .values()
+            .map(|sr| {
+                json!({
+                    "rig_id": sr.rig_id,
+                    "group_path": sr.group_path.as_str(),
+                    "bones": sr.rig.bones.len(),
+                    "clips": sr.rig.animations.len(),
+                    "playback_time": sr.rig.playback_time
+                })
+            })
+            .collect();
+        out["scoped_rigs"] = json!(rigs);
+    }
+    if !scene.master_sequencer.is_empty() {
+        out["master_sequencer"] = json!({
+            "playback_time": scene.master_sequencer.playback_time,
+            "playing": scene.master_sequencer.playing,
+            "duration_secs": scene.master_sequencer.duration_secs,
+            "track_count": scene.master_sequencer.tracks.len()
         });
     }
     sanitize_f32_json_value(&mut out);

@@ -34,6 +34,7 @@ pub(super) fn is_scene_anim_tool(name: &str) -> bool {
             | "scene_remove_camera_keyframe"
             | "scene_add_event"
             | "scene_remove_event"
+            | "scene_sequencer"
     )
 }
 
@@ -841,6 +842,158 @@ pub(super) fn execute(
                 "clip_index": clip_index,
                 "event_index": event_index
             }))
+        }
+        "scene_sequencer" => {
+            let sub_action = args
+                .get("action")
+                .or_else(|| args.get("sequencer_action"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing 'action' (or 'sequencer_action')".into())
+                })?;
+            let inspect_payload = |scene: &SceneState| -> Value {
+                let tracks: Vec<Value> = scene
+                    .master_sequencer
+                    .tracks
+                    .iter()
+                    .map(|t| {
+                        let target = match &t.target {
+                            tessel_core::MasterSequencerTarget::ScopedRig {
+                                rig_id,
+                                clip_index,
+                            } => {
+                                json!({
+                                    "kind": "scoped_rig",
+                                    "rig_id": rig_id,
+                                    "clip_index": clip_index
+                                })
+                            }
+                            tessel_core::MasterSequencerTarget::GlobalRig { clip_index } => {
+                                json!({ "kind": "global_rig", "clip_index": clip_index })
+                            }
+                            tessel_core::MasterSequencerTarget::SceneClip { clip_index } => {
+                                json!({ "kind": "scene_clip", "clip_index": clip_index })
+                            }
+                        };
+                        json!({
+                            "id": t.id,
+                            "target": target,
+                            "start_offset_secs": t.start_offset_secs,
+                            "time_scale": t.time_scale,
+                            "looping": t.looping,
+                            "muted": t.muted
+                        })
+                    })
+                    .collect();
+                json!({
+                    "ok": true,
+                    "playback_time": scene.master_sequencer.playback_time,
+                    "playing": scene.master_sequencer.playing,
+                    "duration_secs": scene.master_sequencer.duration_secs,
+                    "looping": scene.master_sequencer.looping,
+                    "track_count": tracks.len(),
+                    "tracks": tracks
+                })
+            };
+            match sub_action {
+                "inspect" => Ok(inspect_payload(scene)),
+                "set_track" => {
+                    let id = args
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| AiError::InvalidArguments("missing track 'id'".into()))?
+                        .to_string();
+                    let target_kind = args
+                        .get("target_kind")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .ok_or_else(|| {
+                            AiError::InvalidArguments(
+                                "missing 'target_kind' ('scoped_rig'|'global_rig'|'scene_clip')"
+                                    .into(),
+                            )
+                        })?;
+                    let clip_index =
+                        args.get("clip_index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let target = match target_kind {
+                        "scoped_rig" => {
+                            let rig_id = args
+                                .get("rig_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    AiError::InvalidArguments(
+                                        "target_kind='scoped_rig' requires 'rig_id'".into(),
+                                    )
+                                })?
+                                .to_string();
+                            tessel_core::MasterSequencerTarget::ScopedRig { rig_id, clip_index }
+                        }
+                        "global_rig" => {
+                            tessel_core::MasterSequencerTarget::GlobalRig { clip_index }
+                        }
+                        "scene_clip" => {
+                            tessel_core::MasterSequencerTarget::SceneClip { clip_index }
+                        }
+                        other => {
+                            return Err(AiError::InvalidArguments(format!(
+                                "unknown target_kind '{other}'; expected 'scoped_rig', 'global_rig', or 'scene_clip'"
+                            )));
+                        }
+                    };
+                    let track = tessel_core::MasterSequencerTrack {
+                        id,
+                        target,
+                        start_offset_secs: parse_opt_f32_finite(args, "start_offset_secs", 0.0)?,
+                        time_scale: parse_opt_f32_finite(args, "time_scale", 1.0)?,
+                        looping: parse_opt_bool_default(args, "looping", true)?,
+                        muted: parse_opt_bool_default(args, "muted", false)?,
+                    };
+                    history.execute(scene, Command::UpsertMasterSequencerTrack(track))?;
+                    Ok(inspect_payload(scene))
+                }
+                "remove_track" => {
+                    let id = args
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| AiError::InvalidArguments("missing track 'id'".into()))?
+                        .to_string();
+                    history.execute(scene, Command::RemoveMasterSequencerTrack { track_id: id })?;
+                    Ok(inspect_payload(scene))
+                }
+                "evaluate" | "set_playback" => {
+                    let time_secs = args
+                        .get("time_secs")
+                        .and_then(Value::as_f64)
+                        .map(|t| t as f32);
+                    let playing = parse_opt_bool_opt(args, "playing")?;
+                    let duration_secs = args
+                        .get("duration_secs")
+                        .and_then(Value::as_f64)
+                        .map(|d| d as f32);
+                    let looping = parse_opt_bool_opt(args, "looping")?;
+                    history.execute(
+                        scene,
+                        Command::SetMasterSequencerPlayback {
+                            time_secs,
+                            playing,
+                            duration_secs,
+                            looping,
+                        },
+                    )?;
+                    Ok(inspect_payload(scene))
+                }
+                other => Err(AiError::InvalidArguments(format!(
+                    "unknown scene_sequencer action '{other}'"
+                ))),
+            }
         }
         _ => Err(AiError::UnknownTool(name.to_string())),
     }

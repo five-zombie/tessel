@@ -1434,6 +1434,247 @@ pub(super) fn execute(
                 "bones": bone_names
             }))
         }
+        "character_scope_rig" => {
+            let sub_action = args
+                .get("action")
+                .or_else(|| args.get("rig_action"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing 'action' (or 'rig_action')".into())
+                })?;
+            match sub_action {
+                "list" => {
+                    let rigs: Vec<Value> = scene
+                        .scoped_rigs
+                        .values()
+                        .map(|sr| {
+                            let clips: Vec<&str> =
+                                sr.rig.animations.iter().map(|c| c.name.as_str()).collect();
+                            json!({
+                                "rig_id": sr.rig_id,
+                                "group_path": sr.group_path.as_str(),
+                                "bone_count": sr.rig.bones.len(),
+                                "clips": clips,
+                                "active_animation": sr.rig.active_animation,
+                                "playback_time": sr.rig.playback_time,
+                                "playing": sr.rig.playing
+                            })
+                        })
+                        .collect();
+                    Ok(json!({
+                        "ok": true,
+                        "count": rigs.len(),
+                        "scoped_rigs": rigs
+                    }))
+                }
+                "create_biped" | "create_humanoid" => {
+                    let rig_id = args
+                        .get("rig_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| AiError::InvalidArguments("missing 'rig_id'".into()))?;
+                    let raw_gp = args
+                        .get("group_path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| AiError::InvalidArguments("missing 'group_path'".into()))?;
+                    let group_path = tessel_core::GroupPath::new(raw_gp.trim())?;
+                    let include_default_clips =
+                        parse_opt_bool_default(args, "include_default_clips", true)?;
+                    let offset = parse_opt_vec3(args, "offset")?.unwrap_or(glam::Vec3::ZERO);
+                    let mut rig = if sub_action == "create_humanoid" {
+                        tessel_core::CharacterRig::humanoid_template()
+                    } else {
+                        tessel_core::CharacterRig::biped_template()
+                    };
+                    if !include_default_clips {
+                        rig.animations.clear();
+                    }
+                    if offset.length_squared() > 1e-12 {
+                        for bone in &mut rig.bones {
+                            if bone.parent.is_none() {
+                                bone.rest_local.translation += offset;
+                                bone.pose_local.translation += offset;
+                            }
+                        }
+                    }
+                    rig.configure_scene_auto_skin_scope(
+                        scene,
+                        Some(&group_path),
+                        None,
+                        true,
+                        false,
+                    );
+                    let bone_count = rig.bones.len();
+                    let clip_count = rig.animations.len();
+                    history.execute(
+                        scene,
+                        Command::UpsertScopedRig {
+                            rig_id: rig_id.trim().to_string(),
+                            group_path: group_path.clone(),
+                            rig: Box::new(rig),
+                        },
+                    )?;
+                    Ok(json!({
+                        "ok": true,
+                        "rig_id": rig_id.trim(),
+                        "group_path": group_path.as_str(),
+                        "bone_count": bone_count,
+                        "clip_count": clip_count
+                    }))
+                }
+                "attach_current" => {
+                    let rig_id = args
+                        .get("rig_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| AiError::InvalidArguments("missing 'rig_id'".into()))?;
+                    let raw_gp = args
+                        .get("group_path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| AiError::InvalidArguments("missing 'group_path'".into()))?;
+                    let group_path = tessel_core::GroupPath::new(raw_gp.trim())?;
+                    let rig = scene.character_rig.clone().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "scene has no active global character_rig to attach".into(),
+                        )
+                    })?;
+                    let bone_count = rig.bones.len();
+                    history.execute(
+                        scene,
+                        Command::UpsertScopedRig {
+                            rig_id: rig_id.trim().to_string(),
+                            group_path: group_path.clone(),
+                            rig: Box::new(rig),
+                        },
+                    )?;
+                    Ok(json!({
+                        "ok": true,
+                        "rig_id": rig_id.trim(),
+                        "group_path": group_path.as_str(),
+                        "bone_count": bone_count
+                    }))
+                }
+                "remove" => {
+                    let rig_id = args
+                        .get("rig_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| AiError::InvalidArguments("missing 'rig_id'".into()))?;
+                    history.execute(
+                        scene,
+                        Command::RemoveScopedRig {
+                            rig_id: rig_id.trim().to_string(),
+                        },
+                    )?;
+                    Ok(json!({
+                        "ok": true,
+                        "removed_rig_id": rig_id.trim(),
+                        "remaining": scene.scoped_rigs.len()
+                    }))
+                }
+                "pose_bone" => {
+                    let rig_id = args
+                        .get("rig_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| AiError::InvalidArguments("missing 'rig_id'".into()))?;
+                    let sr = scene.scoped_rigs.get(rig_id).ok_or_else(|| {
+                        AiError::InvalidArguments(format!("scoped rig '{rig_id}' not found"))
+                    })?;
+                    let bone_id = if let Some(raw_bid) = args.get("bone_id").and_then(Value::as_u64)
+                    {
+                        BoneId(u32::try_from(raw_bid).map_err(|_| {
+                            AiError::InvalidArguments("'bone_id' out of u32 range".into())
+                        })?)
+                    } else if let Some(bname) = parse_opt_str(args, "bone_name")? {
+                        sr.rig
+                            .bones
+                            .iter()
+                            .find(|b| b.name.eq_ignore_ascii_case(bname.trim()))
+                            .map(|b| b.id)
+                            .ok_or_else(|| {
+                                AiError::InvalidArguments(format!(
+                                    "bone '{bname}' not found in scoped rig '{rig_id}'"
+                                ))
+                            })?
+                    } else {
+                        return Err(AiError::InvalidArguments(
+                            "missing 'bone_id' or 'bone_name'".into(),
+                        ));
+                    };
+                    let raw_rot = args.get("rotation_deg").ok_or_else(|| {
+                        AiError::InvalidArguments("missing 'rotation_deg' [x, y, z]".into())
+                    })?;
+                    let rot = parse_rotation_deg(raw_rot)?;
+                    history.execute(
+                        scene,
+                        Command::SetScopedRigBoneRotation {
+                            rig_id: rig_id.to_string(),
+                            bone_id,
+                            rotation: rot,
+                        },
+                    )?;
+                    Ok(json!({
+                        "ok": true,
+                        "rig_id": rig_id,
+                        "bone_id": bone_id.0
+                    }))
+                }
+                "set_playback" => {
+                    let rig_id = args
+                        .get("rig_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| AiError::InvalidArguments("missing 'rig_id'".into()))?;
+                    let sr = scene.scoped_rigs.get(rig_id).ok_or_else(|| {
+                        AiError::InvalidArguments(format!("scoped rig '{rig_id}' not found"))
+                    })?;
+                    let clip_index = if let Some(cname) = parse_opt_str(args, "clip_name")? {
+                        let idx = sr
+                            .rig
+                            .animations
+                            .iter()
+                            .position(|c| c.name.eq_ignore_ascii_case(cname.trim()))
+                            .ok_or_else(|| {
+                                AiError::InvalidArguments(format!(
+                                    "clip '{cname}' not found in scoped rig '{rig_id}'"
+                                ))
+                            })?;
+                        Some(idx)
+                    } else {
+                        args.get("clip_index")
+                            .and_then(Value::as_u64)
+                            .map(|v| v as usize)
+                    };
+                    let time_secs = args
+                        .get("time_secs")
+                        .and_then(Value::as_f64)
+                        .map(|t| t as f32);
+                    let playing = parse_opt_bool_opt(args, "playing")?;
+                    history.execute(
+                        scene,
+                        Command::SetScopedRigPlayback {
+                            rig_id: rig_id.to_string(),
+                            clip_index,
+                            time_secs,
+                            playing,
+                        },
+                    )?;
+                    let updated = &scene.scoped_rigs[rig_id].rig;
+                    Ok(json!({
+                        "ok": true,
+                        "rig_id": rig_id,
+                        "active_animation": updated.active_animation,
+                        "playback_time": updated.playback_time,
+                        "playing": updated.playing
+                    }))
+                }
+                other => Err(AiError::InvalidArguments(format!(
+                    "unknown character_scope_rig action '{other}'"
+                ))),
+            }
+        }
         other => Err(AiError::UnknownTool(other.to_string())),
     }
 }

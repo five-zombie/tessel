@@ -120,12 +120,14 @@ fn resolve_rig_owner_group(
     Ok(Some(owner))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn can_skip_clean_group(
     group_dir: &Path,
     type_file: GroupTypeFile,
     type_file_hash: u64,
     group_nodes: &BTreeSet<NodeId>,
     has_rig: bool,
+    rig_id: Option<&str>,
     rig_anim_count: usize,
     prev: &StudioGroupRefRecord,
 ) -> bool {
@@ -137,7 +139,7 @@ fn can_skip_clean_group(
     {
         return false;
     }
-    if prev.rig_hash.is_some() != has_rig {
+    if prev.rig_hash.is_some() != has_rig || prev.rig_id.as_deref() != rig_id {
         return false;
     }
     if has_rig && prev.animations.len() != rig_anim_count {
@@ -259,7 +261,51 @@ pub fn save_studio_bundle(
         nodes_by_group.entry(gp).or_default().insert(nid);
     }
 
-    let rig_owner = resolve_rig_owner_group(scene, &node_groups)?;
+    let mut rig_by_group: BTreeMap<GroupPath, (Option<String>, &tessel_core::CharacterRig)> =
+        BTreeMap::new();
+    for (rig_id, scoped) in &scene.scoped_rigs {
+        let entry = scene.render_refs.get(&scoped.group_path).ok_or_else(|| {
+            IoError::InvalidBundleLayout(format!(
+                "scoped rig '{}' references unregistered group '{}'",
+                rig_id,
+                scoped.group_path.as_str()
+            ))
+        })?;
+        if !entry.type_file.allows_node_kind(NodeKind::RigRoot) {
+            return Err(IoError::GroupTypeViolation {
+                group_path: scoped.group_path.to_string(),
+                type_file: entry.type_file.to_string(),
+                detail: format!(
+                    "scoped rig '{}' cannot be stored inside this group's type_file",
+                    rig_id
+                ),
+            });
+        }
+        if rig_by_group
+            .insert(
+                scoped.group_path.clone(),
+                (Some(rig_id.clone()), &scoped.rig),
+            )
+            .is_some()
+        {
+            return Err(IoError::InvalidBundleLayout(format!(
+                "multiple scoped rigs target the same group '{}'",
+                scoped.group_path.as_str()
+            )));
+        }
+    }
+    if let (Some(owner), Some(legacy_rig)) = (
+        resolve_rig_owner_group(scene, &node_groups)?,
+        scene.character_rig.as_ref(),
+    ) {
+        if rig_by_group.contains_key(&owner) {
+            return Err(IoError::InvalidBundleLayout(format!(
+                "legacy global character_rig collides with scoped rig on group '{}'",
+                owner.as_str()
+            )));
+        }
+        rig_by_group.insert(owner, (None, legacy_rig));
+    }
 
     // 3. Collect immediate child-group directory names per parent so item filenames never collide
     //    with nested `child-group/` subdirectories.
@@ -317,15 +363,10 @@ pub fn save_studio_bundle(
         ensure_real_dir_inside_bundle(bundle_dir, &group_dir)?;
 
         let group_nodes = nodes_by_group.get(gp).cloned().unwrap_or_default();
-        let has_rig = rig_owner.as_ref() == Some(gp);
-        let rig_anim_count = if has_rig {
-            scene
-                .character_rig
-                .as_ref()
-                .map_or(0, |r| r.animations.len())
-        } else {
-            0
-        };
+        let group_rig = rig_by_group.get(gp);
+        let has_rig = group_rig.is_some();
+        let rig_id_opt = group_rig.and_then(|(id, _)| id.as_deref());
+        let rig_anim_count = group_rig.map_or(0, |(_, r)| r.animations.len());
         let type_file_bytes = format!("{}\n", entry.type_file.as_str()).into_bytes();
         let type_file_hash = fnv1a_64(&type_file_bytes);
 
@@ -340,6 +381,7 @@ pub fn save_studio_bundle(
                     type_file_hash,
                     &group_nodes,
                     has_rig,
+                    rig_id_opt,
                     rig_anim_count,
                     pg,
                 ) {
@@ -355,6 +397,7 @@ pub fn save_studio_bundle(
                             type_file_hash,
                             items: pg.items.clone(),
                             rig_hash: pg.rig_hash,
+                            rig_id: pg.rig_id.clone(),
                             animations: pg.animations.clone(),
                         },
                     );
@@ -463,11 +506,14 @@ pub fn save_studio_bundle(
             );
         }
 
-        // Write co-located `rig` and `animations/*` if this group owns the character rig.
+        // Write co-located `rig` and `animations/*` if this group owns a character rig (scoped or legacy).
         let mut new_rig_hash = None;
+        let mut new_rig_id = None;
         let mut new_animations = Vec::new();
-        if has_rig {
-            if let Some(rig) = &scene.character_rig {
+        if let Some((opt_id, rig)) = group_rig {
+            new_rig_id = opt_id.clone();
+            let rig = *rig;
+            {
                 let raw_rig = encode_msgpack_named(&RigSkeletonPayload::from_rig(rig))?;
                 let rig_hash = fnv1a_64(&raw_rig);
                 let rig_path = group_dir.join("rig");
@@ -569,6 +615,7 @@ pub fn save_studio_bundle(
                 type_file_hash,
                 items: new_items,
                 rig_hash: new_rig_hash,
+                rig_id: new_rig_id,
                 animations: new_animations,
             },
         );
@@ -786,9 +833,17 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
         node_id: NodeId,
         file_path: PathBuf,
     }
+    struct RigDecodeTask {
+        group_path: GroupPath,
+        rig_id: Option<String>,
+        rig_path: PathBuf,
+        anim_paths: Vec<PathBuf>,
+    }
     let mut item_tasks: Vec<ItemDecodeTask> = Vec::new();
     let mut seen_node_ids: BTreeSet<NodeId> = BTreeSet::new();
-    let mut rig_task: Option<(GroupPath, GroupTypeFile, PathBuf, Vec<PathBuf>)> = None;
+    let mut rig_tasks: Vec<RigDecodeTask> = Vec::new();
+    let mut seen_legacy_rig = false;
+    let mut seen_rig_ids: BTreeSet<String> = BTreeSet::new();
 
     for (gp, grecord) in &ref_file.groups {
         if !is_valid_studio_group_path(gp) {
@@ -859,10 +914,21 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
                     detail: "rig file is not permitted for this group's type_file".into(),
                 });
             }
-            if rig_task.is_some() {
+            if let Some(ref rid) = grecord.rig_id {
+                let valid = tessel_core::validate_rig_id(rid)
+                    .map_err(|e| IoError::InvalidBundleLayout(e.to_string()))?;
+                if !seen_rig_ids.insert(valid) {
+                    return Err(IoError::InvalidBundleLayout(format!(
+                        "duplicate scoped rig_id '{}' across multiple groups",
+                        rid
+                    )));
+                }
+            } else if seen_legacy_rig {
                 return Err(IoError::InvalidBundleLayout(
-                    "multiple groups declare a character rig; SceneState supports a single unified rig".into(),
+                    "multiple groups declare an un-scoped legacy character rig; assign distinct rig_id per group".into(),
                 ));
+            } else {
+                seen_legacy_rig = true;
             }
             let anim_dir = group_dir.join("animations");
             let anim_paths: Vec<PathBuf> = grecord
@@ -870,7 +936,12 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
                 .iter()
                 .map(|a| validate_single_entry_file(&anim_dir, &a.file_name, true))
                 .collect::<Result<Vec<_>, _>>()?;
-            rig_task = Some((gp.clone(), on_disk_tf, group_dir.join("rig"), anim_paths));
+            rig_tasks.push(RigDecodeTask {
+                group_path: gp.clone(),
+                rig_id: grecord.rig_id.clone(),
+                rig_path: group_dir.join("rig"),
+                anim_paths,
+            });
         }
     }
 
@@ -890,8 +961,16 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    // Decode optional rig & parallel-decode its animation clips.
-    let decoded_rig = if let Some((_gp, _tf, rig_path, anim_paths)) = rig_task {
+    // Decode all rigs (scoped + optional legacy global) & parallel-decode their animation clips.
+    let mut decoded_legacy_rig = None;
+    let mut decoded_scoped_rigs: BTreeMap<String, tessel_core::ScopedRig> = BTreeMap::new();
+    for RigDecodeTask {
+        group_path: gp,
+        rig_id: rig_id_opt,
+        rig_path,
+        anim_paths,
+    } in rig_tasks
+    {
         let rig_bytes = read_regular_file_bounded(&rig_path, MAX_COMPRESSED_FILE_BYTES)?;
         let skel: RigSkeletonPayload = decode_msgpack_zstd(&rig_bytes, MAX_ITEM_BYTES)?;
         let clips: Vec<AnimationClip> = anim_paths
@@ -901,10 +980,16 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
                 decode_msgpack_zstd(&bytes, MAX_ITEM_BYTES)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Some(skel.into_rig(clips))
-    } else {
-        None
-    };
+        let rig = skel.into_rig(clips);
+        if let Some(rig_id) = rig_id_opt {
+            let scoped = tessel_core::ScopedRig::new(rig_id.clone(), gp, rig).map_err(|e| {
+                IoError::InvalidFormat(format!("invalid scoped rig '{rig_id}': {e}"))
+            })?;
+            decoded_scoped_rigs.insert(scoped.rig_id.clone(), scoped);
+        } else {
+            decoded_legacy_rig = Some(rig);
+        }
+    }
 
     // Deterministically assemble the full in-memory `SceneState`.
     let mut scene = SceneState::new();
@@ -913,7 +998,8 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
     scene.selected_face = ref_file.selected_face;
     scene.selected_bone = ref_file.selected_bone;
     scene.revision = ref_file.revision;
-    scene.character_rig = decoded_rig;
+    scene.character_rig = decoded_legacy_rig;
+    scene.scoped_rigs = decoded_scoped_rigs;
 
     for (gp, grecord) in &ref_file.groups {
         let mut clean_entry = grecord.render_ref.clone();

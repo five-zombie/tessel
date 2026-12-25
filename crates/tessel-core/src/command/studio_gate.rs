@@ -75,6 +75,9 @@ pub fn pre_check_command(cmd: &Command, scene: &SceneState) -> Result<(), CoreEr
         | Command::UpsertStudioScenario(..)
         | Command::RemoveStudioScenario { .. }
         | Command::SetActiveStudioScenario(..)
+        | Command::UpsertMasterSequencerTrack(..)
+        | Command::RemoveMasterSequencerTrack { .. }
+        | Command::SetMasterSequencerPlayback { .. }
         | Command::SetLookDevPreset { .. }
         | Command::SaveCameraBookmark { .. }
         | Command::DeleteCameraBookmark { .. }
@@ -229,7 +232,17 @@ pub fn pre_check_command(cmd: &Command, scene: &SceneState) -> Result<(), CoreEr
         | Command::SetLinkedModule { group_path: gp, .. }
         | Command::ReloadLinkedModuleGroup { group_path: gp, .. }
         | Command::SetGroupPaletteEntry { group_path: gp, .. }
-        | Command::SetGroupPalette { group_path: gp, .. } => check_group_unlocked(scene, gp),
+        | Command::SetGroupPalette { group_path: gp, .. }
+        | Command::UpsertScopedRig { group_path: gp, .. } => check_group_unlocked(scene, gp),
+
+        Command::RemoveScopedRig { rig_id }
+        | Command::SetScopedRigPlayback { rig_id, .. }
+        | Command::SetScopedRigBoneRotation { rig_id, .. } => {
+            if let Some(sr) = scene.scoped_rigs.get(rig_id.trim()) {
+                check_group_unlocked(scene, &sr.group_path)?;
+            }
+            Ok(())
+        }
 
         Command::JoinLowPolyMeshes {
             target_node_id,
@@ -502,6 +515,18 @@ pub fn mark_delta_groups_dirty(scene: &mut SceneState, delta: &UndoDelta) {
                 entry.dirty = true;
             }
         }
+        UndoDelta::RestoreScopedRig { rig_id, previous } => {
+            if let Some(gp) = scene
+                .scoped_rigs
+                .get(rig_id)
+                .map(|sr| sr.group_path.clone())
+                .or_else(|| previous.as_ref().map(|sr| sr.group_path.clone()))
+            {
+                if let Some(entry) = scene.render_refs.get_mut(&gp) {
+                    entry.dirty = true;
+                }
+            }
+        }
         _ => {
             if let Some(nid) = primary_node_id_from_delta(delta) {
                 if let Some(gp) = scene.group_path_for_node(nid).cloned() {
@@ -535,9 +560,24 @@ pub fn infer_command_group_path(
         | Command::ReloadLinkedModuleGroup { group_path, .. }
         | Command::SetGroupPaletteEntry { group_path, .. }
         | Command::SetGroupPalette { group_path, .. }
+        | Command::UpsertScopedRig { group_path, .. }
         | Command::ImportModuleGroup { group_path, .. } => {
             if group_path.is_studio_direct_child_group() || group_path.is_single_asset_root() {
                 return Some(group_path.clone());
+            }
+            return None;
+        }
+        Command::RemoveScopedRig { rig_id }
+        | Command::SetScopedRigPlayback { rig_id, .. }
+        | Command::SetScopedRigBoneRotation { rig_id, .. } => {
+            if let Some(gp) = scene
+                .scoped_rigs
+                .get(rig_id.trim())
+                .map(|sr| sr.group_path.clone())
+            {
+                if gp.is_studio_direct_child_group() || gp.is_single_asset_root() {
+                    return Some(gp);
+                }
             }
             return None;
         }

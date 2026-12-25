@@ -122,6 +122,11 @@ pub struct SceneSettingsSnapshot {
         skip_serializing_if = "tessel_core::StudioScenarioState::is_empty"
     )]
     pub studio_scenarios: tessel_core::StudioScenarioState,
+    #[serde(
+        default,
+        skip_serializing_if = "tessel_core::MasterSequencerState::is_empty"
+    )]
+    pub master_sequencer: tessel_core::MasterSequencerState,
 }
 
 fn default_unit_scale() -> f32 {
@@ -209,6 +214,7 @@ impl SceneSettingsSnapshot {
             locked_nodes: scene.locked_nodes.clone(),
             group_palettes: scene.group_palettes.clone(),
             studio_scenarios: scene.studio_scenarios.clone(),
+            master_sequencer: scene.master_sequencer.clone(),
         }
     }
 
@@ -273,6 +279,7 @@ impl SceneSettingsSnapshot {
         scene.locked_nodes = self.locked_nodes;
         scene.group_palettes = self.group_palettes;
         scene.studio_scenarios = self.studio_scenarios;
+        scene.master_sequencer = self.master_sequencer;
     }
 }
 
@@ -524,6 +531,8 @@ pub struct StudioGroupRefRecord {
     pub items: BTreeMap<NodeId, ItemRefRecord>,
     #[serde(default)]
     pub rig_hash: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig_id: Option<String>,
     #[serde(default)]
     pub animations: Vec<AnimRefRecord>,
 }

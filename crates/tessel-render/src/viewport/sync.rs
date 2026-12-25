@@ -49,18 +49,25 @@ pub(super) struct GroupArenaPlan {
     pub(super) palette_meshes: Vec<ArenaLowPolyEntry>,
 }
 
+pub(super) type RigPoseMatPair = (
+    BTreeMap<tessel_core::BoneId, glam::Mat4>,
+    BTreeMap<tessel_core::BoneId, glam::Mat4>,
+);
+
+pub(super) struct RigSkinEntry {
+    pub(super) solver: tessel_core::AutoSkinSolver,
+    pub(super) bone_offset: u16,
+    pub(super) config_hash: u64,
+}
+
 pub(super) struct Sync3DFrameState<'a> {
     pub(super) scene: &'a SceneState,
-    pub(super) skin_solver: Option<tessel_core::AutoSkinSolver>,
-    pub(super) skin_mats: Option<Vec<glam::Mat4>>,
-    pub(super) rig_skin_config_hash: u64,
+    pub(super) rig_skins: BTreeMap<Option<&'a str>, RigSkinEntry>,
+    pub(super) skin_mats: Vec<glam::Mat4>,
     pub(super) palette_trans_hash: u64,
     pub(super) need_outline_normals: bool,
     pub(super) identity_instance_start: u32,
-    pub(super) rig_pose_mats: Option<(
-        BTreeMap<tessel_core::BoneId, glam::Mat4>,
-        BTreeMap<tessel_core::BoneId, glam::Mat4>,
-    )>,
+    pub(super) rig_pose_mats: BTreeMap<Option<&'a str>, RigPoseMatPair>,
     pub(super) cached_world_table: Option<&'a tessel_core::WorldMatrixTable>,
     pub(super) live_skin_ids: HashSet<u64>,
     pub(super) arena_plans: BTreeMap<GroupArenaKey, GroupArenaPlan>,
@@ -107,10 +114,10 @@ impl<'a> Sync3DFrameState<'a> {
         if let Some(table) = &self.cached_world_table {
             return (table.matrix_or_identity(node_id), false);
         }
-        let Some((world_mats, rest_mats)) = &self.rig_pose_mats else {
+        let Some((rig_key, rig)) = self.scene.rig_for_node(node_id) else {
             return (self.scene.node_world_matrix(node_id), false);
         };
-        let Some(rig) = self.scene.character_rig.as_ref() else {
+        let Some((world_mats, rest_mats)) = self.rig_pose_mats.get(&rig_key) else {
             return (self.scene.node_world_matrix(node_id), false);
         };
         let mut chain = Vec::new();
@@ -151,8 +158,21 @@ impl<'a> Sync3DFrameState<'a> {
         (mat, overridden)
     }
 
+    pub(super) fn node_rig_skin(
+        &self,
+        node_id: NodeId,
+    ) -> Option<(
+        Option<&'a str>,
+        &'a tessel_core::CharacterRig,
+        &RigSkinEntry,
+    )> {
+        let (rig_key, rig) = self.scene.should_skin_node_with_active_rig(node_id)?;
+        let entry = self.rig_skins.get(&rig_key)?;
+        Some((rig_key, rig, entry))
+    }
+
     pub(super) fn skin_mats_slice(&self) -> &[glam::Mat4] {
-        self.skin_mats.as_deref().unwrap_or(&[])
+        &self.skin_mats
     }
 }
 
@@ -564,24 +584,60 @@ impl ViewportRenderer {
         self.last_playback_time_bits = playback_time_bits;
         self.mesh_pass.upload_palette(queue, &scene.palette);
 
-        let skin_solver = scene
-            .character_rig
-            .as_ref()
-            .and_then(|r| tessel_core::AutoSkinSolver::from_rig(r, 1.0));
-        let skin_mats = skin_solver
-            .as_ref()
-            .zip(scene.character_rig.as_ref())
-            .map(|(solver, rig)| solver.skin_matrices(rig));
-        if let Some(mats) = skin_mats.as_deref() {
-            self.skinning_pool.upload_bone_matrices(device, queue, mats);
+        let mut rig_skins: BTreeMap<Option<&str>, RigSkinEntry> = BTreeMap::new();
+        let mut all_skin_mats: Vec<glam::Mat4> = Vec::new();
+        let mut rig_pose_mats: BTreeMap<Option<&str>, RigPoseMatPair> = BTreeMap::new();
+
+        if let Some(rig) = scene.character_rig.as_ref() {
+            if let Some(solver) = tessel_core::AutoSkinSolver::from_rig(rig, 1.0) {
+                let mats = solver.skin_matrices(rig);
+                all_skin_mats.extend_from_slice(&mats);
+                rig_skins.insert(
+                    None,
+                    RigSkinEntry {
+                        solver,
+                        bone_offset: 0,
+                        config_hash: hash_rig_skin_config(Some(rig)),
+                    },
+                );
+            }
+            if !rig.node_parent_overrides.is_empty() {
+                rig_pose_mats.insert(None, (rig.world_pose_matrices(), rig.world_rest_matrices()));
+            }
         }
-        let rig_pose_mats = scene
-            .character_rig
-            .as_ref()
-            .filter(|r| !r.node_parent_overrides.is_empty())
-            .map(|r| (r.world_pose_matrices(), r.world_rest_matrices()));
+        for (rig_id, scoped) in &scene.scoped_rigs {
+            if let Some(solver) = tessel_core::AutoSkinSolver::from_rig(&scoped.rig, 1.0) {
+                if let Ok(bone_offset) = u16::try_from(all_skin_mats.len()) {
+                    let mats = solver.skin_matrices(&scoped.rig);
+                    if all_skin_mats.len().saturating_add(mats.len()) <= usize::from(u16::MAX) {
+                        all_skin_mats.extend_from_slice(&mats);
+                        rig_skins.insert(
+                            Some(rig_id.as_str()),
+                            RigSkinEntry {
+                                solver,
+                                bone_offset,
+                                config_hash: hash_rig_skin_config(Some(&scoped.rig)),
+                            },
+                        );
+                    }
+                }
+            }
+            if !scoped.rig.node_parent_overrides.is_empty() {
+                rig_pose_mats.insert(
+                    Some(rig_id.as_str()),
+                    (
+                        scoped.rig.world_pose_matrices(),
+                        scoped.rig.world_rest_matrices(),
+                    ),
+                );
+            }
+        }
+        if !all_skin_mats.is_empty() {
+            self.skinning_pool
+                .upload_bone_matrices(device, queue, &all_skin_mats);
+        }
         let cached_world_table = rig_pose_mats
-            .is_none()
+            .is_empty()
             .then(|| scene.cached_world_matrices());
 
         self.scratch_model_matrices.clear();
@@ -592,9 +648,8 @@ impl ViewportRenderer {
 
         let mut frame = Sync3DFrameState {
             scene,
-            skin_solver,
-            skin_mats,
-            rig_skin_config_hash: hash_rig_skin_config(scene.character_rig.as_ref()),
+            rig_skins,
+            skin_mats: all_skin_mats,
             palette_trans_hash: hash_palette_transmission(&scene.palette),
             need_outline_normals: scene.shading_mode == ViewportShadingMode::NprSumie,
             identity_instance_start: 0,
@@ -649,18 +704,24 @@ impl ViewportRenderer {
 }
 
 fn compute_playback_time_bits(scene: &SceneState) -> Option<u32> {
-    let rig_bits = scene
-        .character_rig
-        .as_ref()
-        .map(|r| r.playback_time.to_bits());
-    let scene_anim_bits = scene
-        .scene_animation
-        .has_clips()
-        .then(|| scene.scene_animation.playback_time.to_bits());
-    match (rig_bits, scene_anim_bits) {
-        (Some(a), Some(b)) => Some(a ^ b.rotate_left(16)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
+    let mut acc: Option<u32> = None;
+    let mut mix = |bits: u32| {
+        acc = Some(match acc {
+            None => bits,
+            Some(prev) => prev.rotate_left(7) ^ bits,
+        });
+    };
+    if let Some(r) = scene.character_rig.as_ref() {
+        mix(r.playback_time.to_bits());
     }
+    for sr in scene.scoped_rigs.values() {
+        mix(sr.rig.playback_time.to_bits());
+    }
+    if !scene.master_sequencer.is_empty() {
+        mix(scene.master_sequencer.playback_time.to_bits());
+    }
+    if scene.scene_animation.has_clips() {
+        mix(scene.scene_animation.playback_time.to_bits());
+    }
+    acc
 }

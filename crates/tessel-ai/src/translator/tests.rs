@@ -15723,3 +15723,160 @@ fn ts4_palette_namespacing_and_studio_scenarios_mcp_including_view_renderer() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ts5_scoped_multi_rig_and_master_sequencer_mcp_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("tessel_ts5_mcp_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    execute_tool_call(
+        "project",
+        &json!({ "action": "new", "workspace_kind": "tesselstudio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    for (main_n, child_n, mesh_n, x) in [
+        ("hero_a", "body", "HeroAMesh", -2.0),
+        ("hero_b", "body", "HeroBMesh", 2.0),
+    ] {
+        execute_tool_call(
+            "scene_node",
+            &json!({
+                "action": "create_studio_group",
+                "main_group_name": main_n,
+                "child_group_name": child_n,
+                "type_file": "low-poly"
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "primitive",
+                "name": mesh_n,
+                "kind": "cube",
+                "size": 1.0,
+                "group_path": format!("group-scenes/{main_n}/{child_n}")
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        let rig = execute_tool_call(
+            "character_rig",
+            &json!({
+                "action": "scope_rig",
+                "rig_action": "create_biped",
+                "rig_id": format!("{main_n}_rig"),
+                "group_path": format!("group-scenes/{main_n}"),
+                "offset": [x, 0.0, 0.0]
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(rig["ok"], true);
+    }
+
+    // List scoped rigs and wire Master Sequencer tracks for both heroes.
+    let listed = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "scope_rig", "rig_action": "list" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(listed["count"], 2);
+
+    execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "sequencer",
+            "sequencer_action": "set_track",
+            "id": "track_a",
+            "target_kind": "scoped_rig",
+            "rig_id": "hero_a_rig",
+            "clip_index": 1
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "sequencer",
+            "sequencer_action": "set_track",
+            "id": "track_b",
+            "target_kind": "scoped_rig",
+            "rig_id": "hero_b_rig",
+            "clip_index": 0,
+            "start_offset_secs": 0.2,
+            "time_scale": 1.5
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    let eval = execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "sequencer",
+            "sequencer_action": "evaluate",
+            "time_secs": 0.6,
+            "duration_secs": 3.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(eval["track_count"], 2);
+    assert!((scene.scoped_rigs["hero_a_rig"].rig.playback_time - 0.6).abs() < 1e-4);
+    assert!((scene.scoped_rigs["hero_b_rig"].rig.playback_time - 0.6).abs() < 1e-4);
+
+    // View Renderer allows read-only list/inspect and blocks mutations.
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(
+        execute_tool_call(
+            "scene_anim",
+            &json!({ "action": "sequencer", "sequencer_action": "inspect" }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap()["track_count"],
+        2
+    );
+    let err = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "scope_rig", "rig_action": "remove", "rig_id": "hero_a_rig" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(err.structured_code(), "VIEW_RENDERER_READ_ONLY");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

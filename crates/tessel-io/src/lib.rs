@@ -468,7 +468,7 @@ pub(crate) fn prepare_scene_for_export<'a>(
                         node.transform.translation += shift;
                     }
                 }
-                if let Some(rig) = cloned.character_rig.as_mut() {
+                let shift_rig = |rig: &mut tessel_core::CharacterRig| {
                     for bone in &mut rig.bones {
                         if bone.parent.is_none() {
                             bone.rest_local.translation += shift;
@@ -498,6 +498,12 @@ pub(crate) fn prepare_scene_for_export<'a>(
                             tessel_core::BoneConstraint::CopyTransform { .. } => {}
                         }
                     }
+                };
+                if let Some(rig) = cloned.character_rig.as_mut() {
+                    shift_rig(rig);
+                }
+                for scoped in cloned.scoped_rigs.values_mut() {
+                    shift_rig(&mut scoped.rig);
                 }
             }
         }
@@ -518,7 +524,7 @@ pub(crate) fn prepare_scene_for_export<'a>(
                 node.transform.rotation = (rot * node.transform.rotation).normalize();
             }
         }
-        if let Some(rig) = cloned.character_rig.as_mut() {
+        let rotate_rig = |rig: &mut tessel_core::CharacterRig| {
             let root_bones: BTreeSet<_> = rig
                 .bones
                 .iter()
@@ -583,6 +589,12 @@ pub(crate) fn prepare_scene_for_export<'a>(
                     tessel_core::BoneConstraint::CopyTransform { .. } => {}
                 }
             }
+        };
+        if let Some(rig) = cloned.character_rig.as_mut() {
+            rotate_rig(rig);
+        }
+        for scoped in cloned.scoped_rigs.values_mut() {
+            rotate_rig(&mut scoped.rig);
         }
     }
 

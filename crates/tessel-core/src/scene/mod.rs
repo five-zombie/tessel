@@ -8,6 +8,7 @@ pub mod lut3d;
 pub mod nano;
 pub mod scatter;
 pub mod scenario;
+pub mod sequencer;
 pub mod spatial;
 mod state;
 pub mod studio;
@@ -47,6 +48,10 @@ pub use scatter::{
     generate_scatter_transforms, ScatterParams, ScatterRegion, ScatterResult, MAX_SCATTER_COUNT,
 };
 pub use scenario::{StudioScenario, StudioScenarioState, MAX_STUDIO_SCENARIOS};
+pub use sequencer::{
+    validate_rig_id, validate_sequencer_track_id, MasterSequencerState, MasterSequencerTarget,
+    MasterSequencerTrack, ScopedRig, MAX_SCOPED_RIGS, MAX_SEQUENCER_TRACKS,
+};
 pub use spatial::{
     check_scene_overlaps, compute_align_to_node_transform, compute_ground_node_transform,
     compute_ground_node_transform_cached, compute_snap_to_surface_transform, is_ancestor_or_self,

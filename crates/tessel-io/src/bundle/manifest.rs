@@ -97,6 +97,8 @@ pub struct StudioManifestGroupEntry {
     pub items: BTreeMap<String, StudioManifestItemEntry>,
     pub has_rig: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rig_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub animations: Vec<StudioManifestAnimEntry>,
@@ -125,8 +127,16 @@ pub struct StudioCanonicalManifest {
     pub active_scenario: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub scenarios: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub scoped_rig_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub master_sequencer_tracks: usize,
     #[serde(default)]
     pub groups: BTreeMap<String, StudioManifestGroupEntry>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 /// Builds a strictly sorted, deterministic [`StudioCanonicalManifest`] from `(scene, ref_file)`.
@@ -208,6 +218,7 @@ pub fn build_studio_canonical_manifest(
                 world_aabb_max: canonical_vec3(rec.render_ref.world_aabb[1]),
                 items,
                 has_rig: rec.rig_hash.is_some(),
+                rig_id: rec.rig_id.clone(),
                 rig_hash: rec.rig_hash.map(hex_u64),
                 animations,
                 linked_module,
@@ -239,6 +250,8 @@ pub fn build_studio_canonical_manifest(
         group_palette_namespaces,
         active_scenario,
         scenarios,
+        scoped_rig_count: scene.scoped_rigs.len(),
+        master_sequencer_tracks: scene.master_sequencer.tracks.len(),
         groups,
     }
 }

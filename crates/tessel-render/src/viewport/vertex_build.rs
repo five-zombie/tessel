@@ -160,6 +160,7 @@ pub(super) struct RestSkinBuildParams<'a> {
     pub(super) node_id: NodeId,
     pub(super) rest_node_mat: &'a glam::Mat4,
     pub(super) skin_solver: Option<&'a tessel_core::AutoSkinSolver>,
+    pub(super) bone_offset: u16,
     pub(super) has_custom: bool,
     pub(super) need_outline_normals: bool,
     pub(super) group_palette: Option<&'a tessel_core::Palette>,
@@ -190,7 +191,7 @@ pub(super) fn build_lowpoly_rest_skin_vertices(
             bmax[axis] = bmax[axis].max(v.position[axis]);
         }
         sum += glam::Vec3::from_array(v.position);
-        let skin_w = params
+        let mut skin_w = params
             .tri
             .source_indices
             .get(corner)
@@ -212,9 +213,12 @@ pub(super) fn build_lowpoly_rest_skin_vertices(
                     }
                 }
             });
-        for (j, w) in skin_w.joints.iter().zip(skin_w.weights.iter()) {
-            if *w > 1e-6 && !used_bones.contains(j) {
-                used_bones.push(*j);
+        for (j, w) in skin_w.joints.iter_mut().zip(skin_w.weights.iter()) {
+            if *w > 1e-6 {
+                *j = j.saturating_add(params.bone_offset);
+                if !used_bones.contains(j) {
+                    used_bones.push(*j);
+                }
             }
         }
         let raw_vcol = params

@@ -887,5 +887,27 @@ pub(super) fn character_tools() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "character_scope_rig",
+            "description": "Manage group-scoped isolated CharacterRigs (rig_id -> group_path) in .tesselstudio without cross-group skinning bleed (TS5). Actions: 'create_biped', 'create_humanoid', 'attach_current', 'list', 'remove', 'pose_bone', 'set_playback'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["create_biped", "create_humanoid", "attach_current", "list", "remove", "pose_bone", "set_playback"] },
+                    "rig_id": { "type": "string", "description": "Unique ASCII rig identifier (1..=64 chars: [A-Za-z0-9_-])" },
+                    "group_path": { "type": "string", "description": "Target .tesselstudio MainGroup or ChildGroup path" },
+                    "offset": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional root bone world offset [x, y, z]" },
+                    "include_default_clips": { "type": "boolean", "description": "Include default Idle/Walk clips (default true)" },
+                    "bone_id": { "type": "integer", "minimum": 0 },
+                    "bone_name": { "type": "string" },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "playing": { "type": "boolean" }
+                },
+                "required": ["action"]
+            }
+        }),
     ]
 }

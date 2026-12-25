@@ -1336,5 +1336,27 @@ pub(super) fn scene_tools() -> Vec<Value> {
                 "required": ["group_path", "locked"]
             }
         }),
+        json!({
+            "name": "scene_sequencer",
+            "description": "Synchronize playback across multiple group-scoped CharacterRigs, optional global CharacterRig, and standalone SceneClips via the Master Sequencer (TS5). Actions: 'inspect', 'set_track', 'remove_track', 'evaluate', 'set_playback'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["inspect", "set_track", "remove_track", "evaluate", "set_playback"] },
+                    "id": { "type": "string", "description": "Unique track identifier for set_track / remove_track" },
+                    "target_kind": { "type": "string", "enum": ["scoped_rig", "global_rig", "scene_clip"] },
+                    "rig_id": { "type": "string", "description": "Target scoped rig_id when target_kind='scoped_rig'" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "start_offset_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "time_scale": { "type": "number", "minimum": 0.05, "maximum": 10.0 },
+                    "looping": { "type": "boolean" },
+                    "muted": { "type": "boolean" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "playing": { "type": "boolean" },
+                    "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 }
+                },
+                "required": ["action"]
+            }
+        }),
     ]
 }
