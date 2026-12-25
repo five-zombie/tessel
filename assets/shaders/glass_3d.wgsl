@@ -137,6 +137,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let dpdx_tri_z = dpdx(tri_pos.xy);
     let dpdy_tri_z = dpdy(tri_pos.xy);
 
+    if (dot(camera.section_plane.xyz, camera.section_plane.xyz) > 0.25
+        && dot(in.world_pos, camera.section_plane.xyz) + camera.section_plane.w < 0.0)
+    {
+        discard;
+    }
+
     let raw_n_len = length(in.normal);
     let raw_n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(raw_n_len, 1e-5), raw_n_len > 1e-5);
     let eff_front = select(front_facing, !front_facing, in.det_negative > 0.5);

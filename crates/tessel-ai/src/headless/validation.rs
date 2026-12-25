@@ -512,3 +512,376 @@ pub fn validate_turntable_args_headless(
     let _ = parse_camera_override_fields(args)?;
     Ok(())
 }
+
+/// Hard upper bound on total queued images per `viewport_render_queue` call (`TS7`).
+pub const MAX_RENDER_QUEUE_JOBS: usize = 64;
+
+/// Classification of an individual frame inside [`RenderQueuePlan`] (`TS7`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RenderQueueJobKind {
+    Bookmark {
+        bookmark_name: String,
+        target: [f32; 3],
+        yaw: f32,
+        pitch: f32,
+        distance: f32,
+    },
+    Overview,
+    GroupTurntable {
+        group_path: tessel_core::GroupPath,
+        yaw_deg: f32,
+        pitch_deg: f32,
+    },
+}
+
+/// Deterministic specification for one image produced by `viewport_render_queue` (`TS7`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderQueueJobSpec {
+    pub label: String,
+    pub kind: RenderQueueJobKind,
+    pub scenario: Option<String>,
+    pub solo_group: Option<tessel_core::GroupPath>,
+    pub output_path: std::path::PathBuf,
+    pub display_path: String,
+}
+
+/// Validated, sandbox-safe batch matrix plan for `viewport_render_queue` (`TS7`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderQueuePlan {
+    pub width: u32,
+    pub height: u32,
+    pub render_scale: f32,
+    pub format_ext: &'static str,
+    pub quality: u8,
+    pub preview: bool,
+    pub draft_mode: bool,
+    pub dry_run: bool,
+    pub jobs: Vec<RenderQueueJobSpec>,
+}
+
+fn parse_opt_string_list(args: &Value, field: &str) -> Result<Option<Vec<String>>, AiError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "'{field}[{i}]' must be a non-empty string"
+                        ))
+                    })?;
+                out.push(s.to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(AiError::InvalidArguments(format!(
+            "'{field}' must be an array of strings"
+        ))),
+    }
+}
+
+/// Validates `viewport_render_queue` arguments and builds the deterministic sandbox-checked
+/// render matrix (`bookmarks x scenarios x per-MainGroup solo turntables`) without requiring GPU (`TS7`).
+pub fn plan_render_queue_headless(
+    scene: &SceneState,
+    allowed_export_dir: &Path,
+    args: &Value,
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
+) -> Result<RenderQueuePlan, AiError> {
+    let is_workspace = active_workspace.is_some();
+    let effective_dir = active_workspace
+        .map(|ws| ws.root_dir.as_path())
+        .unwrap_or(allowed_export_dir);
+    let prefix = args
+        .get("prefix")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AiError::InvalidArguments("missing non-empty 'prefix' for viewport_render_queue".into())
+        })?;
+    let width = parse_opt_u32_clamped(args, "width", 512, 32, 1024)?;
+    let height = parse_opt_u32_clamped(args, "height", 384, 32, 1024)?;
+    let format_ext = parse_image_format_extension(args)?;
+    let quality = parse_quality(args)?;
+    let render_scale = parse_render_scale(args)?;
+    let preview = parse_opt_bool_default(args, "preview", true)?;
+    let draft_mode = parse_opt_bool_opt(args, "draft_mode")?.unwrap_or(scene.draft_mode);
+    let dry_run = parse_opt_bool_default(args, "dry_run", false)?;
+    let turntable_angles = parse_opt_u32_strict(args, "turntable_angles", 4, 1, 16)?;
+
+    let scenario_slots: Vec<Option<String>> = match parse_opt_string_list(args, "scenarios")? {
+        None => vec![None],
+        Some(list) => {
+            if list.is_empty() {
+                vec![None]
+            } else if list.iter().any(|s| s == "*") {
+                if scene.studio_scenarios.is_empty() {
+                    return Err(AiError::InvalidArguments(
+                        "scenarios=['*'] requested, but no Studio Scenarios are saved".into(),
+                    ));
+                }
+                scene
+                    .studio_scenarios
+                    .scenarios
+                    .keys()
+                    .cloned()
+                    .map(Some)
+                    .collect()
+            } else {
+                let mut resolved = Vec::with_capacity(list.len());
+                for name in list {
+                    if !scene.studio_scenarios.scenarios.contains_key(&name) {
+                        return Err(AiError::InvalidArguments(format!(
+                            "studio scenario '{name}' not found"
+                        )));
+                    }
+                    if !resolved
+                        .iter()
+                        .any(|r: &Option<String>| r.as_deref() == Some(name.as_str()))
+                    {
+                        resolved.push(Some(name));
+                    }
+                }
+                resolved
+            }
+        }
+    };
+
+    let turntable_groups: Vec<tessel_core::GroupPath> =
+        match parse_opt_string_list(args, "turntable_groups")? {
+            None => Vec::new(),
+            Some(list) => {
+                if list.iter().any(|s| s == "*") {
+                    let mains: Vec<tessel_core::GroupPath> = scene
+                        .render_refs
+                        .keys()
+                        .filter(|gp| gp.is_studio_main_group())
+                        .cloned()
+                        .collect();
+                    if mains.is_empty() {
+                        return Err(AiError::InvalidArguments(
+                            "turntable_groups=['*'] requested, but no studio MainGroups exist"
+                                .into(),
+                        ));
+                    }
+                    mains
+                } else {
+                    let mut out = Vec::with_capacity(list.len());
+                    for raw in list {
+                        let gp = tessel_core::GroupPath::new(&raw)?;
+                        if !scene.render_refs.contains_key(&gp) {
+                            return Err(AiError::Core(tessel_core::CoreError::RenderRefNotFound(
+                                gp.to_string(),
+                            )));
+                        }
+                        if !out.contains(&gp) {
+                            out.push(gp);
+                        }
+                    }
+                    out
+                }
+            }
+        };
+
+    let selected_bookmarks: Vec<&tessel_core::CameraBookmark> =
+        match parse_opt_string_list(args, "bookmark_names")? {
+            Some(names) => {
+                let mut found = Vec::with_capacity(names.len());
+                for name in names {
+                    let bm = scene
+                        .camera_bookmarks
+                        .iter()
+                        .find(|b| b.name == name)
+                        .ok_or_else(|| {
+                            AiError::InvalidArguments(format!("camera bookmark '{name}' not found"))
+                        })?;
+                    found.push(bm);
+                }
+                found
+            }
+            None => {
+                if turntable_groups.is_empty() {
+                    scene.camera_bookmarks.iter().collect()
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+    let use_overview_fallback = selected_bookmarks.is_empty() && turntable_groups.is_empty();
+
+    let mut seen_stems: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut alloc_target = |raw_stem: String| -> Result<(std::path::PathBuf, String), AiError> {
+        let key = raw_stem.to_ascii_lowercase();
+        let count = seen_stems.entry(key).or_insert(0);
+        *count += 1;
+        let unique_stem = if *count == 1 {
+            raw_stem
+        } else {
+            format!("{raw_stem}_{}", *count)
+        };
+        let rel_name = format!("{prefix}_{unique_stem}.{format_ext}");
+        let target = tessel_io::resolve_sandbox_file_path(effective_dir, &rel_name, is_workspace)?;
+        let display_path = match active_workspace {
+            Some(ws) => crate::mcp::workspace::rel_display(&ws.root_dir, &target),
+            None => target.display().to_string(),
+        };
+        Ok((target, display_path))
+    };
+
+    let mut jobs = Vec::new();
+    for sc_opt in &scenario_slots {
+        let sc_stem = sc_opt.as_deref().map(sanitize_bookmark_stem);
+        if use_overview_fallback {
+            let stem = match &sc_stem {
+                Some(s) => format!("{s}_overview"),
+                None => "overview".to_string(),
+            };
+            let (output_path, display_path) = alloc_target(stem)?;
+            jobs.push(RenderQueueJobSpec {
+                label: match sc_opt {
+                    Some(s) => format!("{s} / overview"),
+                    None => "overview".to_string(),
+                },
+                kind: RenderQueueJobKind::Overview,
+                scenario: sc_opt.clone(),
+                solo_group: scene.solo_group.clone(),
+                output_path,
+                display_path,
+            });
+        } else {
+            for bm in &selected_bookmarks {
+                let bm_stem = sanitize_bookmark_stem(&bm.name);
+                let stem = match &sc_stem {
+                    Some(s) => format!("{s}_{bm_stem}"),
+                    None => bm_stem,
+                };
+                let (output_path, display_path) = alloc_target(stem)?;
+                jobs.push(RenderQueueJobSpec {
+                    label: match sc_opt {
+                        Some(s) => format!("{s} / {}", bm.name),
+                        None => bm.name.clone(),
+                    },
+                    kind: RenderQueueJobKind::Bookmark {
+                        bookmark_name: bm.name.clone(),
+                        target: bm.target,
+                        yaw: bm.yaw,
+                        pitch: bm.pitch,
+                        distance: bm.distance,
+                    },
+                    scenario: sc_opt.clone(),
+                    solo_group: scene.solo_group.clone(),
+                    output_path,
+                    display_path,
+                });
+            }
+        }
+    }
+
+    for gp in &turntable_groups {
+        let gp_stem = sanitize_bookmark_stem(gp.leaf());
+        for sc_opt in &scenario_slots {
+            let sc_stem = sc_opt.as_deref().map(sanitize_bookmark_stem);
+            for angle_idx in 0..turntable_angles {
+                let yaw_deg = (angle_idx as f32) * (360.0 / turntable_angles as f32);
+                let deg_label = yaw_deg.round() as u32;
+                let stem = match &sc_stem {
+                    Some(s) => format!("turntable_{gp_stem}_{s}_{deg_label:03}deg"),
+                    None => format!("turntable_{gp_stem}_{deg_label:03}deg"),
+                };
+                let (output_path, display_path) = alloc_target(stem)?;
+                jobs.push(RenderQueueJobSpec {
+                    label: match sc_opt {
+                        Some(s) => format!("turntable {} / {s} / {deg_label}deg", gp.as_str()),
+                        None => format!("turntable {} / {deg_label}deg", gp.as_str()),
+                    },
+                    kind: RenderQueueJobKind::GroupTurntable {
+                        group_path: gp.clone(),
+                        yaw_deg,
+                        pitch_deg: 22.0,
+                    },
+                    scenario: sc_opt.clone(),
+                    solo_group: Some(gp.clone()),
+                    output_path,
+                    display_path,
+                });
+            }
+        }
+    }
+
+    if jobs.is_empty() {
+        return Err(AiError::InvalidArguments(
+            "viewport_render_queue produced 0 jobs".into(),
+        ));
+    }
+    if jobs.len() > MAX_RENDER_QUEUE_JOBS {
+        return Err(AiError::InvalidArguments(format!(
+            "viewport_render_queue produced {} jobs, exceeding limit {MAX_RENDER_QUEUE_JOBS}; reduce scenarios, bookmarks, or turntable_angles",
+            jobs.len()
+        )));
+    }
+
+    Ok(RenderQueuePlan {
+        width,
+        height,
+        render_scale,
+        format_ext,
+        quality,
+        preview,
+        draft_mode,
+        dry_run,
+        jobs,
+    })
+}
+
+/// Returns the deterministic JSON summary for `viewport_render_queue(dry_run=true)` without GPU (`TS7`).
+pub fn plan_render_queue_dry_run_json(
+    scene: &SceneState,
+    allowed_export_dir: &Path,
+    args: &Value,
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
+) -> Result<Value, AiError> {
+    let plan = plan_render_queue_headless(scene, allowed_export_dir, args, active_workspace)?;
+    let rw = ((plan.width as f32 * plan.render_scale).round() as u32).clamp(16, 1024);
+    let rh = ((plan.height as f32 * plan.render_scale).round() as u32).clamp(16, 1024);
+    let items: Vec<Value> = plan
+        .jobs
+        .iter()
+        .map(|job| {
+            let (kind_str, bookmark, yaw_deg) = match &job.kind {
+                RenderQueueJobKind::Bookmark { bookmark_name, .. } => {
+                    ("bookmark", Some(bookmark_name.as_str()), None)
+                }
+                RenderQueueJobKind::Overview => ("overview", None, None),
+                RenderQueueJobKind::GroupTurntable { yaw_deg, .. } => {
+                    ("group_turntable", None, Some(*yaw_deg))
+                }
+            };
+            serde_json::json!({
+                "kind": kind_str,
+                "label": job.label,
+                "scenario": job.scenario,
+                "solo_group": job.solo_group.as_ref().map(|g| g.as_str()),
+                "bookmark": bookmark,
+                "yaw_deg": yaw_deg,
+                "width": rw,
+                "height": rh,
+                "output_path": job.display_path,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "ok": true,
+        "dry_run": true,
+        "total_jobs": items.len(),
+        "rendered_count": 0,
+        "format": plan.format_ext,
+        "quality": plan.quality,
+        "jobs": items,
+    }))
+}

@@ -61,6 +61,8 @@ pub fn pre_check_command(cmd: &Command, scene: &SceneState) -> Result<(), CoreEr
         Command::SetNodeLocked { .. }
         | Command::SetGroupLocked { .. }
         | Command::SetGroupLoadState { .. }
+        | Command::SetSoloGroup(..)
+        | Command::SetSectionPlane(..)
         | Command::RepairStudioScene
         | Command::SelectNode(_)
         | Command::SetViewRenderer { .. }
@@ -1144,5 +1146,108 @@ mod tests {
             scene.effective_group_load_state(&child_gp),
             GroupLoadState::Loaded
         );
+    }
+
+    #[test]
+    fn ts7_view_renderer_solo_group_section_plane_and_human_eye_roundtrip() {
+        use crate::scene::{
+            SectionPlaneState, WalkthroughCharacterConfig, DEFAULT_HUMAN_EYE_HEIGHT_M,
+        };
+
+        let (mut scene, mut history, main_gp, child_gp) = setup_studio_scene();
+        let other_main = GroupPath::studio_group("props").unwrap();
+        let other_child = other_main.join("crates").unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreateStudioGroup {
+                    group_path: other_main.clone(),
+                    name: "Props".into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreateStudioGroup {
+                    group_path: other_child.clone(),
+                    name: "Crates".into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: child_gp.clone(),
+                    parent_node: None,
+                    command: Box::new(Command::CreatePrimitiveMesh {
+                        name: "Building".into(),
+                        kind: PrimitiveKind::Cube,
+                        size: 2.0,
+                        material: PaletteIndex::DEFAULT_ACTIVE,
+                    }),
+                },
+            )
+            .unwrap();
+        let building_id = scene.selected_node.unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: other_child.clone(),
+                    parent_node: None,
+                    command: Box::new(Command::CreatePrimitiveMesh {
+                        name: "Crate".into(),
+                        kind: PrimitiveKind::Cube,
+                        size: 1.0,
+                        material: PaletteIndex::DEFAULT_ACTIVE,
+                    }),
+                },
+            )
+            .unwrap();
+        let crate_id = scene.selected_node.unwrap();
+
+        // Activate strict read-only View Renderer mode.
+        history
+            .execute(
+                &mut scene,
+                Command::SetViewRenderer {
+                    active: true,
+                    helper: Some(ViewRendererHelper::SpawnCharacterHelper),
+                },
+            )
+            .unwrap();
+
+        // Solo MainGroup works inside ViewRendererReadOnly without mutating authored node.visible!
+        history
+            .execute(&mut scene, Command::SetSoloGroup(Some(main_gp.clone())))
+            .unwrap();
+        assert!(scene.is_node_visible_under_solo(building_id));
+        assert!(!scene.is_node_visible_under_solo(crate_id));
+        assert!(scene.nodes[&crate_id].visible);
+
+        // Real-time section plane works inside ViewRendererReadOnly and normalizes equation cleanly.
+        let plane = SectionPlaneState::from_axis("-y", 1.5, true).unwrap();
+        history
+            .execute(&mut scene, Command::SetSectionPlane(plane))
+            .unwrap();
+        let eq = scene.section_plane.plane_equation();
+        assert_eq!(eq, [0.0, -1.0, 0.0, 1.5]);
+
+        // Clear solo & disable plane.
+        history
+            .execute(&mut scene, Command::SetSoloGroup(None))
+            .unwrap();
+        assert!(scene.is_node_visible_under_solo(crate_id));
+
+        // Human-eye 1.65 m walkthrough preset aligns cleanly with Issue #34.
+        let human_eye = WalkthroughCharacterConfig::human_eye();
+        assert!((human_eye.eye_height_m() - DEFAULT_HUMAN_EYE_HEIGHT_M).abs() < 1e-4);
+        assert!((human_eye.eye_height_m() - 1.65).abs() < 1e-4);
     }
 }

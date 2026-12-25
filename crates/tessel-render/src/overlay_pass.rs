@@ -99,6 +99,7 @@ impl OverlayPass {
             inv_view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos: [0.0, 5.0, 5.0, 1.0],
             light_dir: [0.55, 0.82, 0.45, 0.0],
+            section_plane: [0.0, 0.0, 0.0, 0.0],
         };
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tessel-overlay-camera-uniform"),
@@ -498,7 +499,9 @@ fn append_proxy_bbox_overlays(scene: &SceneState, out: &mut Vec<OverlayVertex>) 
     let proxy_color = [0.20, 0.86, 0.92, 0.95];
     let diag_color = [0.20, 0.86, 0.92, 0.45];
     for (gp, entry) in &scene.render_refs {
-        if !scene.effective_group_load_state(gp).is_proxy() {
+        if !scene.effective_group_load_state(gp).is_proxy()
+            || !scene.is_group_visible_under_solo(gp)
+        {
             continue;
         }
         if gp.is_studio_main_group() && main_has_valid_child.contains(gp.as_str()) {
@@ -1242,7 +1245,7 @@ fn collect_selected_subtree(scene: &SceneState) -> HashSet<NodeId> {
 }
 
 fn is_lowpoly_node_effectively_visible(scene: &SceneState, node_id: NodeId) -> bool {
-    if !scene.is_node_payload_loaded(node_id) {
+    if !scene.is_node_payload_loaded(node_id) || !scene.is_node_visible_under_solo(node_id) {
         return false;
     }
     let mut curr = Some(node_id);

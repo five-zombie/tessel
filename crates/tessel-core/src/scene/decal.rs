@@ -449,6 +449,7 @@ pub fn select_active_scene_decals(scene: &SceneState) -> Vec<ActiveSceneDecal> {
         }
         if !is_decal_node_effectively_visible(scene, node_id)
             || !scene.is_node_payload_loaded(node_id)
+            || !scene.is_node_visible_under_solo(node_id)
         {
             continue;
         }

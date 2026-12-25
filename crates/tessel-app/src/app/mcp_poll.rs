@@ -232,6 +232,7 @@ impl StudioState {
             "viewport_screenshot"
                 | "viewport_screenshot_grid"
                 | "viewport_render_bookmarks"
+                | "viewport_render_queue"
                 | "viewport_render_turntable_gif"
         );
         let is_workspace_gui_load = call_name == "workspace_load_to_gui";

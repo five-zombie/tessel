@@ -924,6 +924,7 @@ impl McpServer {
                     "viewport_screenshot"
                         | "viewport_screenshot_grid"
                         | "viewport_render_bookmarks"
+                        | "viewport_render_queue"
                         | "viewport_screenshot_read_chunk"
                         | "viewport_render_turntable_gif"
                 ) {
@@ -958,6 +959,13 @@ impl McpServer {
                         }
                         "viewport_render_bookmarks" => {
                             return Some(self.call_viewport_render_bookmarks(
+                                request,
+                                &effective_dir,
+                                ws_ref,
+                            ));
+                        }
+                        "viewport_render_queue" => {
+                            return Some(self.call_viewport_render_queue(
                                 request,
                                 &effective_dir,
                                 ws_ref,
@@ -1018,6 +1026,35 @@ impl McpServer {
                         )
                     })?;
                     renderer.render_turntable_gif(scene_ref, export_dir, tool_args, ws_opt)
+                }
+                "viewport_render_queue" => {
+                    if tool_args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                        return crate::headless::plan_render_queue_dry_run_json(
+                            scene_ref, export_dir, tool_args, ws_opt,
+                        );
+                    }
+                    let _ = crate::headless::plan_render_queue_headless(
+                        scene_ref, export_dir, tool_args, ws_opt,
+                    )?;
+                    if renderer_slot.is_none() {
+                        #[cfg(feature = "gpu-render")]
+                        {
+                            *renderer_slot =
+                                Some(Box::new(crate::headless::HeadlessRenderer::new(512, 384)?));
+                        }
+                        #[cfg(not(feature = "gpu-render"))]
+                        {
+                            return Err(crate::error::AiError::RendererUnavailable(
+                                "offscreen GPU renderer unavailable: build tessel-ai with the 'gpu-render' feature or inject a custom OffscreenRenderer".into(),
+                            ));
+                        }
+                    }
+                    let renderer = renderer_slot.as_deref_mut().ok_or_else(|| {
+                        crate::error::AiError::RendererUnavailable(
+                            "offscreen GPU renderer unavailable".into(),
+                        )
+                    })?;
+                    renderer.render_queue_content(scene_ref, export_dir, tool_args, ws_opt)
                 }
                 _ => Err(crate::error::AiError::InvalidArguments(format!(
                     "viewport rendering tool '{tool_name}' is not supported inside batch execution"
@@ -1204,6 +1241,43 @@ impl McpServer {
             )?;
             let renderer = self.ensure_renderer(512, 384)?;
             renderer.render_bookmarks_content(&scene_snapshot, export_dir, &args, active_workspace)
+        })();
+        Self::wrap_content_result(id, result)
+    }
+
+    /// Executes a deterministic View Renderer batch review queue (`bookmarks x scenarios x solo
+    /// turntables`, `TS7`), supporting headless `dry_run=true` without initializing a GPU.
+    fn call_viewport_render_queue(
+        &mut self,
+        request: &Value,
+        export_dir: &std::path::Path,
+        active_workspace: Option<&WorkspaceEntry>,
+    ) -> Value {
+        use crate::error::AiError;
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let args = match Self::extract_tool_args(request) {
+            Ok(a) => a,
+            Err(err_resp) => return err_resp,
+        };
+        let scene_snapshot = self.scene_for_workspace(active_workspace).clone();
+        let result = (|| -> Result<Value, AiError> {
+            let plan = crate::headless::plan_render_queue_headless(
+                &scene_snapshot,
+                export_dir,
+                &args,
+                active_workspace,
+            )?;
+            if plan.dry_run {
+                let dry = crate::headless::plan_render_queue_dry_run_json(
+                    &scene_snapshot,
+                    export_dir,
+                    &args,
+                    active_workspace,
+                )?;
+                return Ok(json!([{ "type": "text", "text": dry.to_string() }]));
+            }
+            let renderer = self.ensure_renderer(512, 384)?;
+            renderer.render_queue_content(&scene_snapshot, export_dir, &args, active_workspace)
         })();
         Self::wrap_content_result(id, result)
     }

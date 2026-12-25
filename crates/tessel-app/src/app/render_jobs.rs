@@ -821,10 +821,10 @@ fn dispatch_view_and_virtual_studio(
         studio.toggle_preview_or_view_renderer(Some(&gpu.egui_ctx));
         *dirty = true;
     }
-    match out.vr_bar_action {
+    match &out.vr_bar_action {
         ui::view_renderer_bar::ViewRendererBarAction::None => {}
         ui::view_renderer_bar::ViewRendererBarAction::SetHelper(helper) => {
-            studio.set_view_renderer_mode(true, Some(helper), Some(&gpu.egui_ctx));
+            studio.set_view_renderer_mode(true, Some(*helper), Some(&gpu.egui_ctx));
             *dirty = true;
         }
         ui::view_renderer_bar::ViewRendererBarAction::RespawnCharacter => {
@@ -832,21 +832,21 @@ fn dispatch_view_and_virtual_studio(
             *dirty = true;
         }
         ui::view_renderer_bar::ViewRendererBarAction::SetCameraView(view) => {
-            studio.set_walkthrough_camera_view(view);
+            studio.set_walkthrough_camera_view(*view);
             *dirty = true;
         }
         ui::view_renderer_bar::ViewRendererBarAction::SetPointerLock(enabled) => {
-            studio.walkthrough.pointer_lock = enabled
+            studio.walkthrough.pointer_lock = *enabled
                 && studio.walkthrough.camera_view
                     == ui::view_renderer_bar::WalkthroughCameraView::FirstPersonEye;
             *dirty = true;
         }
         ui::view_renderer_bar::ViewRendererBarAction::SetHelperVisual(visual) => {
-            studio.walkthrough.helper_visual = visual;
+            studio.walkthrough.helper_visual = *visual;
             *dirty = true;
         }
         ui::view_renderer_bar::ViewRendererBarAction::SetCharacterPreset(preset) => {
-            studio.walkthrough.character_preset = preset;
+            studio.walkthrough.character_preset = *preset;
             let updated = preset.apply_to(studio.walkthrough.character_config);
             studio.walkthrough.character_config = updated;
             if let Some(ch) = studio.walkthrough.character.as_mut() {
@@ -875,10 +875,30 @@ fn dispatch_view_and_virtual_studio(
             *dirty = true;
         }
         ui::view_renderer_bar::ViewRendererBarAction::SetLookDev(look_dev) => {
-            studio.walkthrough.look_dev = look_dev;
+            studio.walkthrough.look_dev = *look_dev;
             let tab = studio.tabs.active_mut();
             tab.display_light_azimuth = look_dev.sun_azimuth;
             tab.display_light_elevation = look_dev.sun_elevation;
+            *dirty = true;
+        }
+        ui::view_renderer_bar::ViewRendererBarAction::SetSoloGroup(gp_opt) => {
+            let tab = studio.tabs.active_mut();
+            if let Err(err) = tab.history.execute(
+                &mut tab.scene,
+                tessel_core::Command::SetSoloGroup(gp_opt.clone()),
+            ) {
+                studio.dialogs.last_error = Some(err.to_string());
+            }
+            *dirty = true;
+        }
+        ui::view_renderer_bar::ViewRendererBarAction::SetSectionPlane(plane) => {
+            let tab = studio.tabs.active_mut();
+            if let Err(err) = tab.history.execute(
+                &mut tab.scene,
+                tessel_core::Command::SetSectionPlane(*plane),
+            ) {
+                studio.dialogs.last_error = Some(err.to_string());
+            }
             *dirty = true;
         }
         ui::view_renderer_bar::ViewRendererBarAction::ExitViewRenderer => {

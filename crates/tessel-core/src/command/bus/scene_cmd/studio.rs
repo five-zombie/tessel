@@ -185,6 +185,22 @@ pub(super) fn try_apply(
                 previous,
             }
         }
+        Command::SetSoloGroup(group_opt) => {
+            if let Some(gp) = group_opt {
+                if !scene.render_refs.contains_key(gp) {
+                    return Err(CoreError::RenderRefNotFound(gp.to_string()));
+                }
+            }
+            let previous = scene.solo_group.clone();
+            scene.solo_group = group_opt.clone();
+            UndoDelta::RestoreSoloGroup(previous)
+        }
+        Command::SetSectionPlane(plane) => {
+            let validated = plane.validated()?;
+            let previous = scene.section_plane;
+            scene.section_plane = validated;
+            UndoDelta::RestoreSectionPlane(previous)
+        }
         Command::RepairStudioScene => {
             let previous = scene.clone();
             if let Err(err) = crate::scene::repair_studio_scene(scene) {

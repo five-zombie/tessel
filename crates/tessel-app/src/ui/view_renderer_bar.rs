@@ -1,7 +1,8 @@
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke};
 use glam::Vec3;
 use tessel_core::{
-    ViewRendererHelper, ViewRendererState, WalkthroughCharacterConfig, WalkthroughCharacterState,
+    GroupPath, SectionPlaneState, ViewRendererHelper, ViewRendererState,
+    WalkthroughCharacterConfig, WalkthroughCharacterState,
 };
 use tessel_render::{OrbitCamera, WalkthroughHelperVisual, MIN_CAMERA_DISTANCE};
 
@@ -38,24 +39,31 @@ impl WalkthroughCameraView {
 pub enum WalkthroughCharacterPreset {
     #[default]
     HumanStandard,
+    HumanEye165,
     ShortScout,
     TallHero,
     Custom,
 }
 
 impl WalkthroughCharacterPreset {
-    pub const BUILTIN: [Self; 3] = [Self::HumanStandard, Self::ShortScout, Self::TallHero];
+    pub const BUILTIN: [Self; 4] = [
+        Self::HumanStandard,
+        Self::HumanEye165,
+        Self::ShortScout,
+        Self::TallHero,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::HumanStandard => "Human (1.75m / 0.35m)",
+            Self::HumanEye165 => "Human Eye (1.65m)",
             Self::ShortScout => "Short (1.20m / 0.25m)",
             Self::TallHero => "Tall (2.10m / 0.45m)",
             Self::Custom => "Custom",
         }
     }
 
-    /// Applies preset dimensions `(height, radius, step_up_height)` to `base` and sanitizes.
+    /// Applies preset dimensions `(height, radius, step_up_height, eye_height_ratio)` to `base` and sanitizes.
     pub fn apply_to(self, base: WalkthroughCharacterConfig) -> WalkthroughCharacterConfig {
         let mut cfg = base;
         match self {
@@ -63,16 +71,22 @@ impl WalkthroughCharacterPreset {
                 cfg.height = 1.75;
                 cfg.radius = 0.30;
                 cfg.step_up_height = 0.35;
+                cfg.eye_height_ratio = 0.90;
+            }
+            Self::HumanEye165 => {
+                return WalkthroughCharacterConfig::human_eye();
             }
             Self::ShortScout => {
                 cfg.height = 1.20;
                 cfg.radius = 0.24;
                 cfg.step_up_height = 0.25;
+                cfg.eye_height_ratio = 0.90;
             }
             Self::TallHero => {
                 cfg.height = 2.10;
                 cfg.radius = 0.35;
                 cfg.step_up_height = 0.45;
+                cfg.eye_height_ratio = 0.90;
             }
             Self::Custom => {}
         }
@@ -204,8 +218,16 @@ impl Default for ViewRendererLookDev {
     }
 }
 
-/// Actions emitted by the `View Renderer` read-only walkthrough top bar (`MF5c`, `UX1`, `ARP3`, `PV3`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Non-destructive studio review controls displayed on the `View Renderer` bar (`TS7`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ViewRendererReviewUi<'a> {
+    pub solo_group: Option<&'a GroupPath>,
+    pub available_groups: &'a [GroupPath],
+    pub section_plane: SectionPlaneState,
+}
+
+/// Actions emitted by the `View Renderer` read-only walkthrough top bar (`MF5c`, `UX1`, `ARP3`, `PV3`, `TS7`).
+#[derive(Debug, Clone, PartialEq)]
 pub enum ViewRendererBarAction {
     None,
     SetHelper(ViewRendererHelper),
@@ -216,6 +238,8 @@ pub enum ViewRendererBarAction {
     SetCharacterPreset(WalkthroughCharacterPreset),
     UpdateCharacterConfig(WalkthroughCharacterConfig),
     SetLookDev(ViewRendererLookDev),
+    SetSoloGroup(Option<GroupPath>),
+    SetSectionPlane(SectionPlaneState),
     ExitViewRenderer,
 }
 
@@ -233,6 +257,7 @@ pub fn show_view_renderer_bar(
     helper_visual: WalkthroughHelperVisual,
     char_preset: WalkthroughCharacterPreset,
     char_config: WalkthroughCharacterConfig,
+    review: ViewRendererReviewUi<'_>,
 ) -> ViewRendererBarAction {
     if !view_state.active {
         return ViewRendererBarAction::None;
@@ -602,6 +627,111 @@ pub fn show_view_renderer_bar(
                     }
                 }
 
+                // TS7: Non-destructive Solo Group & Real-Time Section Cut review controls.
+                if !review.available_groups.is_empty() {
+                    ui.separator();
+                    let solo_label = review
+                        .solo_group
+                        .map(|g| format!("Solo: {}", g.leaf()))
+                        .unwrap_or_else(|| "Solo: All".to_string());
+                    egui::ComboBox::from_id_salt("tessel_vr_solo_group")
+                        .width(116.0)
+                        .selected_text(solo_label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(review.solo_group.is_none(), "All Groups")
+                                .clicked()
+                                && review.solo_group.is_some()
+                            {
+                                action = ViewRendererBarAction::SetSoloGroup(None);
+                            }
+                            for gp in review.available_groups {
+                                let selected = review.solo_group == Some(gp);
+                                if ui.selectable_label(selected, gp.as_str()).clicked() && !selected
+                                {
+                                    action = ViewRendererBarAction::SetSoloGroup(Some(gp.clone()));
+                                }
+                            }
+                        });
+                }
+
+                ui.separator();
+                let mut next_plane = review.section_plane;
+                let cut_btn = egui::Button::new(
+                    RichText::new(if next_plane.enabled {
+                        "Cut: ON"
+                    } else {
+                        "Cut: OFF"
+                    })
+                    .strong()
+                    .size(10.5)
+                    .color(if next_plane.enabled {
+                        tokens::ON_PRIMARY
+                    } else {
+                        tokens::ON_SURFACE
+                    }),
+                )
+                .fill(if next_plane.enabled {
+                    tokens::PRIMARY_CONTAINER
+                } else {
+                    tokens::SURFACE_LOW
+                })
+                .corner_radius(CornerRadius::same(4));
+                if ui
+                    .add(cut_btn)
+                    .on_hover_text("Toggle real-time GPU architectural section cut plane (read-only)")
+                    .clicked()
+                {
+                    next_plane.enabled = !next_plane.enabled;
+                    action = ViewRendererBarAction::SetSectionPlane(next_plane);
+                }
+                if next_plane.enabled {
+                    let cur_axis = if next_plane.normal[0] > 0.5 {
+                        "x"
+                    } else if next_plane.normal[0] < -0.5 {
+                        "-x"
+                    } else if next_plane.normal[1] > 0.5 {
+                        "y"
+                    } else if next_plane.normal[1] < -0.5 {
+                        "-y"
+                    } else if next_plane.normal[2] > 0.5 {
+                        "z"
+                    } else {
+                        "-z"
+                    };
+                    let mut chosen_axis = cur_axis;
+                    egui::ComboBox::from_id_salt("tessel_vr_cut_axis")
+                        .width(48.0)
+                        .selected_text(chosen_axis)
+                        .show_ui(ui, |ui| {
+                            for ax in ["-y", "y", "-x", "x", "-z", "z"] {
+                                ui.selectable_value(&mut chosen_axis, ax, ax);
+                            }
+                        });
+                    let mut offset = match cur_axis {
+                        "x" | "-x" => next_plane.origin[0],
+                        "y" | "-y" => next_plane.origin[1],
+                        _ => next_plane.origin[2],
+                    };
+                    let offset_changed = ui
+                        .add(
+                            egui::DragValue::new(&mut offset)
+                                .speed(0.05)
+                                .fixed_decimals(2)
+                                .prefix("d ")
+                                .suffix("m"),
+                        )
+                        .on_hover_text("Section cut plane offset in meters")
+                        .changed();
+                    if chosen_axis != cur_axis || offset_changed {
+                        if let Ok(updated) =
+                            SectionPlaneState::from_axis(chosen_axis, offset, true)
+                        {
+                            action = ViewRendererBarAction::SetSectionPlane(updated);
+                        }
+                    }
+                }
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
@@ -663,6 +793,7 @@ mod tests {
                     visual,
                     WalkthroughCharacterPreset::HumanStandard,
                     cfg,
+                    ViewRendererReviewUi::default(),
                 );
             });
             assert_eq!(act, ViewRendererBarAction::None);
@@ -672,6 +803,10 @@ mod tests {
 
     #[test]
     fn ux1_walkthrough_eye_cam_and_character_presets_align_accurately() {
+        let human_eye =
+            WalkthroughCharacterPreset::HumanEye165.apply_to(WalkthroughCharacterConfig::default());
+        assert!((human_eye.eye_height_m() - 1.65).abs() < 1e-4);
+
         let short_cfg =
             WalkthroughCharacterPreset::ShortScout.apply_to(WalkthroughCharacterConfig::default());
         assert!((short_cfg.height - 1.20).abs() < 1e-4);
@@ -829,6 +964,7 @@ mod tests {
                 WalkthroughHelperVisual::VoxelCharacter,
                 WalkthroughCharacterPreset::HumanStandard,
                 cfg,
+                ViewRendererReviewUi::default(),
             );
             assert_eq!(act, ViewRendererBarAction::None);
         });

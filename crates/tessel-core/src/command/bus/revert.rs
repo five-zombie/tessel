@@ -1135,6 +1135,12 @@ impl UndoDelta {
                 entry.load_state = *previous;
                 entry.dirty = true;
             }
+            Self::RestoreSoloGroup(previous) => {
+                scene.solo_group = previous.clone();
+            }
+            Self::RestoreSectionPlane(previous) => {
+                scene.section_plane = *previous;
+            }
             Self::RemoveImportedModuleGroup {
                 inserted_ids,
                 group_path,

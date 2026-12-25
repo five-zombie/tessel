@@ -1364,6 +1364,12 @@ pub struct SceneState {
     /// Strict read-only `View Renderer` walkthrough lock state (`§5.1`).
     #[serde(default)]
     pub view_renderer: ViewRendererState,
+    /// Optional non-destructive solo group filter for `View Renderer` review (`TS7`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solo_group: Option<GroupPath>,
+    /// Real-time GPU architectural section clipping plane (`TS7`).
+    #[serde(default)]
+    pub section_plane: super::studio::SectionPlaneState,
     pub nodes: BTreeMap<NodeId, SceneNode>,
     pub pixel_canvases: BTreeMap<NodeId, PixelCanvas>,
     pub voxel_volumes: BTreeMap<NodeId, VoxelVolume>,
@@ -1593,6 +1599,8 @@ impl SceneState {
             locked_nodes: BTreeSet::new(),
             render_refs: BTreeMap::new(),
             view_renderer: ViewRendererState::default(),
+            solo_group: None,
+            section_plane: super::studio::SectionPlaneState::default(),
             nodes: BTreeMap::new(),
             pixel_canvases: BTreeMap::new(),
             voxel_volumes: BTreeMap::new(),
@@ -1662,6 +1670,27 @@ impl SceneState {
     /// Returns `true` when `node_id`'s owning group is in `GroupLoadState::Loaded` (`TS6`).
     pub fn is_node_payload_loaded(&self, node_id: NodeId) -> bool {
         self.effective_node_load_state(node_id).is_loaded()
+    }
+
+    /// Returns `true` when `group_path` passes the active non-destructive `solo_group` filter (`TS7`).
+    /// Soloing a `MainGroup` keeps all of its descendant `ChildGroup`s visible.
+    pub fn is_group_visible_under_solo(&self, group_path: &GroupPath) -> bool {
+        let Some(ref solo) = self.solo_group else {
+            return true;
+        };
+        if group_path == solo {
+            return true;
+        }
+        solo.is_studio_main_group() && group_path.studio_main_group().as_ref() == Some(solo)
+    }
+
+    /// Returns `true` when `node_id` passes the active non-destructive `solo_group` filter (`TS7`).
+    pub fn is_node_visible_under_solo(&self, node_id: NodeId) -> bool {
+        if self.solo_group.is_none() {
+            return true;
+        }
+        self.group_path_for_node(node_id)
+            .is_some_and(|gp| self.is_group_visible_under_solo(gp))
     }
 
     /// Returns `true` when `group_path` has at least one geometry/voxel/pixel node whose heavy

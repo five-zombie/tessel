@@ -270,7 +270,8 @@ impl ViewportRenderer {
         self.skinning_pool.dispatch_if_needed(encoder);
 
         let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
-        let uniform = camera_3d.to_uniform(aspect, light_azimuth, light_elevation);
+        let mut uniform = camera_3d.to_uniform(aspect, light_azimuth, light_elevation);
+        uniform.section_plane = scene.section_plane.plane_equation();
         let cam_pos = glam::Vec3::new(
             uniform.camera_pos[0],
             uniform.camera_pos[1],

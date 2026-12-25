@@ -475,7 +475,7 @@ impl ClayUniform {
     }
 }
 
-/// Shared per-frame camera & lighting uniform matching 3D WGSL shaders.
+/// Shared per-frame camera, lighting, & section-plane uniform (176 bytes) matching 3D WGSL shaders.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct CameraUniform {
@@ -483,7 +483,12 @@ pub struct CameraUniform {
     pub inv_view_proj: [[f32; 4]; 4],
     pub camera_pos: [f32; 4],
     pub light_dir: [f32; 4],
+    /// World-space architectural section clipping plane `[nx, ny, nz, -dot(origin, normal)]` (`TS7`).
+    /// Zero normal disables clipping.
+    pub section_plane: [f32; 4],
 }
+
+const _: () = assert!(std::mem::size_of::<CameraUniform>() == 176);
 
 /// Per-mesh PBR, NPR, wrap/SSS, Fresnel dissolve, burn-edge VFX, triplanar, billboard, & GI lightmap material uniform (192 bytes) matching `mesh_3d.wgsl` and `glass_3d.wgsl`.
 #[repr(C)]

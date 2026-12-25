@@ -652,9 +652,12 @@ fn show_top_and_bars(
     }
     if studio.tabs.active().scene.view_renderer.active {
         let ws_kind = studio.active_view_renderer_workspace_kind();
+        let active_scene = &studio.tabs.active().scene;
+        let available_groups: Vec<tessel_core::GroupPath> =
+            active_scene.render_refs.keys().cloned().collect();
         let bar_act = ui::view_renderer_bar::show_view_renderer_bar(
             ctx,
-            studio.tabs.active().scene.view_renderer,
+            active_scene.view_renderer,
             ws_kind,
             studio.walkthrough.look_dev,
             studio.walkthrough.character.as_ref(),
@@ -663,6 +666,11 @@ fn show_top_and_bars(
             studio.walkthrough.helper_visual,
             studio.walkthrough.character_preset,
             studio.walkthrough.character_config,
+            ui::view_renderer_bar::ViewRendererReviewUi {
+                solo_group: active_scene.solo_group.as_ref(),
+                available_groups: &available_groups,
+                section_plane: active_scene.section_plane,
+            },
         );
         if bar_act != ui::view_renderer_bar::ViewRendererBarAction::None {
             out.vr_bar_action = bar_act;

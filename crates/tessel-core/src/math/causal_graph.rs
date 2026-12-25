@@ -1249,6 +1249,13 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             push_group(&mut out, group_path);
             "SetGroupLoadState"
         }
+        Command::SetSoloGroup(opt) => {
+            if let Some(gp) = opt {
+                push_group(&mut out, gp);
+            }
+            "SetSoloGroup"
+        }
+        Command::SetSectionPlane(_) => "SetSectionPlane",
         Command::SetLinkedModule { group_path, .. } => {
             push_group(&mut out, group_path);
             "SetLinkedModule"

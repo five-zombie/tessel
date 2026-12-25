@@ -6,6 +6,8 @@ use crate::voxel::VoxelCoord;
 
 /// Default standing human test character height in meters (`§5.1`).
 pub const DEFAULT_CHARACTER_HEIGHT_M: f32 = 1.75;
+/// Standard architectural human-eye walkthrough camera height in meters (`TS7`, aligned with Issue #34).
+pub const DEFAULT_HUMAN_EYE_HEIGHT_M: f32 = 1.65;
 /// Default standing human test character capsule radius in meters (`§5.1`).
 pub const DEFAULT_CHARACTER_RADIUS_M: f32 = 0.30;
 /// Default maximum automatic stair riser step-up height in meters (`§5.1`).
@@ -67,6 +69,22 @@ impl Default for WalkthroughCharacterConfig {
 }
 
 impl WalkthroughCharacterConfig {
+    /// Human-eye architectural review preset (`1.65 m` eye level on a `1.75 m` standing capsule,
+    /// `TS7` / Issue #34 alignment).
+    pub fn human_eye() -> Self {
+        Self {
+            height: DEFAULT_CHARACTER_HEIGHT_M,
+            eye_height_ratio: DEFAULT_HUMAN_EYE_HEIGHT_M / DEFAULT_CHARACTER_HEIGHT_M,
+            ..Self::default()
+        }
+        .sanitized()
+    }
+
+    /// Returns effective eye elevation above `feet_position` in world meters.
+    pub fn eye_height_m(&self) -> f32 {
+        self.height * self.eye_height_ratio
+    }
+
     pub fn sanitized(self) -> Self {
         let radius = if self.radius.is_finite() {
             self.radius.clamp(0.10, 1.50)

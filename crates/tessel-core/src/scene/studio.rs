@@ -998,6 +998,93 @@ impl ViewRendererState {
     }
 }
 
+fn default_section_plane_normal() -> [f32; 3] {
+    [0.0, -1.0, 0.0]
+}
+
+/// Real-time world-space architectural section clipping plane (`TS7`, Issue #23).
+///
+/// Fragments satisfying `dot(world_pos - origin, normal) >= 0.0` are kept; fragments on the
+/// negative half-space are discarded in the GPU shaders without mutating geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SectionPlaneState {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub origin: [f32; 3],
+    #[serde(default = "default_section_plane_normal")]
+    pub normal: [f32; 3],
+}
+
+impl Default for SectionPlaneState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            origin: [0.0, 0.0, 0.0],
+            normal: default_section_plane_normal(),
+        }
+    }
+}
+
+impl SectionPlaneState {
+    /// Validates finite coordinates and normalizes `normal` to unit length.
+    pub fn validated(self) -> Result<Self, CoreError> {
+        let origin = Vec3::from_array(self.origin);
+        let normal = Vec3::from_array(self.normal);
+        if !origin.is_finite() || !normal.is_finite() {
+            return Err(CoreError::OutOfBounds);
+        }
+        let len_sq = normal.length_squared();
+        if len_sq <= 1e-8 {
+            return Err(CoreError::OutOfBounds);
+        }
+        let unit = (normal / len_sq.sqrt()).to_array();
+        Ok(Self {
+            enabled: self.enabled,
+            origin: self.origin,
+            normal: unit,
+        })
+    }
+
+    /// Constructs a section plane perpendicular to a cardinal axis (`"x"`, `"-x"`, `"y"`, `"-y"`,
+    /// `"z"`, `"-z"`) positioned at `offset` meters along that axis.
+    pub fn from_axis(axis: &str, offset: f32, enabled: bool) -> Result<Self, CoreError> {
+        if !offset.is_finite() {
+            return Err(CoreError::OutOfBounds);
+        }
+        let (origin, normal) = match axis.trim().to_ascii_lowercase().as_str() {
+            "x" | "+x" => ([offset, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            "-x" => ([offset, 0.0, 0.0], [-1.0, 0.0, 0.0]),
+            "y" | "+y" => ([0.0, offset, 0.0], [0.0, 1.0, 0.0]),
+            "-y" => ([0.0, offset, 0.0], [0.0, -1.0, 0.0]),
+            "z" | "+z" => ([0.0, 0.0, offset], [0.0, 0.0, 1.0]),
+            "-z" => ([0.0, 0.0, offset], [0.0, 0.0, -1.0]),
+            _ => return Err(CoreError::OutOfBounds),
+        };
+        Self {
+            enabled,
+            origin,
+            normal,
+        }
+        .validated()
+    }
+
+    /// Returns the GPU plane equation `[nx, ny, nz, -dot(origin, normal)]` when enabled, or
+    /// `[0.0; 4]` (zero normal disables clipping in WGSL) when disabled.
+    pub fn plane_equation(&self) -> [f32; 4] {
+        if !self.enabled {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        let origin = Vec3::from_array(self.origin);
+        let normal = Vec3::from_array(self.normal);
+        if !origin.is_finite() || !normal.is_finite() || normal.length_squared() <= 1e-8 {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        let n = normal.normalize();
+        [n.x, n.y, n.z, -origin.dot(n)]
+    }
+}
+
 /// Returns the default [`GroupTypeFile`] for a given [`AppMode`] when no explicit tier is chosen.
 pub const fn default_type_file_for_mode(mode: AppMode) -> GroupTypeFile {
     match mode {

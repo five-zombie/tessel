@@ -374,6 +374,24 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         legacy_name: "viewport_render_turntable_gif",
         inner_action_key: None,
     },
+    GroupedActionEntry {
+        group: "viewport",
+        action: "solo_group",
+        legacy_name: "viewport_solo_group",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "viewport",
+        action: "set_section_plane",
+        legacy_name: "viewport_set_section_plane",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "viewport",
+        action: "render_queue",
+        legacy_name: "viewport_render_queue",
+        inner_action_key: None,
+    },
     // -------------------------------------------------------------------------
     // 5. palette (5) — ToolMode::Scene
     // -------------------------------------------------------------------------

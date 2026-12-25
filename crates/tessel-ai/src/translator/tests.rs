@@ -16030,3 +16030,211 @@ fn ts6_group_load_state_streaming_mcp_and_causal_graph_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ts7_view_renderer_solo_group_section_plane_and_render_queue_mcp_roundtrip() {
+    let dir = std::env::temp_dir().join("tessel_ts7_review_suite");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    execute_tool_call(
+        "project",
+        &json!({ "action": "new", "workspace_kind": "tesselstudio", "name": "review_studio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    for (mname, cname, x_off) in [("tower_a", "core", -2.0), ("tower_b", "annex", 2.0)] {
+        execute_tool_call(
+            "scene_node",
+            &json!({
+                "action": "create_studio_group",
+                "main_group_name": mname,
+                "child_group_name": cname,
+                "type_file": "low-poly"
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        let created = execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "primitive",
+                "name": format!("{mname}_cube"),
+                "kind": "cube",
+                "size": 1.5
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        let nid = created["node_id"].as_u64().unwrap();
+        execute_tool_call(
+            "scene_node",
+            &json!({
+                "action": "set_node_transform",
+                "node_id": nid,
+                "position": [x_off, 0.0, 0.0]
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+    }
+
+    // Save 2 camera bookmarks and 2 Studio Scenarios.
+    execute_tool_call(
+        "scene_lighting",
+        &json!({
+            "action": "set_lookdev",
+            "bookmark_name": "HeroFront",
+            "target": [0.0, 0.8, 0.0],
+            "yaw": 0.0,
+            "pitch": 0.2,
+            "distance": 6.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "scene_lighting",
+        &json!({
+            "action": "set_lookdev",
+            "bookmark_name": "TopPlan",
+            "target": [0.0, 0.8, 0.0],
+            "yaw": 0.5,
+            "pitch": 1.1,
+            "distance": 8.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    for (sc_name, preset) in [("Day", "day"), ("Night", "night")] {
+        execute_tool_call(
+            "scene_lighting",
+            &json!({
+                "action": "scenario",
+                "scenario_action": "save",
+                "name": sc_name,
+                "preset": preset
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+    }
+
+    // Engage strict read-only View Renderer mode.
+    execute_tool_call(
+        "viewport",
+        &json!({
+            "action": "set_view_renderer",
+            "active": true,
+            "helper": "spawn_character_helper"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 1. solo_group works inside ViewRendererReadOnly and leaves node.visible untouched.
+    let solo_res = execute_tool_call(
+        "viewport",
+        &json!({ "action": "solo_group", "group_path": "group-scenes/tower_a" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(solo_res["solo_group"], "group-scenes/tower_a");
+    assert!(scene.nodes.values().all(|n| n.visible));
+
+    // 2. set_section_plane works inside ViewRendererReadOnly and reports normalized plane equation.
+    let plane_res = execute_tool_call(
+        "viewport",
+        &json!({
+            "action": "set_section_plane",
+            "enabled": true,
+            "axis": "-y",
+            "offset": 1.25
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(plane_res["section_plane"]["enabled"], true);
+    assert_eq!(plane_res["plane_equation"], json!([0.0, -1.0, 0.0, 1.25]));
+
+    // scene_inspect exposes solo_group and section_plane cleanly.
+    let inspect = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "inspect", "include_palette": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(inspect["scene"]["solo_group"], "group-scenes/tower_a");
+    assert_eq!(inspect["scene"]["section_plane"]["enabled"], true);
+
+    // Clear solo before running queue so queue bookmarks render full scene cleanly.
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "solo_group", "group_path": null }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 3. render_queue dry_run matrix works inside ViewRendererReadOnly (2 bookmarks x 2 scenarios + 2 MainGroups x 2 scenarios x 2 angles = 12 jobs)!
+    let queue_dry = execute_tool_call(
+        "viewport",
+        &json!({
+            "action": "render_queue",
+            "prefix": "review/pass1",
+            "bookmark_names": ["HeroFront", "TopPlan"],
+            "scenarios": ["*"],
+            "turntable_groups": ["*"],
+            "turntable_angles": 2,
+            "width": 64,
+            "height": 64,
+            "dry_run": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(queue_dry["ok"], true);
+    assert_eq!(queue_dry["dry_run"], true);
+    assert_eq!(queue_dry["total_jobs"], 12);
+    let jobs = queue_dry["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 12);
+    assert!(jobs
+        .iter()
+        .any(|j| j["kind"] == "bookmark" && j["scenario"] == "Day"));
+    assert!(jobs
+        .iter()
+        .any(|j| j["kind"] == "group_turntable" && j["solo_group"] == "group-scenes/tower_b"));
+
+    // Confirm live scene solo_group and active_scenario were not mutated by queue planning.
+    assert!(scene.solo_group.is_none());
+    assert!(scene.studio_scenarios.active_scenario.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

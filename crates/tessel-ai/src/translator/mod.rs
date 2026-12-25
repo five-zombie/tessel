@@ -248,6 +248,8 @@ pub(crate) fn execute_tool_call_with_runtime(
                 | "scene_set_group_type_file"
                 | "scene_set_group_locked"
                 | "scene_set_group_load_state"
+                | "viewport_solo_group"
+                | "viewport_set_section_plane"
                 | "tessel_change"
                 | "scene_batch"
         );
@@ -388,6 +390,8 @@ pub(crate) fn execute_tool_call_with_runtime(
         || name == "viewport_set_grid"
         || name == "viewport_set_background"
         || name == "viewport_set_view_renderer"
+        || name == "viewport_solo_group"
+        || name == "viewport_set_section_plane"
         || name == "set_node_transform"
         || name == "camera_list_bookmarks"
     {
@@ -416,6 +420,22 @@ pub(crate) fn execute_tool_call_with_runtime(
                 } else {
                     Err(AiError::InvalidArguments(
                         "viewport rendering tools are served by the MCP server itself (needs its own GPU); the Direct AI path has no renderer".into(),
+                    ))
+                }
+            }
+            "viewport_render_queue" => {
+                if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                    crate::headless::plan_render_queue_dry_run_json(
+                        scene,
+                        effective_dir,
+                        args,
+                        active_workspace,
+                    )
+                } else if let Some(hook) = runtime.viewport_render {
+                    hook(name, args, scene, effective_dir, active_workspace)
+                } else {
+                    Err(AiError::InvalidArguments(
+                        "viewport_render_queue requires the MCP server GPU renderer (or pass dry_run=true to plan the queue headlessly)".into(),
                     ))
                 }
             }
@@ -972,6 +992,8 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         "shading_mode": scene.shading_mode,
         "draft_mode": scene.draft_mode,
         "view_renderer": scene.view_renderer,
+        "solo_group": scene.solo_group.as_ref().map(|g| g.as_str()),
+        "section_plane": scene.section_plane,
         "studio_render_config": scene.studio_render_config,
         "light_azimuth_deg": scene.light_azimuth.to_degrees(),
         "light_elevation_deg": scene.light_elevation.to_degrees(),

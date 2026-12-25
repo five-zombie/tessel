@@ -8296,3 +8296,171 @@ fn smoke_ts6_group_streaming_proxy_bbox_and_unloaded_states() {
         "unexpected wgpu validation error on TS6 GPU smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_ts7_view_renderer_solo_group_and_section_plane_clipping() {
+    use tessel_core::{Command, GroupPath, GroupTypeFile, SectionPlaneState, ViewRendererHelper};
+
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    viewport.set_show_gizmo(false);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::Poly;
+    scene.environment.background_color = [0.02, 0.02, 0.03];
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.post_process.bloom_enabled = false;
+    scene.post_process.ssao_enabled = false;
+    Command::SetStudioWorkspace(true).apply(&mut scene).unwrap();
+
+    let red_idx = PaletteIndex::new(52).unwrap();
+    let blue_idx = PaletteIndex::new(53).unwrap();
+    let mut red = tessel_core::PaletteEntry::matte("CutRed", tessel_core::Rgba8::rgb(245, 30, 30));
+    red.emissive = 2.0;
+    let mut blue =
+        tessel_core::PaletteEntry::matte("CutBlue", tessel_core::Rgba8::rgb(30, 60, 245));
+    blue.emissive = 2.0;
+    scene.palette.set(red_idx, red);
+    scene.palette.set(blue_idx, blue);
+
+    let main_a = GroupPath::studio_group("tall_tower").unwrap();
+    let child_a = main_a.join("core").unwrap();
+    let main_b = GroupPath::studio_group("side_annex").unwrap();
+    let child_b = main_b.join("block").unwrap();
+
+    for (mgp, cgp, mname, cname, x_off, size, pal) in [
+        (
+            &main_a,
+            &child_a,
+            "TallTower",
+            "Core",
+            -1.2f32,
+            2.0f32,
+            red_idx,
+        ),
+        (
+            &main_b,
+            &child_b,
+            "SideAnnex",
+            "Block",
+            1.4f32,
+            1.4f32,
+            blue_idx,
+        ),
+    ] {
+        Command::CreateStudioGroup {
+            group_path: mgp.clone(),
+            name: mname.into(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        Command::CreateStudioGroup {
+            group_path: cgp.clone(),
+            name: cname.into(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        Command::CreateInStudioChildGroup {
+            child_group_path: cgp.clone(),
+            parent_node: None,
+            command: Box::new(Command::CreatePrimitiveMesh {
+                name: format!("{mname}Mesh"),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size,
+                material: pal,
+            }),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let cid = scene.selected_node.unwrap();
+        Command::SetNodeTransform {
+            node_id: cid,
+            transform: Transform {
+                translation: Vec3::new(x_off, 0.0, 0.0),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+    }
+
+    // Activate read-only View Renderer mode.
+    Command::SetViewRenderer {
+        active: true,
+        helper: Some(ViewRendererHelper::CameraWalkNoclip),
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 1.0, 0.0);
+    cam.distance = 5.5;
+    cam.yaw = 0.0;
+    cam.pitch = 0.0;
+    let cam_2d = PixelCamera2D::default();
+
+    let render = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ts7-smoke"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .unwrap()
+            .2
+    };
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 64 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+
+    // 1. Baseline: both left red tower (y in [0, 2]) and right blue annex render.
+    let base_rgba = render(&mut viewport, &scene);
+    assert!(px(&base_rgba, 18, 22)[0] > px(&base_rgba, 18, 22)[2] + 40);
+    assert!(px(&base_rgba, 18, 42)[0] > px(&base_rgba, 18, 42)[2] + 40);
+    assert!(px(&base_rgba, 48, 36)[2] > px(&base_rgba, 48, 36)[0] + 40);
+
+    // 2. Non-destructive solo_group isolates tall_tower; side_annex disappears on GPU while node.visible stays true!
+    Command::SetSoloGroup(Some(main_a.clone()))
+        .apply(&mut scene)
+        .unwrap();
+    let solo_rgba = render(&mut viewport, &scene);
+    assert!(px(&solo_rgba, 18, 32)[0] > px(&solo_rgba, 18, 32)[2] + 40);
+    assert!(
+        px(&solo_rgba, 48, 36)[2] < 40,
+        "non-solo'd blue annex must be hidden while tall_tower is solo'd"
+    );
+    assert!(scene.nodes.values().all(|n| n.visible));
+
+    // 3. Real-time GPU section plane (`-y` at y=1.0) keeps y <= 1.0 (bottom red) and clips y > 1.0 (top disappears)!
+    Command::SetSectionPlane(SectionPlaneState::from_axis("-y", 1.0, true).unwrap())
+        .apply(&mut scene)
+        .unwrap();
+    let cut_rgba = render(&mut viewport, &scene);
+    let top_after_cut = px(&cut_rgba, 18, 22);
+    let bot_after_cut = px(&cut_rgba, 18, 42);
+    assert!(
+        top_after_cut[0] < 40,
+        "section plane y<=1.0 must clip upper half of red tower (got {top_after_cut:?})"
+    );
+    assert!(
+        bot_after_cut[0] > bot_after_cut[2] + 40,
+        "section plane y<=1.0 must preserve lower half of red tower (got {bot_after_cut:?})"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on TS7 GPU smoke test: {validation_err:?}"
+    );
+}

@@ -22,9 +22,9 @@ pub use bvh::{BvhColliderCandidate, TwoLevelBvh};
 pub use character_physics::{
     spawn_walkthrough_character, step_walkthrough_character, WalkthroughCharacterConfig,
     WalkthroughCharacterState, WalkthroughInput, DEFAULT_CHARACTER_HEIGHT_M,
-    DEFAULT_CHARACTER_RADIUS_M, DEFAULT_GRAVITY_MPS2, DEFAULT_JUMP_VELOCITY_MPS,
-    DEFAULT_MAX_SLOPE_DEG, DEFAULT_SPRINT_MULTIPLIER, DEFAULT_STEP_UP_HEIGHT_M,
-    DEFAULT_WALK_SPEED_MPS,
+    DEFAULT_CHARACTER_RADIUS_M, DEFAULT_GRAVITY_MPS2, DEFAULT_HUMAN_EYE_HEIGHT_M,
+    DEFAULT_JUMP_VELOCITY_MPS, DEFAULT_MAX_SLOPE_DEG, DEFAULT_SPRINT_MULTIPLIER,
+    DEFAULT_STEP_UP_HEIGHT_M, DEFAULT_WALK_SPEED_MPS,
 };
 pub use culling::{
     compute_cascade_shadow_bounds, compute_near_mid_shadow_bounds, evaluate_unified_culling,
@@ -69,9 +69,9 @@ pub use state::{
 pub use studio::{
     default_type_file_for_mode, validate_group_type_file_transition, validate_type_file_for_mode,
     BatchingMode, CollisionProfile, GroupLoadState, GroupPath, GroupTypeFile, LinkedModuleOverride,
-    LinkedModuleRef, OccluderRole, PolyTierProfile, RenderRefEntry, StudioRenderConfig,
-    ViewRendererHelper, ViewRendererState, MAX_GROUP_PATH_DEPTH, MAX_GROUP_PATH_LEN,
-    SINGLE_ASSET_GROUP_PATH, STUDIO_GROUPS_PREFIX,
+    LinkedModuleRef, OccluderRole, PolyTierProfile, RenderRefEntry, SectionPlaneState,
+    StudioRenderConfig, ViewRendererHelper, ViewRendererState, MAX_GROUP_PATH_DEPTH,
+    MAX_GROUP_PATH_LEN, SINGLE_ASSET_GROUP_PATH, STUDIO_GROUPS_PREFIX,
 };
 pub use studio_doctor::{
     diagnose_studio_scene, repair_studio_scene, StudioDoctorIssue, StudioDoctorIssueKind,

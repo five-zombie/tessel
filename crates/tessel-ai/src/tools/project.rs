@@ -664,6 +664,53 @@ pub(super) fn project_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "viewport_solo_group",
+            "description": "Non-destructively isolate a studio MainGroup or ChildGroup in the viewport for inspection without mutating authored node visibility (TS7; pass group_path=null or omit to clear solo; allowed in View Renderer mode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group_path": { "type": ["string", "null"], "description": "Canonical GroupPath to solo (e.g. 'group-scenes/city' or 'group-scenes/city/tower'), or null/empty to show all groups" }
+                }
+            }
+        }),
+        json!({
+            "name": "viewport_set_section_plane",
+            "description": "Configure the real-time world-space GPU architectural section clipping plane (TS7; allowed in View Renderer mode). Fragments with dot(world_pos - origin, normal) >= 0 are kept; pass axis ('x'|'-x'|'y'|'-y'|'z'|'-z') + offset OR explicit origin + normal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean", "description": "Enable or disable the section clipping plane (defaults to true when origin/normal/axis is provided)" },
+                    "axis": { "type": "string", "enum": ["x", "-x", "y", "-y", "z", "-z"], "description": "Optional cardinal cut normal direction shortcut (e.g. '-y' cuts away geometry above offset)" },
+                    "offset": { "type": "number", "description": "Plane offset in meters along 'axis' (default 0.0)" },
+                    "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World-space point [x, y, z] on the clipping plane" },
+                    "normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World-space unit normal [nx, ny, nz] pointing toward the kept half-space" }
+                }
+            }
+        }),
+        json!({
+            "name": "viewport_render_queue",
+            "description": "Deterministic batch View Renderer review queue (TS7; allowed in View Renderer mode): renders camera bookmarks x Studio Scenarios x per-MainGroup solo turntables safely inside exports/ (or active workspace root) without mutating live scene state. Supports dry_run=true to preview the exact job matrix without GPU.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prefix": { "type": "string", "minLength": 1, "description": "Relative output filename prefix inside exports/ or active workspace root (e.g. 'review/shot')" },
+                    "bookmark_names": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of saved camera bookmark names (default: all saved bookmarks when turntable_groups is omitted)" },
+                    "scenarios": { "type": "array", "items": { "type": "string" }, "description": "Optional Studio Scenario names to iterate across (pass ['*'] for all saved scenarios; omit for current lighting only)" },
+                    "turntable_groups": { "type": "array", "items": { "type": "string" }, "description": "Optional studio GroupPaths to solo-isolate and render as multi-angle turntables (pass ['*'] for all MainGroups)" },
+                    "turntable_angles": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Number of evenly-spaced yaw angles per solo turntable group (default 4 -> 0/90/180/270 deg)" },
+                    "width": { "type": "integer", "minimum": 32, "maximum": 1024 },
+                    "height": { "type": "integer", "minimum": 32, "maximum": 1024 },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"] },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0 },
+                    "draft_mode": { "type": "boolean" },
+                    "preview": { "type": "boolean" },
+                    "dry_run": { "type": "boolean", "description": "When true, validates paths and returns the planned render matrix without running GPU renders (default false)" }
+                },
+                "required": ["prefix"]
+            }
+        }),
+        json!({
             "name": "project_prefab_save",
             "description": "Save a scene node and its entire descendant subtree (meshes, voxels, pixels, overrides, extras, and used palette entries) as a reusable local .tesselprefab.json file inside exports/prefabs/ (or <workspace>/prefabs/ when workspace_id is active).",
             "inputSchema": {

@@ -764,6 +764,63 @@ pub(super) fn execute(
                     && !scene.view_renderer.active
             }))
         }
+        "viewport_solo_group" => {
+            let group_opt = match parse_opt_str(args, "group_path")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => None,
+                Some(raw) => Some(tessel_core::GroupPath::new(raw)?),
+            };
+            history.execute(scene, Command::SetSoloGroup(group_opt))?;
+            Ok(json!({
+                "ok": true,
+                "solo_group": scene.solo_group.as_ref().map(|g| g.as_str()),
+            }))
+        }
+        "viewport_set_section_plane" => {
+            let axis_opt = parse_opt_str(args, "axis")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let origin_opt = parse_opt_vec3(args, "origin")?;
+            let normal_opt = parse_opt_vec3(args, "normal")?;
+            let enabled_opt = parse_opt_bool_opt(args, "enabled")?;
+            let has_geom_args = axis_opt.is_some() || origin_opt.is_some() || normal_opt.is_some();
+            if enabled_opt.is_none() && !has_geom_args {
+                return Err(AiError::InvalidArguments(
+                    "provide 'enabled' (boolean), 'axis' (+ optional 'offset'), and/or 'origin'/'normal'".into(),
+                ));
+            }
+            let enabled = enabled_opt.unwrap_or(has_geom_args);
+            let next_plane = if let Some(axis) = axis_opt {
+                let offset = parse_opt_f32_finite(args, "offset", 0.0)?;
+                tessel_core::SectionPlaneState::from_axis(axis, offset, enabled).map_err(|_| {
+                    AiError::InvalidArguments(format!(
+                        "unsupported section plane axis '{axis}'; expected x|-x|y|-y|z|-z"
+                    ))
+                })?
+            } else {
+                let mut plane = scene.section_plane;
+                plane.enabled = enabled;
+                if let Some(o) = origin_opt {
+                    plane.origin = o.to_array();
+                }
+                if let Some(n) = normal_opt {
+                    plane.normal = n.to_array();
+                }
+                plane.validated().map_err(|_| {
+                    AiError::InvalidArguments(
+                        "section plane 'origin' and non-zero 'normal' must be finite".into(),
+                    )
+                })?
+            };
+            history.execute(scene, Command::SetSectionPlane(next_plane))?;
+            Ok(json!({
+                "ok": true,
+                "section_plane": scene.section_plane,
+                "plane_equation": scene.section_plane.plane_equation(),
+            }))
+        }
         "scene_set_lookdev" => {
             let mut cmds = Vec::new();
             match args.get("preset") {

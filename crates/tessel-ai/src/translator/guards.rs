@@ -69,6 +69,9 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         | "viewport_render_bookmarks"
         | "viewport_screenshot_read_chunk"
         | "viewport_render_turntable_gif"
+        | "viewport_solo_group"
+        | "viewport_set_section_plane"
+        | "viewport_render_queue"
         // Non-mutating project/workspace read or export tools.
         | "project_save"
         | "project_export"

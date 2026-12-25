@@ -424,6 +424,7 @@ fn is_heavy_tool_name(tool_name: &str) -> bool {
             | "viewport_screenshot"
             | "viewport_screenshot_grid"
             | "viewport_render_bookmarks"
+            | "viewport_render_queue"
             | "project_export"
             | "project_open"
             | "project_save"
@@ -507,8 +508,8 @@ fn timeout_hint_for_tool(tool_name: &str) -> &'static str {
         "tessel://viewport/preview" => {
             "Enable draft_mode or call viewport_screenshot with draft_mode=true, render_scale=0.5, format='jpeg', or chunked=true."
         }
-        "viewport_render_bookmarks" => {
-            "Pass prefix to save files instead of inline images, reduce bookmark count, or use draft_mode=true, render_scale=0.5, and format='jpeg'."
+        "viewport_render_bookmarks" | "viewport_render_queue" => {
+            "Pass prefix to save files instead of inline images, reduce queue/bookmark count, or use draft_mode=true, render_scale=0.5, and format='jpeg'."
         }
         "viewport_render_turntable_gif" => {
             "Reduce frames (e.g. 8-12) or width/height (e.g. 256) and retry."

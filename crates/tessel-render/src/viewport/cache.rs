@@ -423,6 +423,21 @@ pub(super) fn hash_edit_overlay_state(scene: &SceneState) -> u64 {
 }
 
 fn hash_env_lighting_post(mut h: u64, scene: &SceneState) -> u64 {
+    if let Some(ref solo) = scene.solo_group {
+        h = fnv1a_step(h, 1);
+        for &b in solo.as_str().as_bytes() {
+            h = fnv1a_step(h, b);
+        }
+    } else {
+        h = fnv1a_step(h, 0);
+    }
+    h = fnv1a_step(h, u8::from(scene.section_plane.enabled));
+    for v in scene.section_plane.origin {
+        h = fnv1a_f32(h, v);
+    }
+    for v in scene.section_plane.normal {
+        h = fnv1a_f32(h, v);
+    }
     if let Some(active) = scene.studio_scenarios.active_scenario.as_deref() {
         h = fnv1a_step(h, 1);
         for &b in active.as_bytes() {

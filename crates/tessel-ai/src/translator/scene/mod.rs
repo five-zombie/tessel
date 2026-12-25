@@ -88,6 +88,8 @@ pub(super) fn execute(
         | "viewport_set_grid"
         | "viewport_set_shading_mode"
         | "viewport_set_view_renderer"
+        | "viewport_solo_group"
+        | "viewport_set_section_plane"
         | "scene_set_lookdev"
         | "scene_set_post_process"
         | "scene_set_sumie_settings"

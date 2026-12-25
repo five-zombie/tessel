@@ -200,7 +200,10 @@ fn format_render_tool_reply(
         Ok(val) => {
             let content = if matches!(
                 tool_name,
-                "viewport_screenshot" | "viewport_screenshot_grid" | "viewport_render_bookmarks"
+                "viewport_screenshot"
+                    | "viewport_screenshot_grid"
+                    | "viewport_render_bookmarks"
+                    | "viewport_render_queue"
             ) {
                 val
             } else {
@@ -354,6 +357,19 @@ impl McpRenderWorker {
                                 }
                                 "viewport_render_bookmarks" => {
                                     tessel_ai::headless::render_bookmarks_mcp_content_cancellable_in_sandbox(
+                                        vp,
+                                        &device,
+                                        &queue,
+                                        &scene,
+                                        &export_dir,
+                                        &args,
+                                        active_ws.as_ref(),
+                                        emit_progress,
+                                        is_cancelled,
+                                    )
+                                }
+                                "viewport_render_queue" => {
+                                    tessel_ai::headless::render_queue_mcp_content_cancellable_in_sandbox(
                                         vp,
                                         &device,
                                         &queue,

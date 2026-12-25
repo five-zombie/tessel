@@ -63,6 +63,17 @@ impl OffscreenRenderer for StubOffscreenRenderer {
         self.calls.push("turntable".into());
         Ok(json!({ "ok": true, "stub": true }))
     }
+
+    fn render_queue_content(
+        &mut self,
+        _scene: &SceneState,
+        _allowed_export_dir: &Path,
+        _args: &Value,
+        _active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    ) -> Result<Value, AiError> {
+        self.calls.push("render_queue".into());
+        Ok(json!([{ "type": "text", "text": "stub-render-queue-ok" }]))
+    }
 }
 
 #[test]

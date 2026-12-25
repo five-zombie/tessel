@@ -1285,6 +1285,10 @@ pub enum Command {
         group_path: crate::scene::GroupPath,
         load_state: crate::scene::GroupLoadState,
     },
+    /// Non-destructively isolates a studio `MainGroup` or `ChildGroup` for review, or clears solo when `None` (`TS7`).
+    SetSoloGroup(Option<crate::scene::GroupPath>),
+    /// Configures the real-time world-space GPU section clipping plane (`TS7`).
+    SetSectionPlane(crate::scene::SectionPlaneState),
     Transaction(Vec<Command>),
 }
 
@@ -1732,6 +1736,8 @@ pub enum UndoDelta {
         group_path: crate::scene::GroupPath,
         previous: crate::scene::GroupLoadState,
     },
+    RestoreSoloGroup(Option<crate::scene::GroupPath>),
+    RestoreSectionPlane(crate::scene::SectionPlaneState),
     Transaction(Vec<UndoDelta>),
 }
 
@@ -1814,7 +1820,10 @@ impl Command {
     pub const fn allowed_in_view_renderer(&self) -> bool {
         matches!(
             self,
-            Self::SetViewRenderer { .. } | Self::SetActiveStudioScenario(_)
+            Self::SetViewRenderer { .. }
+                | Self::SetActiveStudioScenario(_)
+                | Self::SetSoloGroup(_)
+                | Self::SetSectionPlane(_)
         )
     }
 
@@ -1849,6 +1858,8 @@ impl Command {
             | Self::SetNodeLocked { .. }
             | Self::SetGroupLocked { .. }
             | Self::SetGroupLoadState { .. }
+            | Self::SetSoloGroup(..)
+            | Self::SetSectionPlane(..)
             | Self::RepairStudioScene
             | Self::SetLinkedModule { .. }
             | Self::ReloadLinkedModuleGroup { .. }
@@ -2180,6 +2191,7 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         | UndoDelta::RestorePostProcess { .. }
         | UndoDelta::RestoreSumieSettings(..)
         | UndoDelta::RestoreViewRenderer(..)
+        | UndoDelta::RestoreSectionPlane(..)
         | UndoDelta::RestoreStudioRenderConfig(..)
         | UndoDelta::RestoreNodeLocked { .. }
         | UndoDelta::RestoreGroupLocked { .. } => {
@@ -2188,6 +2200,7 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         UndoDelta::RestoreRenderRef { .. }
         | UndoDelta::RestoreGroupTypeFile { .. }
         | UndoDelta::RestoreGroupLoadState { .. }
+        | UndoDelta::RestoreSoloGroup(..)
         | UndoDelta::RestoreGroupPalette { .. } => {
             scene.bump_render_settings_gen();
             scene.bump_geometry_gen();

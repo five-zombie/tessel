@@ -1073,6 +1073,229 @@ where
     Ok(Value::Array(content))
 }
 
+fn frame_overview_camera(scene: &SceneState) -> OrbitCamera {
+    let mut cam = OrbitCamera::new();
+    cam.set_distance(3.0);
+    cam.target = glam::Vec3::new(0.0, 0.5, 0.0);
+    if let Some((bmin, bmax)) = tessel_core::scene_visible_world_bounds(scene) {
+        if bmin.is_finite() && bmax.is_finite() {
+            let center = (bmin + bmax) * 0.5;
+            let radius = ((bmax - bmin).length() * 0.5).max(0.5);
+            cam.target = center;
+            cam.distance = (radius / (cam.fov_y_radians * 0.5).sin() * 1.15).clamp(1.0, 200.0);
+        }
+    }
+    cam
+}
+
+fn frame_group_turntable_camera(
+    scene: &SceneState,
+    group_path: &tessel_core::GroupPath,
+    yaw_deg: f32,
+    pitch_deg: f32,
+) -> OrbitCamera {
+    let mut cam = frame_overview_camera(scene);
+    let mut bmin = glam::Vec3::splat(f32::INFINITY);
+    let mut bmax = glam::Vec3::splat(f32::NEG_INFINITY);
+    let mut found = false;
+    for (gp, entry) in &scene.render_refs {
+        let matches = gp == group_path
+            || (group_path.is_studio_main_group()
+                && gp.studio_main_group().as_ref() == Some(group_path));
+        if !matches {
+            continue;
+        }
+        let (emn, emx) = entry.world_aabb_vecs();
+        if emn.is_finite() && emx.is_finite() && (emx - emn).length_squared() > 1e-8 {
+            bmin = bmin.min(emn);
+            bmax = bmax.max(emx);
+            found = true;
+        } else {
+            for &nid in &entry.member_node_ids {
+                if let Some((nmn, nmx)) = scene.node_world_bounds(nid) {
+                    if nmn.is_finite() && nmx.is_finite() {
+                        bmin = bmin.min(nmn);
+                        bmax = bmax.max(nmx);
+                        found = true;
+                    }
+                }
+            }
+        }
+    }
+    if found {
+        let center = (bmin + bmax) * 0.5;
+        let radius = ((bmax - bmin).length() * 0.5).max(0.5);
+        cam.target = center;
+        cam.distance = (radius / (cam.fov_y_radians * 0.5).sin() * 1.15).clamp(1.0, 200.0);
+    }
+    cam.yaw = yaw_deg.to_radians();
+    cam.pitch = pitch_deg.to_radians();
+    cam
+}
+
+/// Deterministic batch View Renderer review queue (`bookmarks x scenarios x per-MainGroup solo
+/// turntables`, `TS7`). Operates on cloned scene state so the caller's live `SceneState` is
+/// never mutated, writing every frame atomically inside the authorized sandbox.
+#[allow(clippy::too_many_arguments)]
+pub fn render_queue_mcp_content_cancellable_in_sandbox<F, C>(
+    viewport: &mut ViewportRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &SceneState,
+    allowed_export_dir: &std::path::Path,
+    args: &Value,
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    mut on_progress: F,
+    mut is_cancelled: C,
+) -> Result<Value, AiError>
+where
+    F: FnMut(usize, usize, &str),
+    C: FnMut() -> bool,
+{
+    let plan = super::validation::plan_render_queue_headless(
+        scene,
+        allowed_export_dir,
+        args,
+        active_workspace,
+    )?;
+    if plan.dry_run {
+        let dry = super::validation::plan_render_queue_dry_run_json(
+            scene,
+            allowed_export_dir,
+            args,
+            active_workspace,
+        )?;
+        return Ok(json!([{ "type": "text", "text": dry.to_string() }]));
+    }
+    let is_ws = active_workspace.is_some();
+    let effective_dir = active_workspace
+        .map(|ws| ws.root_dir.as_path())
+        .unwrap_or(allowed_export_dir);
+    let img_fmt = ImageOutputFormat::parse(plan.format_ext).unwrap_or(ImageOutputFormat::Png);
+    let mut effective_w = ((plan.width as f32 * plan.render_scale).round() as u32).clamp(16, 1024);
+    let mut effective_h = ((plan.height as f32 * plan.render_scale).round() as u32).clamp(16, 1024);
+    let mut effective_draft = plan.draft_mode;
+    let total = plan.jobs.len();
+
+    let mut rendered_entries = Vec::with_capacity(total);
+    let mut last_state_key: Option<(Option<String>, Option<tessel_core::GroupPath>)> = None;
+    let mut working_scene = scene.clone();
+
+    for (idx, job) in plan.jobs.iter().enumerate() {
+        if is_cancelled() {
+            return Err(AiError::Timeout {
+                tool: "viewport_render_queue".into(),
+                timeout_secs: 0,
+                hint: "Caller cancelled or timed out during render_queue; reduce matrix size or enable draft_mode=true.".into(),
+            });
+        }
+        on_progress(idx, total, &format!("Rendering '{}'", job.label));
+        let state_key = (job.scenario.clone(), job.solo_group.clone());
+        let needs_sync = last_state_key.as_ref() != Some(&state_key);
+        if needs_sync {
+            working_scene = scene.clone();
+            if let Some(ref sc_name) = job.scenario {
+                working_scene.studio_scenarios.active_scenario = Some(sc_name.clone());
+            }
+            working_scene.solo_group = job.solo_group.clone();
+            working_scene.mark_modified();
+            viewport.sync_scene_with_draft(
+                device,
+                queue,
+                &working_scene,
+                None,
+                None,
+                effective_draft,
+            );
+            last_state_key = Some(state_key);
+        }
+
+        let (cam, kind_str, bookmark_name, yaw_deg) = match &job.kind {
+            super::validation::RenderQueueJobKind::Bookmark {
+                bookmark_name,
+                target,
+                yaw,
+                pitch,
+                distance,
+            } => {
+                let mut c = OrbitCamera::new();
+                c.target = glam::Vec3::from_array(*target);
+                c.yaw = *yaw;
+                c.pitch = *pitch;
+                c.distance = *distance;
+                (c, "bookmark", Some(bookmark_name.as_str()), None)
+            }
+            super::validation::RenderQueueJobKind::Overview => (
+                frame_overview_camera(&working_scene),
+                "overview",
+                None,
+                None,
+            ),
+            super::validation::RenderQueueJobKind::GroupTurntable {
+                group_path,
+                yaw_deg,
+                pitch_deg,
+            } => (
+                frame_group_turntable_camera(&working_scene, group_path, *yaw_deg, *pitch_deg),
+                "group_turntable",
+                None,
+                Some(*yaw_deg),
+            ),
+        };
+
+        let (cw, ch, rgba, used_fallback) = render_and_capture_rgba_with_fallback(
+            viewport,
+            device,
+            queue,
+            &working_scene,
+            &cam,
+            OffscreenCaptureSpec {
+                tool_name: "viewport_render_queue",
+                width: effective_w,
+                height: effective_h,
+                preview: plan.preview,
+                draft_mode: effective_draft,
+                already_synced: true,
+            },
+        )?;
+        if used_fallback {
+            effective_draft = true;
+            effective_w = (effective_w / 2).max(16);
+            effective_h = (effective_h / 2).max(16);
+        }
+        let encoded = encode_rgba_image(cw, ch, &rgba, img_fmt, plan.quality)
+            .map_err(|e| AiError::InvalidArguments(format!("render_queue encode failed: {e}")))?;
+        tessel_io::write_sandbox_bytes_atomic(effective_dir, &job.output_path, &encoded, is_ws)?;
+
+        rendered_entries.push(json!({
+            "kind": kind_str,
+            "label": job.label,
+            "scenario": job.scenario,
+            "solo_group": job.solo_group.as_ref().map(|g| g.as_str()),
+            "bookmark": bookmark_name,
+            "yaw_deg": yaw_deg,
+            "width": cw,
+            "height": ch,
+            "bytes": encoded.len(),
+            "format": img_fmt.label(),
+            "fallback_half_res": used_fallback,
+            "output_path": job.display_path,
+        }));
+        on_progress(idx + 1, total, &format!("Rendered '{}'", job.label));
+    }
+
+    let summary = json!({
+        "ok": true,
+        "dry_run": false,
+        "total_jobs": total,
+        "rendered_count": rendered_entries.len(),
+        "format": img_fmt.label(),
+        "quality": plan.quality,
+        "jobs": rendered_entries,
+    });
+    Ok(json!([{ "type": "text", "text": summary.to_string() }]))
+}
+
 /// Owned headless GPU context for agent screenshots. Created lazily on the
 /// first `viewport_screenshot` call so servers without a GPU keep working
 /// for every other tool.
@@ -1264,6 +1487,27 @@ impl HeadlessRenderer {
             || false,
         )
     }
+
+    /// Executes a deterministic View Renderer review queue (`TS7`) inside the sandbox.
+    pub fn render_queue_content_in_sandbox(
+        &mut self,
+        scene: &SceneState,
+        allowed_export_dir: &std::path::Path,
+        args: &Value,
+        active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    ) -> Result<Value, AiError> {
+        render_queue_mcp_content_cancellable_in_sandbox(
+            &mut self.viewport,
+            &self.device,
+            &self.queue,
+            scene,
+            allowed_export_dir,
+            args,
+            active_workspace,
+            |_, _, _| {},
+            || false,
+        )
+    }
 }
 
 impl OffscreenRenderer for HeadlessRenderer {
@@ -1306,5 +1550,15 @@ impl OffscreenRenderer for HeadlessRenderer {
     ) -> Result<Value, AiError> {
         let parsed = parse_turntable_args_in_sandbox(allowed_export_dir, args, active_workspace)?;
         HeadlessRenderer::render_turntable_gif(self, scene, &parsed)
+    }
+
+    fn render_queue_content(
+        &mut self,
+        scene: &SceneState,
+        allowed_export_dir: &Path,
+        args: &Value,
+        active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    ) -> Result<Value, AiError> {
+        self.render_queue_content_in_sandbox(scene, allowed_export_dir, args, active_workspace)
     }
 }
