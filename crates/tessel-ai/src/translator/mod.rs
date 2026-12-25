@@ -50,6 +50,7 @@ pub(crate) struct TranslatorRuntime<'a, 'r, 'f> {
     pub progress_tx: Option<&'a mpsc::SyncSender<McpProgressUpdate>>,
     pub grouped_call_ctx: Option<(&'a str, &'a str)>,
     pub viewport_render: Option<&'r mut ViewportRenderFn<'f>>,
+    pub session_mode: crate::mcp::McpSessionMode,
 }
 
 pub use dispatch::resolve_grouped_tool_call;
@@ -337,6 +338,7 @@ pub(crate) fn execute_tool_call_with_runtime(
             tool_modes,
             active_workspace,
             runtime.change_sessions,
+            runtime.session_mode,
             runtime.viewport_render,
         )
     } else if name == "tessel_change_history" {
@@ -441,6 +443,7 @@ pub(crate) fn execute_tool_call_with_runtime(
             tool_modes,
             active_workspace,
             target_group.as_ref(),
+            runtime.session_mode,
             runtime.viewport_render,
         )
     } else {
@@ -683,6 +686,8 @@ pub struct SceneInspectOptions<'a> {
     pub include_groups: Option<bool>,
     /// When `true`, returns compact per-node summaries and omits verbose scene environment/lighting blocks.
     pub summary_only: bool,
+    /// Active MCP session host mode (`live_gui` vs `headless`) (`ER3`, `#11`).
+    pub session_mode: crate::mcp::McpSessionMode,
 }
 
 impl Default for SceneInspectOptions<'_> {
@@ -696,6 +701,7 @@ impl Default for SceneInspectOptions<'_> {
             include_bounds: true,
             include_groups: None,
             summary_only: false,
+            session_mode: crate::mcp::McpSessionMode::Headless,
         }
     }
 }
@@ -997,6 +1003,7 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
 
     if opts.summary_only {
         let mut out = json!({
+            "session_mode": opts.session_mode.as_str(),
             "workspace_kind": workspace_kind,
             "active_mode": active_mode_label,
             "type_file": active_tf.as_str(),
@@ -1045,6 +1052,7 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         .unwrap_or_default();
 
     let mut out = json!({
+        "session_mode": opts.session_mode.as_str(),
         "workspace_kind": workspace_kind,
         "active_mode": active_mode_label,
         "type_file": active_tf.as_str(),

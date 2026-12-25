@@ -336,6 +336,7 @@ pub fn validate_screenshot_grid_args_headless(
     let _ = parse_quality(args)?;
     let _ = parse_opt_bool_default(args, "chunked", false)?;
     let _ = parse_chunk_size(args)?;
+    let _ = parse_opt_bool_default(args, "draw_labels", false)?;
     let _ = parse_camera_override_fields(args)?;
     if let Some(v) = args.get("views").filter(|v| !v.is_null()) {
         let arr = v.as_array().ok_or_else(|| {

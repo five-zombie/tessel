@@ -575,7 +575,7 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "viewport_screenshot_grid",
-            "description": "Render a 2x2 multi-angle contact sheet (default: Front, Right, 3/4 Iso, Top — auto-framed to visible scene bounds if target/distance omitted, or custom 'views' array of 1..=4 camera poses) into a single image. Supports format/quality/render_scale/draft_mode/chunked.",
+            "description": "Render a 2x2 multi-angle contact sheet (default: Front, Right, 3/4 Iso, Top — auto-framed to visible scene bounds if target/distance omitted, or custom 'views' array of 1..=4 camera poses) into a single image. Supports draw_labels=true to overlay quadrant label badges, returns resolved camera pose metadata (target, distance, world_aabb, view_poses), and supports format/quality/render_scale/draft_mode/chunked.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -587,6 +587,7 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "orthographic": { "type": "boolean" },
                     "telephoto": { "type": "boolean" },
                     "preview": { "type": "boolean", "description": "Hide editor overlays/grid (default true)" },
+                    "draw_labels": { "type": "boolean", "description": "Overlay crisp quadrant label badges onto each contact-sheet cell (default false)" },
                     "format": { "type": "string", "enum": ["png", "jpeg", "webp"] },
                     "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
                     "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0 },

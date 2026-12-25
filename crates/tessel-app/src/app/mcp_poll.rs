@@ -426,6 +426,7 @@ impl StudioState {
             is_background_tab: false,
             change_sessions: None,
             progress_tx: req.progress_tx.as_ref(),
+            session_mode: tessel_ai::McpSessionMode::LiveGui,
         };
         let resp = if is_tier_aware_stateless {
             if let Some(tab) = self.tabs.find_mcp_target_tab_mut(target_ws_id) {
@@ -632,6 +633,7 @@ impl StudioState {
                 is_background_tab: !is_active_tab,
                 change_sessions: Some(target_tab.mcp_change_sessions.as_ref()),
                 progress_tx: req.progress_tx.as_ref(),
+                session_mode: tessel_ai::McpSessionMode::LiveGui,
             },
             Some(&mut render_hook),
         );

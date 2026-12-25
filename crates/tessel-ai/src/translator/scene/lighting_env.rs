@@ -27,6 +27,7 @@ pub(super) fn execute(
         tool_modes,
         active_workspace,
         target_group,
+        ..
     } = ctx;
     let scene = &mut **scene;
     let history = &mut **history;

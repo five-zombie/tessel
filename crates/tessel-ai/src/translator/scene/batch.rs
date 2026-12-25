@@ -28,6 +28,7 @@ pub(super) fn execute(
         tool_modes,
         active_workspace,
         target_group,
+        session_mode,
     } = ctx;
     let scene = &mut **scene;
     let history = &mut **history;
@@ -35,6 +36,7 @@ pub(super) fn execute(
     let tool_modes: &[ToolMode] = tool_modes;
     let active_workspace = *active_workspace;
     let target_group = *target_group;
+    let session_mode = *session_mode;
     match name {
         "scene_batch" => {
             const MAX_BATCH_CALLS: usize = 512;
@@ -357,6 +359,7 @@ pub(super) fn execute(
                     crate::translator::TranslatorRuntime {
                         grouped_call_ctx: sub_grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
                         viewport_render: viewport_render.as_deref_mut(),
+                        session_mode,
                         ..Default::default()
                     },
                 ) {

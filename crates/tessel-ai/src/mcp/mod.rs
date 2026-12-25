@@ -19,7 +19,7 @@ use crate::tools::{
 };
 use crate::translator::{
     canonical_export_dir_string, execute_tool_call_with_runtime, palette_summary_json,
-    scene_summary_json, TranslatorRuntime,
+    TranslatorRuntime,
 };
 
 pub use http::{LiveMcpRequest, LiveMcpServerHandle, McpProgressUpdate};
@@ -39,6 +39,24 @@ Recommended workflow:
 6. Live GUI viewport only: frame subjects smoothly with `camera_get`, `camera_set_pose`, `camera_list_bookmarks`, `camera_apply_bookmark`, `camera_focus`, `camera_look_at`, `camera_zoom`, `camera_orbit`, `camera_pan`, `camera_preset`, `camera_snap`, `camera_reset` (pass `camera: \"viewport\" | \"scene\"`), and `viewport_set_preview`.
 7. Sandboxed MCP Workspaces (optional): when the user provides an opaque `workspace_id`, pass it via the `X-Tessel-Workspace-Id` HTTP header (making body `workspace_id` optional) or in tool arguments. Valid workspaces redirect `project_save`/`project_export` into the workspace root and unlock `workspace_verify`, `workspace_mkdir`, `workspace_move_file`, `workspace_list_files`, and `workspace_load_to_gui` (GUI tab scoped exclusively to that workspace). Without a `workspace_id`, default `exports/` mode applies and workspace organize/load tools return `WORKSPACE_REQUIRED`.";
 
+/// Runtime host mode for an MCP session (`live_gui` vs `headless`) exposed in `scene_inspect`
+/// and `tessel://scene/summary` (`ER3`, `#11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpSessionMode {
+    #[default]
+    Headless,
+    LiveGui,
+}
+
+impl McpSessionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Headless => "headless",
+            Self::LiveGui => "live_gui",
+        }
+    }
+}
+
 /// Optional dispatch configuration for MCP message handling (preview PNG, mode-scoped toolsets,
 /// workspaces, server-side `tessel_change` sessions, and optional SSE progress channel).
 #[derive(Debug, Default)]
@@ -50,6 +68,7 @@ pub struct McpDispatchOptions<'a> {
     pub is_background_tab: bool,
     pub change_sessions: Option<&'a Mutex<TesselChangeSessionStore>>,
     pub progress_tx: Option<&'a mpsc::SyncSender<McpProgressUpdate>>,
+    pub session_mode: McpSessionMode,
 }
 
 /// Emits a rate-limited `tracing::warn!` on workspace authentication/authorization failures
@@ -135,6 +154,11 @@ pub fn dispatch_mcp_message_with_preview(
             is_background_tab: false,
             change_sessions: None,
             progress_tx: None,
+            session_mode: if preview_png.is_some() {
+                McpSessionMode::LiveGui
+            } else {
+                McpSessionMode::Headless
+            },
         },
     )
 }
@@ -352,6 +376,7 @@ pub fn dispatch_mcp_message_with_renderer(
                     progress_tx: options.progress_tx,
                     grouped_call_ctx: grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
                     viewport_render,
+                    session_mode: options.session_mode,
                 },
             ) {
                 Ok(val) => {
@@ -444,13 +469,22 @@ pub fn dispatch_mcp_message_with_renderer(
         "resources/read" => {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
             match uri {
-                "tessel://scene/summary" => Ok(json!({
-                    "contents": [{
-                        "uri": uri,
-                        "mimeType": "application/json",
-                        "text": scene_summary_json(scene).to_string()
-                    }]
-                })),
+                "tessel://scene/summary" => {
+                    let summary = crate::translator::scene_summary_json_with_options(
+                        scene,
+                        crate::translator::SceneInspectOptions {
+                            session_mode: options.session_mode,
+                            ..Default::default()
+                        },
+                    );
+                    Ok(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": summary.to_string()
+                        }]
+                    }))
+                }
                 "tessel://palette/current" => Ok(json!({
                     "contents": [{
                         "uri": uri,
@@ -1018,6 +1052,7 @@ impl McpServer {
             is_background_tab: false,
             change_sessions: Some(&self.change_sessions),
             progress_tx: None,
+            session_mode: McpSessionMode::Headless,
         };
         let renderer_slot = &mut self.renderer;
         let mut render_hook = |tool_name: &str,

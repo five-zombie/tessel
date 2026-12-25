@@ -4,8 +4,9 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use tessel_core::SceneState;
 use tessel_render::{
-    compose_rgba_grid_2x2, encode_rgba_image, resize_rgba_image, ImageOutputFormat, OrbitCamera,
-    PixelCamera2D, RenderError, ViewportRenderOptions, ViewportRenderer,
+    compose_rgba_grid_2x2, compose_rgba_grid_2x2_labeled, encode_rgba_image, resize_rgba_image,
+    ImageOutputFormat, OrbitCamera, PixelCamera2D, RenderError, ViewportRenderOptions,
+    ViewportRenderer,
 };
 
 use crate::chunk_store::ScreenshotChunkStore;
@@ -876,26 +877,79 @@ where
         });
     }
 
-    let (grid_w, grid_h, grid_rgba) = compose_rgba_grid_2x2(&cells, rw, rh)
-        .map_err(|e| AiError::InvalidArguments(format!("contact sheet compose failed: {e}")))?;
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let (grid_w, grid_h, grid_rgba) = if parsed.draw_labels {
+        compose_rgba_grid_2x2_labeled(&cells, Some(&label_refs), rw, rh)
+    } else {
+        compose_rgba_grid_2x2(&cells, rw, rh)
+    }
+    .map_err(|e| AiError::InvalidArguments(format!("contact sheet compose failed: {e}")))?;
     let encoded = encode_rgba_image(grid_w, grid_h, &grid_rgba, parsed.format, parsed.quality)
         .map_err(|e| AiError::InvalidArguments(format!("contact sheet encode failed: {e}")))?;
-    let summary = json!({
+    let summary = build_screenshot_grid_summary_json(
+        parsed,
+        grid_w,
+        grid_h,
+        rw,
+        rh,
+        effective_draft,
+        any_fallback,
+        &labels,
+    )
+    .to_string();
+    Ok((grid_w, grid_h, encoded, summary))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_screenshot_grid_summary_json(
+    parsed: &super::gpu_args::ScreenshotGridArgs,
+    grid_w: u32,
+    grid_h: u32,
+    cell_w: u32,
+    cell_h: u32,
+    effective_draft: bool,
+    any_fallback: bool,
+    labels: &[String],
+) -> Value {
+    let view_poses: Vec<Value> = parsed
+        .views
+        .iter()
+        .map(|v| {
+            json!({
+                "label": v.label,
+                "target": v.camera.target.to_array(),
+                "distance": v.camera.distance,
+                "yaw_deg": v.camera.yaw.to_degrees(),
+                "pitch_deg": v.camera.pitch.to_degrees(),
+                "fov_deg": v.camera.fov_y_radians.to_degrees(),
+                "orthographic": v.camera.orthographic,
+            })
+        })
+        .collect();
+    let world_aabb = parsed
+        .world_aabb
+        .map(|(mn, mx)| json!({ "min": mn, "max": mx }));
+    let mut summary = json!({
         "ok": true,
         "kind": "viewport_screenshot_grid",
         "width": grid_w,
         "height": grid_h,
-        "cell_width": rw,
-        "cell_height": rh,
+        "cell_width": cell_w,
+        "cell_height": cell_h,
         "format": parsed.format.label(),
         "quality": parsed.quality,
         "draft_mode": effective_draft,
         "fallback_half_res": any_fallback,
+        "draw_labels": parsed.draw_labels,
+        "target": parsed.base_target,
+        "distance": parsed.base_distance,
+        "world_aabb": world_aabb,
         "layout": ["top_left", "top_right", "bottom_left", "bottom_right"],
-        "views": labels
-    })
-    .to_string();
-    Ok((grid_w, grid_h, encoded, summary))
+        "views": labels,
+        "view_poses": view_poses,
+    });
+    crate::translator::sanitize_f32_json_value(&mut summary);
+    summary
 }
 
 /// Batch-renders saved `scene.camera_bookmarks` (`viewport_render_bookmarks`).

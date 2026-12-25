@@ -37,7 +37,8 @@ pub use dynamic_visuals::{
 pub use error::RenderError;
 pub use human_clay::WalkthroughHelperVisual;
 pub use image_encode::{
-    compose_rgba_grid_2x2, encode_rgba_image, resize_rgba_image, ImageOutputFormat,
+    compose_rgba_grid_2x2, compose_rgba_grid_2x2_labeled, encode_rgba_image, resize_rgba_image,
+    ImageOutputFormat,
 };
 pub use overlay_pass::{
     gizmo_world_origin_for_node, CharacterViewportOverlay, PlacementGhost, PolyFaceHandleOverlay,

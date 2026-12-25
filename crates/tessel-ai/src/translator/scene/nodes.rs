@@ -27,6 +27,7 @@ pub(super) fn execute(
         tool_modes,
         active_workspace,
         target_group,
+        session_mode,
     } = ctx;
     let scene = &mut **scene;
     let history = &mut **history;
@@ -34,6 +35,7 @@ pub(super) fn execute(
     let tool_modes: &[ToolMode] = tool_modes;
     let active_workspace = *active_workspace;
     let target_group = *target_group;
+    let session_mode = *session_mode;
     match name {
         "scene_set_mode" => {
             let mode_str = args
@@ -126,10 +128,12 @@ pub(super) fn execute(
                 include_bounds,
                 include_groups,
                 summary_only,
+                session_mode,
             };
             let mut out = if let Some(ws) = active_workspace {
                 json!({
                     "ok": true,
+                    "session_mode": session_mode.as_str(),
                     "export_dir": ".",
                     "workspace_name": ws.name,
                     "scene": scene_summary_json_with_options(scene, opts),
@@ -137,6 +141,7 @@ pub(super) fn execute(
             } else {
                 json!({
                     "ok": true,
+                    "session_mode": session_mode.as_str(),
                     "export_dir": canonical_export_dir_string(allowed_export_dir),
                     "scene": scene_summary_json_with_options(scene, opts),
                 })

@@ -23,6 +23,7 @@ pub(super) struct SceneTranslateCtx<'a> {
     pub tool_modes: &'a [ToolMode],
     pub active_workspace: Option<&'a tessel_io::WorkspaceEntry>,
     pub target_group: Option<&'a GroupPath>,
+    pub session_mode: crate::mcp::McpSessionMode,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -35,6 +36,7 @@ pub(super) fn execute(
     tool_modes: &[ToolMode],
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
     target_group: Option<&GroupPath>,
+    session_mode: crate::mcp::McpSessionMode,
     viewport_render: Option<&mut crate::translator::ViewportRenderFn<'_>>,
 ) -> Result<Value, AiError> {
     let mut ctx = SceneTranslateCtx {
@@ -44,6 +46,7 @@ pub(super) fn execute(
         tool_modes,
         active_workspace,
         target_group,
+        session_mode,
     };
     match name {
         "palette_set_color"

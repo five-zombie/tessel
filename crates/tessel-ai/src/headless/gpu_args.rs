@@ -188,6 +188,10 @@ pub struct ScreenshotGridArgs {
     pub quality: u8,
     pub chunked: bool,
     pub chunk_size_bytes: usize,
+    pub draw_labels: bool,
+    pub base_target: [f32; 3],
+    pub base_distance: f32,
+    pub world_aabb: Option<([f32; 3], [f32; 3])>,
     pub views: Vec<GridViewSpec>,
 }
 
@@ -236,6 +240,9 @@ pub fn parse_screenshot_grid_args(
     let quality = parse_quality(args)?;
     let chunked = parse_opt_bool_default(args, "chunked", false)?;
     let chunk_size_bytes = parse_chunk_size(args)?;
+    let draw_labels = parse_opt_bool_default(args, "draw_labels", false)?;
+    let world_aabb = tessel_core::scene_visible_world_bounds(scene)
+        .map(|(bmin, bmax)| (bmin.to_array(), bmax.to_array()));
     let cell_aspect = cell_width as f32 / cell_height.max(1) as f32;
     let base_cam = auto_frame_base_camera(scene, args, cell_aspect)?;
 
@@ -298,6 +305,10 @@ pub fn parse_screenshot_grid_args(
         quality,
         chunked,
         chunk_size_bytes,
+        draw_labels,
+        base_target: base_cam.target.to_array(),
+        base_distance: base_cam.distance,
+        world_aabb,
         views,
     })
 }

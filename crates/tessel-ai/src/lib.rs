@@ -22,7 +22,8 @@ pub use mcp::{
     check_tool_mode_allowed, dispatch_mcp_message, dispatch_mcp_message_with_options,
     dispatch_mcp_message_with_preview, dispatch_mcp_message_with_renderer,
     extract_body_workspace_id, resolve_workspace, validate_workspace_load_path, LiveMcpRequest,
-    LiveMcpServerHandle, McpDispatchOptions, McpProgressUpdate, McpServer, WORKSPACE_ID_HEADER,
+    LiveMcpServerHandle, McpDispatchOptions, McpProgressUpdate, McpServer, McpSessionMode,
+    WORKSPACE_ID_HEADER,
 };
 pub use observability::{redact_header_value, redact_sensitive_text, LogDecision, LogRateLimiter};
 pub use tools::{

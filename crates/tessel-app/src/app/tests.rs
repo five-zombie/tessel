@@ -1515,6 +1515,7 @@ fn d23_01_stateless_tools_list_and_tools_resource_preserve_active_tab_tier_witho
             is_background_tab: false,
             change_sessions: None,
             progress_tx: None,
+            session_mode: tessel_ai::McpSessionMode::LiveGui,
         },
     )
     .unwrap();
@@ -1550,6 +1551,7 @@ fn d23_01_stateless_tools_list_and_tools_resource_preserve_active_tab_tier_witho
             is_background_tab: false,
             change_sessions: None,
             progress_tx: None,
+            session_mode: tessel_ai::McpSessionMode::LiveGui,
         },
     )
     .unwrap();
