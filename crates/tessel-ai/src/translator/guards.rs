@@ -1137,7 +1137,7 @@ pub(super) fn wrap_node_creation_command(
         })
         .ok_or_else(|| {
             AiError::Core(CoreError::StudioHierarchyViolation(
-                "TesselStudio requires creating objects inside a registered Child Group ('group-scenes/<main>/<child>'); select a Child Group or pass group_path via tessel_change".into(),
+                "TesselStudio requires creating objects inside a registered Child Group ('group-scenes/<main>/<child>'); select a Child Group or pass group_path directly (or via tessel_change)".into(),
             ))
         })?;
     Ok(tessel_core::Command::CreateInStudioChildGroup {

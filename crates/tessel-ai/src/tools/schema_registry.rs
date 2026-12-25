@@ -204,7 +204,12 @@ pub fn allowed_type_files_for_action(group: &str, action: &str) -> Vec<GroupType
             }
         }
         "character_rig" | "character_anim" => {
-            if group == "character_rig" && action == "create_bone_grid" {
+            if group == "character_rig" && action == "simulate_rope_whip" {
+                GroupTypeFile::ALL
+                    .into_iter()
+                    .filter(|tf| tf.is_poly())
+                    .collect()
+            } else if group == "character_rig" && action == "create_bone_grid" {
                 GroupTypeFile::ALL
                     .into_iter()
                     .filter(|tf| tf.allows_cloth_bone_grid())
@@ -398,10 +403,7 @@ fn apply_action_tier_constraints(
     if !tier.is_poly() {
         return;
     }
-    if !matches!(
-        group,
-        "mesh_create" | "mesh_edit" | "mesh_material" | "voxel"
-    ) {
+    if !matches!(group, "mesh_create" | "mesh_edit" | "mesh_material") {
         return;
     }
     let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
@@ -511,7 +513,11 @@ pub fn describe_action(
         .cloned()
         .unwrap_or_else(|| json!([]));
 
-    let domain = action_domain(rec.group, rec.action);
+    let domain = if group == "mesh_create" && rec.legacy_name == "mesh_simulate_rope_whip" {
+        "poly"
+    } else {
+        action_domain(rec.group, rec.action)
+    };
     let allowed_tfs = allowed_type_files_for_action(rec.group, rec.action);
     let allowed_type_files: Vec<&'static str> = allowed_tfs.iter().map(|t| t.as_str()).collect();
     let tier_limits = tier_limits_summary_for_action(rec.group, rec.action, &allowed_tfs, tier);
@@ -528,6 +534,16 @@ pub fn describe_action(
         "required": required,
         "parameters": parameters
     });
+    if group == "voxel" && action == "sdf_cutout" {
+        out["deprecated_alias"] = json!(true);
+        out["canonical_router"] = json!("mesh_edit(action=\"sdf_cutout\")");
+        out["also_accepted_on"] = json!("mesh_create(action=\"sdf_cutout\")");
+    }
+    if rec.legacy_name == "mesh_simulate_rope_whip" {
+        out["routing_note"] = json!(
+            "Generates a PolyMesh swept tube (poly tiers only). Use mesh_create(action=\"simulate_rope_whip\") for static ropes (bake_to_rig=false, default) or character_rig(action=\"simulate_rope_whip\", bake_to_rig=true) to also bake bones and an animation clip into CharacterRig."
+        );
+    }
     if let Some(inner_key) = rec.inner_action_key {
         out["inner_action_key"] = json!(inner_key);
     }

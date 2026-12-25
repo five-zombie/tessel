@@ -177,6 +177,50 @@ fn enrich_node_name_schemas(tools: &mut [Value]) {
     }
 }
 
+/// Returns `true` when legacy tool `name` supports an optional direct `group_path` argument
+/// to target a registered `.tesselstudio` Child Group without requiring `tessel_change` (`DT2`, `#21`).
+pub fn supports_direct_group_path_arg(name: &str) -> bool {
+    matches!(
+        name,
+        "pixel_create_canvas"
+            | "voxel_create_volume"
+            | "voxel_import"
+            | "mesh_import"
+            | "mesh_sdf_cutout"
+            | "mesh_simulate_rope_whip"
+            | "scene_add_light"
+            | "scene_apply_three_point_lighting"
+            | "scene_add_decal"
+    ) || name.starts_with("mesh_create_")
+}
+
+/// Enriches direct creation tool schemas with optional `group_path` for `.tesselstudio` Child Group
+/// targeting (`DT2`, `#21`).
+fn enrich_direct_creation_group_path_schemas(tools: &mut [Value]) {
+    for tool in tools {
+        let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if !supports_direct_group_path_arg(&name) {
+            continue;
+        }
+        let Some(props) = tool
+            .get_mut("inputSchema")
+            .and_then(Value::as_object_mut)
+            .and_then(|s| s.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        props.entry("group_path".to_string()).or_insert_with(|| {
+            serde_json::json!({
+                "type": "string",
+                "description": "Optional registered studio Child Group path ('group-scenes/<main>/<child>') in .tesselstudio workspaces (defaults to parent_node's or selected node's Child Group)"
+            })
+        });
+    }
+}
+
 /// Enriches every MCP tool schema with the optional `workspace_id` argument so strict JSON-Schema
 /// MCP clients can target an authorized workspace via body/arguments (required in stdio mode)
 /// in addition to the `X-Tessel-Workspace-Id` HTTP header (`API-01`).
@@ -347,6 +391,7 @@ pub fn legacy_tool_definitions() -> Vec<Value> {
     tools.extend(character::character_tools());
     tools.extend(project::project_tools());
     enrich_node_name_schemas(&mut tools);
+    enrich_direct_creation_group_path_schemas(&mut tools);
     enrich_workspace_id_schemas(&mut tools);
     enrich_tool_annotations(&mut tools);
     tools
@@ -358,6 +403,7 @@ pub fn legacy_tool_definitions() -> Vec<Value> {
 pub fn tool_definitions() -> Vec<Value> {
     let mut tools = grouped::grouped_tool_definitions();
     enrich_node_name_schemas(&mut tools);
+    enrich_direct_creation_group_path_schemas(&mut tools);
     enrich_workspace_id_schemas(&mut tools);
     enrich_tool_annotations(&mut tools);
     tools
@@ -384,8 +430,9 @@ pub fn tool_definitions_for_modes(modes: &[ToolMode]) -> Vec<Value> {
 ///   `smooth_subdivide`, and morph actions on `low-poly`) and `create_bone_grid` from `character_rig`.
 /// - Keeps `sdf_cutout` available on `mesh_edit` across all poly tiers (subject to each tier's
 ///   `max_triangles` ceiling).
-/// - Annotates `mesh_create`, `mesh_edit`, `mesh_material`, and `voxel` descriptions with active
-///   tier caps. Per-parameter constraints (`max_triangles`, `bridge.mode`, `smooth_subdivide`
+/// - Annotates `mesh_create`, `mesh_edit`, `mesh_material`, and `character_rig` descriptions with
+///   active poly tier caps (never pollutes `voxel` or `pixel` domain tools, `DT2`, `#21`).
+///   Per-parameter constraints (`max_triangles`, `bridge.mode`, `smooth_subdivide`
 ///   `iterations`/`levels`) are applied on Layer-2 schemas in [`schema_registry::describe_action`].
 pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
     if !tier.is_poly() {
@@ -404,7 +451,7 @@ pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
         };
         if !matches!(
             name.as_str(),
-            "mesh_create" | "mesh_edit" | "mesh_material" | "voxel" | "character_rig"
+            "mesh_create" | "mesh_edit" | "mesh_material" | "character_rig"
         ) {
             continue;
         }
@@ -434,9 +481,6 @@ pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
                         " [Active tier: {tier_label} | max_triangles_per_mesh: {max_tris} | crisp flat/faceted shading recommended]"
                     )
                 }
-            }
-            "voxel" => {
-                format!(" [Active tier: {tier_label} | max_triangles_per_mesh: {max_tris}]")
             }
             "character_rig" => {
                 if allow_cloth_bone_grid {
@@ -6385,5 +6429,233 @@ mod tests {
         assert_eq!(desc_voxel["domain"], json!("voxel"));
         assert_eq!(desc_voxel["allowed_type_files"], json!(["voxel"]));
         assert!(desc_voxel["tier_limits"]["voxel"]["max_voxel_coord_abs"].is_number());
+    }
+
+    #[test]
+    fn dt2_clean_banners_router_ownership_rope_routing_and_direct_group_path() {
+        use tessel_core::{GroupPath, GroupTypeFile};
+
+        // 1. Voxel and Pixel tool descriptions NEVER contain poly tier banners across all 4 poly tiers.
+        for tier in [
+            GroupTypeFile::LowPoly,
+            GroupTypeFile::LowMidPoly,
+            GroupTypeFile::MidPoly,
+            GroupTypeFile::MidHighPoly,
+        ] {
+            let tools = super::tool_definitions_for_modes_and_tier(&[], Some(tier));
+            for domain_tool in ["voxel", "pixel"] {
+                let def = tools
+                    .iter()
+                    .find(|t| t["name"] == domain_tool)
+                    .unwrap_or_else(|| panic!("missing tool '{domain_tool}'"));
+                let desc = def["description"].as_str().unwrap_or("");
+                assert!(
+                    !desc.contains("Active tier:") && !desc.contains("max_triangles_per_mesh"),
+                    "tool '{domain_tool}' must not carry poly tier banner on {:?}, got: {desc}",
+                    tier
+                );
+            }
+            let mc_desc = tools.iter().find(|t| t["name"] == "mesh_create").unwrap()["description"]
+                .as_str()
+                .unwrap();
+            assert!(mc_desc.contains(&format!("Active tier: {}", tier.as_str())));
+        }
+
+        // 2. Deprecated alias metadata on voxel(sdf_cutout) and clean poly routing on simulate_rope_whip.
+        let vx_sdf_desc =
+            super::schema_registry::describe_action("voxel", "sdf_cutout", None).unwrap();
+        assert_eq!(vx_sdf_desc["deprecated_alias"], json!(true));
+        assert_eq!(
+            vx_sdf_desc["canonical_router"],
+            json!("mesh_edit(action=\"sdf_cutout\")")
+        );
+        assert_eq!(vx_sdf_desc["domain"], json!("poly"));
+
+        let mc_rope_desc =
+            super::schema_registry::describe_action("mesh_create", "simulate_rope_whip", None)
+                .unwrap();
+        assert_eq!(mc_rope_desc["domain"], json!("poly"));
+        assert_eq!(
+            mc_rope_desc["allowed_type_files"],
+            json!(["low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"])
+        );
+        assert!(mc_rope_desc["routing_note"].as_str().is_some());
+
+        // 3. Direct `group_path` on pixel, voxel, mesh_create, simulate_rope_whip(bake_to_rig=false),
+        //    and scene_lighting(add_light) inside a mixed `.tesselstudio` scene.
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_dt2_direct_group_path");
+
+        execute_tool_call(
+            "project",
+            &json!({ "action": "new", "workspace_kind": "tesselstudio" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("new tesselstudio");
+
+        for (child_name, tf) in [
+            ("sprites", "pixel"),
+            ("voxels", "voxel"),
+            ("props", "mid-poly"),
+        ] {
+            execute_tool_call(
+                "scene_node",
+                &json!({
+                    "action": "create_studio_group",
+                    "main_group_name": "world",
+                    "child_group_name": child_name,
+                    "type_file": tf
+                }),
+                &mut scene,
+                &mut history,
+                &export_dir,
+            )
+            .unwrap_or_else(|e| panic!("create studio group world/{child_name}: {e}"));
+        }
+
+        // Clear selection so direct creation MUST rely purely on explicit `group_path`.
+        scene.selected_node = None;
+
+        let px_res = execute_tool_call(
+            "pixel",
+            &json!({
+                "action": "create_canvas",
+                "name": "DirectSprite",
+                "width": 16,
+                "height": 16,
+                "group_path": "group-scenes/world/sprites"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("pixel create_canvas with direct group_path");
+        assert_eq!(px_res["group_path"], json!("group-scenes/world/sprites"));
+        let px_id = tessel_core::NodeId(px_res["node_id"].as_u64().unwrap());
+        assert_eq!(
+            scene.group_path_for_node(px_id),
+            Some(&GroupPath::new("group-scenes/world/sprites").unwrap())
+        );
+
+        let vx_res = execute_tool_call(
+            "voxel",
+            &json!({
+                "action": "create_volume",
+                "name": "DirectVoxel",
+                "group_path": "group-scenes/world/voxels"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("voxel create_volume with direct group_path");
+        assert_eq!(vx_res["group_path"], json!("group-scenes/world/voxels"));
+        let vx_id = tessel_core::NodeId(vx_res["node_id"].as_u64().unwrap());
+        assert_eq!(
+            scene.group_path_for_node(vx_id),
+            Some(&GroupPath::new("group-scenes/world/voxels").unwrap())
+        );
+
+        let mc_res = execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "primitive",
+                "kind": "cube",
+                "name": "DirectCrate",
+                "group_path": "group-scenes/world/props"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_create primitive with direct group_path");
+        assert_eq!(mc_res["group_path"], json!("group-scenes/world/props"));
+        let mc_id = tessel_core::NodeId(mc_res["node_id"].as_u64().unwrap());
+        assert_eq!(
+            scene.group_path_for_node(mc_id),
+            Some(&GroupPath::new("group-scenes/world/props").unwrap())
+        );
+
+        // Static rope via mesh_create(simulate_rope_whip, bake_to_rig=false) works with direct group_path and leaves rig None.
+        let rope_res = execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "simulate_rope_whip",
+                "name": "DirectStaticRope",
+                "particle_count": 8,
+                "steps": 4,
+                "bake_to_rig": false,
+                "group_path": "group-scenes/world/props"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_create simulate_rope_whip static with direct group_path");
+        assert_eq!(rope_res["group_path"], json!("group-scenes/world/props"));
+        assert_eq!(rope_res["baked_bone_count"], json!(0));
+        assert!(scene.character_rig.is_none());
+
+        // Direct `group_path` on scene_lighting(add_light).
+        let light_res = execute_tool_call(
+            "scene_lighting",
+            &json!({
+                "action": "add_light",
+                "kind": "point",
+                "name": "DirectLamp",
+                "group_path": "group-scenes/world/props"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_lighting add_light with direct group_path");
+        assert_eq!(light_res["group_path"], json!("group-scenes/world/props"));
+        let light_id = tessel_core::NodeId(light_res["node_id"].as_u64().unwrap());
+        assert_eq!(
+            scene.group_path_for_node(light_id),
+            Some(&GroupPath::new("group-scenes/world/props").unwrap())
+        );
+
+        // Type mismatch & MainGroup violation must be rejected cleanly.
+        assert!(execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "primitive",
+                "kind": "cube",
+                "group_path": "group-scenes/world/voxels"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert!(execute_tool_call(
+            "scene_lighting",
+            &json!({
+                "action": "add_light",
+                "kind": "point",
+                "group_path": "group-scenes/world/sprites"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert!(execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "primitive",
+                "kind": "cube",
+                "group_path": "group-scenes/world"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
     }
 }

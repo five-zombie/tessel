@@ -227,11 +227,48 @@ pub(crate) fn execute_tool_call_with_runtime(
     let resolved_buf = maybe_resolve_node_name_arg(name, args, scene)?;
     let args = resolved_buf.as_ref().unwrap_or(args);
 
+    // DT2 (#21): Resolve optional direct `group_path` on creation tools (`pixel`, `voxel`,
+    // `mesh_create`, `scene_lighting(add_light)` / `add_decal`) in `.tesselstudio` workspaces.
+    let direct_group_path_buf: Option<GroupPath> =
+        if crate::tools::supports_direct_group_path_arg(name) {
+            match args.get("group_path") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(AiError::InvalidArguments(
+                            "'group_path' must be a non-empty GroupPath string".into(),
+                        ));
+                    }
+                    let parsed = GroupPath::new(trimmed)?;
+                    if let Some(ext) = explicit_group_path {
+                        if ext != &parsed {
+                            return Err(AiError::InvalidArguments(format!(
+                                "conflicting 'group_path': '{}' vs '{}'",
+                                ext.as_str(),
+                                parsed.as_str()
+                            )));
+                        }
+                    }
+                    Some(parsed)
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'group_path' must be a string".into(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+    let effective_explicit_group_path = explicit_group_path.or(direct_group_path_buf.as_ref());
+
     // Centralized Studio Invariant Gate pre-checks (TS1): View Renderer lock, locked nodes/groups,
     // and group `type_file` contracts.
     guards::enforce_view_renderer_guard(name, args, scene)?;
-    guards::enforce_locked_guard(name, args, scene, explicit_group_path)?;
-    let target_group = guards::enforce_type_file_guard(name, args, scene, explicit_group_path)?;
+    guards::enforce_locked_guard(name, args, scene, effective_explicit_group_path)?;
+    let target_group =
+        guards::enforce_type_file_guard(name, args, scene, effective_explicit_group_path)?;
 
     let should_sync_refs = !scene.render_refs.is_empty()
         && !guards::is_allowed_in_view_renderer(name, args)
@@ -451,7 +488,19 @@ pub(crate) fn execute_tool_call_with_runtime(
 
     let mut synced_groups = Vec::new();
     let result = match result {
-        Ok(val) => {
+        Ok(mut val) => {
+            if let (Some(gp), Some(obj)) = (
+                direct_group_path_buf.as_ref().or_else(|| {
+                    (scene.is_studio_workspace()
+                        && crate::tools::supports_direct_group_path_arg(name))
+                    .then_some(())
+                    .and(target_group.as_ref())
+                }),
+                val.as_object_mut(),
+            ) {
+                obj.entry("group_path".to_string())
+                    .or_insert_with(|| json!(gp.as_str()));
+            }
             if should_sync_refs {
                 synced_groups = guards::sync_render_refs_after_tool(
                     name,

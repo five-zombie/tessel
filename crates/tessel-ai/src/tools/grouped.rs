@@ -195,7 +195,7 @@ pub fn grouped_tool_definitions() -> Vec<Value> {
         ),
         thin_grouped_tool(
             "mesh_create",
-            "3D mesh generators & import (primitive, terrain, lathe, extruded_polygon, loft, raw, curve_tube, sweep, ribbon, billboard, surface_deform, surface_relief, blade, math_curve, blondel_stairs, import; also accepts sdf_cutout).",
+            "3D mesh generators & import (primitive, terrain, lathe, extruded_polygon, loft, raw, curve_tube, sweep, ribbon, billboard, surface_deform, surface_relief, blade, math_curve, blondel_stairs, import; also accepts sdf_cutout and simulate_rope_whip for static bake_to_rig=false ropes).",
             "Mesh creation operation (or 'describe').",
             true,
         ),
