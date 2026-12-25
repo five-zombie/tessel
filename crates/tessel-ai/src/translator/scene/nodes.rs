@@ -1244,6 +1244,52 @@ pub(super) fn execute(
                 "effectively_locked": scene.is_group_effectively_locked(&group_path)
             }))
         }
+        "scene_set_group_load_state" => {
+            let raw_gp = parse_opt_str(args, "group_path")?
+                .ok_or_else(|| AiError::InvalidArguments("missing string 'group_path'".into()))?;
+            let group_path = tessel_core::GroupPath::new(raw_gp.trim())?;
+            let raw_state = parse_opt_str(args, "load_state")?
+                .ok_or_else(|| AiError::InvalidArguments("missing string 'load_state'".into()))?;
+            let load_state = tessel_core::GroupLoadState::parse(raw_state)?;
+            let evict_payloads = parse_opt_bool(args, "evict_payloads")?;
+            let bundle_path = parse_opt_str(args, "bundle_path")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            history.execute(
+                scene,
+                Command::SetGroupLoadState {
+                    group_path: group_path.clone(),
+                    load_state,
+                },
+            )?;
+
+            let mut evicted_payloads = 0usize;
+            let mut streamed_payloads = 0usize;
+            if !load_state.is_loaded() && evict_payloads {
+                evicted_payloads = scene.evict_unloaded_group_payloads(&group_path);
+            } else if load_state.is_loaded() {
+                if let Some(bp) = bundle_path {
+                    let resolved = tessel_io::resolve_sandbox_file_path(
+                        allowed_export_dir,
+                        bp,
+                        active_workspace.is_some(),
+                    )?;
+                    streamed_payloads =
+                        tessel_io::stream_reload_studio_group(&resolved, scene, &group_path)?;
+                }
+            }
+
+            Ok(json!({
+                "ok": true,
+                "group_path": group_path.as_str(),
+                "load_state": load_state.as_str(),
+                "effective_load_state": scene.effective_group_load_state(&group_path).as_str(),
+                "evicted_payloads": evicted_payloads,
+                "streamed_payloads": streamed_payloads,
+                "has_evicted_payloads": scene.group_has_evicted_payloads(&group_path),
+            }))
+        }
         other => Err(AiError::UnknownTool(other.to_string())),
     }
 }

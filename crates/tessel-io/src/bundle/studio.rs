@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 use tessel_core::{
-    AnimationClip, GroupPath, GroupTypeFile, NodeId, NodeKind, SceneState, STUDIO_GROUPS_PREFIX,
+    AnimationClip, GroupLoadState, GroupPath, GroupTypeFile, NodeId, NodeKind, SceneNode,
+    SceneState, STUDIO_GROUPS_PREFIX,
 };
 
 use crate::error::IoError;
@@ -118,6 +119,47 @@ fn resolve_rig_owner_group(
         });
     }
     Ok(Some(owner))
+}
+
+fn build_group_node_stubs(
+    scene: &SceneState,
+    group_nodes: &BTreeSet<NodeId>,
+) -> BTreeMap<NodeId, SceneNode> {
+    let mut stubs = BTreeMap::new();
+    for &nid in group_nodes {
+        if let Some(node) = scene.nodes.get(&nid) {
+            stubs.insert(nid, node.clone());
+        }
+    }
+    stubs
+}
+
+fn can_preserve_evicted_group_on_disk(
+    scene: &SceneState,
+    gp: &GroupPath,
+    group_dir: &Path,
+    type_file: GroupTypeFile,
+    group_nodes: &BTreeSet<NodeId>,
+    prev: &StudioGroupRefRecord,
+) -> bool {
+    if scene.effective_group_load_state(gp).is_loaded() || !scene.group_has_evicted_payloads(gp) {
+        return false;
+    }
+    if prev.render_ref.type_file != type_file
+        || prev.items.len() != group_nodes.len()
+        || !group_nodes.iter().all(|id| prev.items.contains_key(id))
+    {
+        return false;
+    }
+    for rec in prev.items.values() {
+        let Ok(p) = validate_single_entry_file(group_dir, &rec.file_name, false) else {
+            return false;
+        };
+        if !is_regular_non_symlink_file(&p) {
+            return false;
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,6 +413,43 @@ pub fn save_studio_bundle(
         let type_file_hash = fnv1a_64(&type_file_bytes);
 
         let prev_group = prev_ref.as_ref().and_then(|r| r.groups.get(gp));
+        let group_node_stubs = build_group_node_stubs(scene, &group_nodes);
+
+        // TS6: Preserve untouched on-disk item files for evicted ProxyBbox/Unloaded groups so
+        // incremental saves of other Loaded groups never overwrite evicted payloads with empty data.
+        if let Some(pg) = prev_group {
+            if can_preserve_evicted_group_on_disk(
+                scene,
+                gp,
+                &group_dir,
+                entry.type_file,
+                &group_nodes,
+                pg,
+            ) {
+                report.skipped_groups += 1;
+                report.skipped_items += pg.items.len();
+                report.skipped_animations += pg.animations.len();
+                let mut carried_ref = entry.clone();
+                carried_ref.dirty = false;
+                new_groups.insert(
+                    gp.clone(),
+                    StudioGroupRefRecord {
+                        render_ref: carried_ref,
+                        type_file_hash: pg.type_file_hash,
+                        items: pg.items.clone(),
+                        node_stubs: if group_node_stubs.is_empty() {
+                            pg.node_stubs.clone()
+                        } else {
+                            group_node_stubs
+                        },
+                        rig_hash: pg.rig_hash,
+                        rig_id: pg.rig_id.clone(),
+                        animations: pg.animations.clone(),
+                    },
+                );
+                continue;
+            }
+        }
 
         // O(1) clean-group fast path when caller maintains `RenderRefEntry::dirty`.
         if options.trust_dirty_flags && !entry.dirty {
@@ -396,6 +475,7 @@ pub fn save_studio_bundle(
                             render_ref: carried_ref,
                             type_file_hash,
                             items: pg.items.clone(),
+                            node_stubs: group_node_stubs,
                             rig_hash: pg.rig_hash,
                             rig_id: pg.rig_id.clone(),
                             animations: pg.animations.clone(),
@@ -614,6 +694,7 @@ pub fn save_studio_bundle(
                 render_ref: clean_ref,
                 type_file_hash,
                 items: new_items,
+                node_stubs: group_node_stubs,
                 rig_hash: new_rig_hash,
                 rig_id: new_rig_id,
                 animations: new_animations,
@@ -786,6 +867,38 @@ pub fn save_studio_bundle_and_mark_clean(
 /// Loads a modular `.tesselstudio` directory bundle into a single in-memory `SceneState` using
 /// parallel multi-threaded Zstd + MessagePack decoding across all groups and items.
 pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
+    load_studio_bundle_inner(bundle_dir, false)
+}
+
+/// Streaming loader for large `.tesselstudio` assemblies (`TS6`, Issue #23).
+///
+/// Groups whose effective [`GroupLoadState`] is `Loaded` decode their full geometry, voxel, pixel,
+/// and rig payloads into RAM; groups in `ProxyBbox` or `Unloaded` retain their `RenderRefEntry`
+/// (`world_aabb`, `load_state`, `locked`, `member_node_ids`) and lightweight `SceneNode` stubs
+/// without reading or allocating heavy geometry buffers in RAM.
+pub fn load_studio_bundle_streaming(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
+    load_studio_bundle_inner(bundle_dir, true)
+}
+
+fn effective_ref_load_state(ref_file: &StudioRefFile, gp: &GroupPath) -> GroupLoadState {
+    let own = ref_file
+        .groups
+        .get(gp)
+        .map(|g| g.render_ref.load_state)
+        .unwrap_or_default();
+    let parent_state = gp
+        .studio_main_group()
+        .filter(|main_gp| main_gp != gp)
+        .and_then(|main_gp| ref_file.groups.get(&main_gp))
+        .map(|g| g.render_ref.load_state)
+        .unwrap_or_default();
+    GroupLoadState::combine_effective(parent_state, own)
+}
+
+fn load_studio_bundle_inner(
+    bundle_dir: &Path,
+    stream_by_load_state: bool,
+) -> Result<LoadedBundle, IoError> {
     let root_meta = fs::symlink_metadata(bundle_dir)?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return Err(IoError::InvalidBundleLayout(
@@ -832,6 +945,7 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
         type_file: GroupTypeFile,
         node_id: NodeId,
         file_path: PathBuf,
+        metadata_only: bool,
     }
     struct RigDecodeTask {
         group_path: GroupPath,
@@ -840,6 +954,7 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
         anim_paths: Vec<PathBuf>,
     }
     let mut item_tasks: Vec<ItemDecodeTask> = Vec::new();
+    let mut stub_nodes_to_insert: Vec<(GroupPath, GroupTypeFile, SceneNode)> = Vec::new();
     let mut seen_node_ids: BTreeSet<NodeId> = BTreeSet::new();
     let mut rig_tasks: Vec<RigDecodeTask> = Vec::new();
     let mut seen_legacy_rig = false;
@@ -890,6 +1005,9 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
             )));
         }
 
+        let skip_heavy_payload =
+            stream_by_load_state && !effective_ref_load_state(&ref_file, gp).is_loaded();
+
         for (&nid, rec) in &grecord.items {
             if !seen_node_ids.insert(nid) {
                 return Err(IoError::InvalidBundleLayout(format!(
@@ -898,11 +1016,26 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
                 )));
             }
             let file_path = validate_single_entry_file(&group_dir, &rec.file_name, false)?;
+            if skip_heavy_payload {
+                if let Some(stub) = grecord.node_stubs.get(&nid) {
+                    if stub.id != nid {
+                        return Err(IoError::InvalidBundleLayout(format!(
+                            "node_stubs entry {} has mismatched id {} in '{}'",
+                            nid.0,
+                            stub.id.0,
+                            gp.as_str()
+                        )));
+                    }
+                    stub_nodes_to_insert.push((gp.clone(), on_disk_tf, stub.clone()));
+                    continue;
+                }
+            }
             item_tasks.push(ItemDecodeTask {
                 group_path: gp.clone(),
                 type_file: on_disk_tf,
                 node_id: nid,
                 file_path,
+                metadata_only: skip_heavy_payload,
             });
         }
 
@@ -930,38 +1063,49 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
             } else {
                 seen_legacy_rig = true;
             }
-            let anim_dir = group_dir.join("animations");
-            let anim_paths: Vec<PathBuf> = grecord
-                .animations
-                .iter()
-                .map(|a| validate_single_entry_file(&anim_dir, &a.file_name, true))
-                .collect::<Result<Vec<_>, _>>()?;
-            rig_tasks.push(RigDecodeTask {
-                group_path: gp.clone(),
-                rig_id: grecord.rig_id.clone(),
-                rig_path: group_dir.join("rig"),
-                anim_paths,
-            });
+            if !skip_heavy_payload {
+                let anim_dir = group_dir.join("animations");
+                let anim_paths: Vec<PathBuf> = grecord
+                    .animations
+                    .iter()
+                    .map(|a| validate_single_entry_file(&anim_dir, &a.file_name, true))
+                    .collect::<Result<Vec<_>, _>>()?;
+                rig_tasks.push(RigDecodeTask {
+                    group_path: gp.clone(),
+                    rig_id: grecord.rig_id.clone(),
+                    rig_path: group_dir.join("rig"),
+                    anim_paths,
+                });
+            }
         }
     }
 
-    // Parallel decode all items across all groups.
-    let decoded_items: Vec<(GroupPath, GroupTypeFile, NodeId, BundleItemPayload)> = item_tasks
-        .par_iter()
-        .map(|task| -> Result<_, IoError> {
-            let compressed = read_regular_file_bounded(&task.file_path, MAX_COMPRESSED_FILE_BYTES)?;
-            let payload: BundleItemPayload =
-                decode_msgpack_zstd_with_budgets(&compressed, MAX_ITEM_BYTES)?;
-            Ok((
-                task.group_path.clone(),
-                task.type_file,
-                task.node_id,
-                payload,
-            ))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    // Parallel decode all scheduled items across groups.
+    let decoded_items: Vec<(GroupPath, GroupTypeFile, NodeId, bool, BundleItemPayload)> =
+        item_tasks
+            .par_iter()
+            .map(|task| -> Result<_, IoError> {
+                let compressed =
+                    read_regular_file_bounded(&task.file_path, MAX_COMPRESSED_FILE_BYTES)?;
+                let mut payload: BundleItemPayload =
+                    decode_msgpack_zstd_with_budgets(&compressed, MAX_ITEM_BYTES)?;
+                if task.metadata_only {
+                    payload.pixel_canvas = None;
+                    payload.voxel_volume = None;
+                    payload.voxel_flipbook = None;
+                    payload.lowpoly_mesh = None;
+                }
+                Ok((
+                    task.group_path.clone(),
+                    task.type_file,
+                    task.node_id,
+                    task.metadata_only,
+                    payload,
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
-    // Decode all rigs (scoped + optional legacy global) & parallel-decode their animation clips.
+    // Decode all scheduled rigs (scoped + optional legacy global) & parallel-decode their animation clips.
     let mut decoded_legacy_rig = None;
     let mut decoded_scoped_rigs: BTreeMap<String, tessel_core::ScopedRig> = BTreeMap::new();
     for RigDecodeTask {
@@ -991,7 +1135,7 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
         }
     }
 
-    // Deterministically assemble the full in-memory `SceneState`.
+    // Deterministically assemble the in-memory `SceneState`.
     let mut scene = SceneState::new();
     config.settings.apply_to_scene(&mut scene);
     scene.selected_node = ref_file.selected_node;
@@ -1007,7 +1151,21 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
         scene.render_refs.insert(gp.clone(), clean_entry);
     }
 
-    for (gp, tf, expected_id, payload) in decoded_items {
+    for (gp, tf, stub) in stub_nodes_to_insert {
+        if !tf.allows_node_kind(stub.kind) {
+            return Err(IoError::GroupTypeViolation {
+                group_path: gp.to_string(),
+                type_file: tf.to_string(),
+                detail: format!(
+                    "stub node {} ('{}') kind {:?} violates group type_file",
+                    stub.id.0, stub.name, stub.kind
+                ),
+            });
+        }
+        scene.nodes.insert(stub.id, stub);
+    }
+
+    for (gp, tf, expected_id, _metadata_only, payload) in decoded_items {
         if payload.node.id != expected_id {
             return Err(IoError::InvalidBundleLayout(format!(
                 "item payload node id {} does not match studio/ref index {} in '{}'",
@@ -1058,4 +1216,162 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
         thumbnail_png,
         commit_seq: ref_file.commit_seq,
     })
+}
+
+/// Streams full on-disk geometry, voxel, pixel, and rig payloads for `group_path` (and its
+/// direct `ChildGroup`s when `group_path` is a `MainGroup`) back into an already-loaded
+/// `SceneState` when transitioning back to [`GroupLoadState::Loaded`] (`TS6`).
+pub fn stream_reload_studio_group(
+    bundle_dir: &Path,
+    scene: &mut SceneState,
+    group_path: &GroupPath,
+) -> Result<usize, IoError> {
+    let root_meta = fs::symlink_metadata(bundle_dir)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(IoError::InvalidBundleLayout(
+            "expected a modular .tesselstudio bundle directory".into(),
+        ));
+    }
+    let studio_dir = bundle_dir.join("studio");
+    let ref_bytes = read_regular_file_bounded(&studio_dir.join("ref"), MAX_COMPRESSED_FILE_BYTES)?;
+    let ref_file: StudioRefFile = decode_msgpack_zstd(&ref_bytes, MAX_META_BYTES)?;
+    if ref_file.format != STUDIO_FORMAT_ID || ref_file.schema_version != BUNDLE_SCHEMA_VERSION {
+        return Err(IoError::InvalidFormat(
+            "unsupported studio/ref format or schema version".into(),
+        ));
+    }
+
+    let target_groups: Vec<GroupPath> = ref_file
+        .groups
+        .keys()
+        .filter(|gp| {
+            *gp == group_path
+                || (group_path.is_studio_main_group()
+                    && gp.studio_main_group().as_ref() == Some(group_path))
+        })
+        .cloned()
+        .collect();
+    if target_groups.is_empty() {
+        return Err(IoError::InvalidBundleLayout(format!(
+            "group '{}' not found in studio/ref",
+            group_path.as_str()
+        )));
+    }
+
+    struct StreamTask {
+        group_path: GroupPath,
+        type_file: GroupTypeFile,
+        node_id: NodeId,
+        file_path: PathBuf,
+    }
+    let mut item_tasks: Vec<StreamTask> = Vec::new();
+    let mut rig_tasks: Vec<(GroupPath, Option<String>, PathBuf, Vec<PathBuf>)> = Vec::new();
+
+    for gp in &target_groups {
+        let Some(grecord) = ref_file.groups.get(gp) else {
+            continue;
+        };
+        let group_dir = group_dir_path(bundle_dir, gp);
+        let gmeta = fs::symlink_metadata(&group_dir)?;
+        if gmeta.file_type().is_symlink() || !gmeta.is_dir() {
+            return Err(IoError::InvalidBundleLayout(format!(
+                "missing group directory '{}'",
+                gp.as_str()
+            )));
+        }
+        for (&nid, rec) in &grecord.items {
+            let file_path = validate_single_entry_file(&group_dir, &rec.file_name, false)?;
+            item_tasks.push(StreamTask {
+                group_path: gp.clone(),
+                type_file: grecord.render_ref.type_file,
+                node_id: nid,
+                file_path,
+            });
+        }
+        if grecord.rig_hash.is_some() {
+            let anim_dir = group_dir.join("animations");
+            let anim_paths: Vec<PathBuf> = grecord
+                .animations
+                .iter()
+                .map(|a| validate_single_entry_file(&anim_dir, &a.file_name, true))
+                .collect::<Result<Vec<_>, _>>()?;
+            rig_tasks.push((
+                gp.clone(),
+                grecord.rig_id.clone(),
+                group_dir.join("rig"),
+                anim_paths,
+            ));
+        }
+    }
+
+    let decoded_items: Vec<(GroupPath, GroupTypeFile, NodeId, BundleItemPayload)> = item_tasks
+        .par_iter()
+        .map(|task| -> Result<_, IoError> {
+            let compressed = read_regular_file_bounded(&task.file_path, MAX_COMPRESSED_FILE_BYTES)?;
+            let payload: BundleItemPayload =
+                decode_msgpack_zstd_with_budgets(&compressed, MAX_ITEM_BYTES)?;
+            Ok((
+                task.group_path.clone(),
+                task.type_file,
+                task.node_id,
+                payload,
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut restored_count = 0usize;
+    for (gp, tf, expected_id, payload) in decoded_items {
+        if payload.node.id != expected_id {
+            return Err(IoError::InvalidBundleLayout(format!(
+                "streamed item node id {} does not match studio/ref index {} in '{}'",
+                payload.node.id.0,
+                expected_id.0,
+                gp.as_str()
+            )));
+        }
+        if !tf.allows_node_kind(payload.node.kind) {
+            return Err(IoError::GroupTypeViolation {
+                group_path: gp.to_string(),
+                type_file: tf.to_string(),
+                detail: format!(
+                    "streamed node {} ('{}') kind {:?} violates group type_file",
+                    payload.node.id.0, payload.node.name, payload.node.kind
+                ),
+            });
+        }
+        let has_payload = payload.lowpoly_mesh.is_some()
+            || payload.voxel_volume.is_some()
+            || payload.pixel_canvas.is_some();
+        payload.insert_into_scene(scene);
+        if has_payload {
+            restored_count += 1;
+        }
+    }
+
+    for (gp, rig_id_opt, rig_path, anim_paths) in rig_tasks {
+        let rig_bytes = read_regular_file_bounded(&rig_path, MAX_COMPRESSED_FILE_BYTES)?;
+        let skel: RigSkeletonPayload = decode_msgpack_zstd(&rig_bytes, MAX_ITEM_BYTES)?;
+        let clips: Vec<AnimationClip> = anim_paths
+            .par_iter()
+            .map(|p| -> Result<AnimationClip, IoError> {
+                let bytes = read_regular_file_bounded(p, MAX_COMPRESSED_FILE_BYTES)?;
+                decode_msgpack_zstd(&bytes, MAX_ITEM_BYTES)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let rig = skel.into_rig(clips);
+        if let Some(rig_id) = rig_id_opt {
+            let scoped = tessel_core::ScopedRig::new(rig_id.clone(), gp, rig).map_err(|e| {
+                IoError::InvalidFormat(format!("invalid streamed scoped rig '{rig_id}': {e}"))
+            })?;
+            scene.scoped_rigs.insert(scoped.rig_id.clone(), scoped);
+        } else if scene.character_rig.is_none() {
+            scene.character_rig = Some(rig);
+        }
+    }
+
+    scene.mark_modified();
+    validate_loaded_scene(scene)?;
+    tessel_core::validate_studio_hierarchy(scene)
+        .map_err(|e| IoError::InvalidBundleLayout(e.to_string()))?;
+    Ok(restored_count)
 }

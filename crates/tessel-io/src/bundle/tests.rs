@@ -3113,3 +3113,191 @@ fn ts5_multi_rig_studio_bundle_roundtrip_and_multi_skin_glb_parseback() {
 
     let _ = fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn ts6_group_streaming_load_eviction_incremental_save_and_reload_roundtrip() {
+    use crate::bundle::{
+        decode_studio_manifest_json, load_studio_bundle_streaming, stream_reload_studio_group,
+        STUDIO_MANIFEST_FILENAME,
+    };
+    use tessel_core::{GroupLoadState, HistoryStack};
+
+    let work_dir = unique_test_dir("ts6_group_streaming");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let mut studio = SceneState::new();
+    let mut history = HistoryStack::new();
+    history
+        .execute(&mut studio, Command::SetStudioWorkspace(true))
+        .unwrap();
+
+    let mut created_meshes = Vec::new();
+    for (main_name, child_name, mesh_name, x_off, state) in [
+        (
+            "loaded_zone",
+            "hall",
+            "HallCube",
+            -4.0,
+            GroupLoadState::Loaded,
+        ),
+        (
+            "proxy_zone",
+            "tower",
+            "TowerCube",
+            0.0,
+            GroupLoadState::ProxyBbox,
+        ),
+        (
+            "unloaded_zone",
+            "depot",
+            "DepotCube",
+            4.0,
+            GroupLoadState::Unloaded,
+        ),
+    ] {
+        let main_gp = GroupPath::studio_group(main_name).unwrap();
+        let child_gp = main_gp.join(child_name).unwrap();
+        history
+            .execute(
+                &mut studio,
+                Command::CreateStudioGroup {
+                    group_path: main_gp.clone(),
+                    name: main_name.into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut studio,
+                Command::CreateStudioGroup {
+                    group_path: child_gp.clone(),
+                    name: child_name.into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut studio,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: child_gp.clone(),
+                    parent_node: None,
+                    command: Box::new(Command::CreatePrimitiveMesh {
+                        name: mesh_name.into(),
+                        kind: PrimitiveKind::Cube,
+                        size: 2.0,
+                        material: PaletteIndex::DEFAULT_ACTIVE,
+                    }),
+                },
+            )
+            .unwrap();
+        let mesh_id = studio.selected_node.unwrap();
+        history
+            .execute(
+                &mut studio,
+                Command::SetNodeTransform {
+                    node_id: mesh_id,
+                    transform: Transform {
+                        translation: Vec3::new(x_off, 0.0, 0.0),
+                        ..Transform::default()
+                    },
+                },
+            )
+            .unwrap();
+        let _ = studio.recompute_render_ref_bounds(&child_gp);
+        let _ = studio.recompute_render_ref_bounds(&main_gp);
+        history
+            .execute(
+                &mut studio,
+                Command::SetGroupLoadState {
+                    group_path: main_gp.clone(),
+                    load_state: state,
+                },
+            )
+            .unwrap();
+        created_meshes.push((main_gp, child_gp, mesh_id));
+    }
+
+    let bundle_dir = work_dir.join("city_stream.tesselstudio");
+    save_studio_bundle(&bundle_dir, &studio, &SaveBundleOptions::default()).unwrap();
+
+    // 1. Canonical manifest records load_state accurately.
+    let manifest_bytes =
+        fs::read(bundle_dir.join("studio").join(STUDIO_MANIFEST_FILENAME)).unwrap();
+    let manifest = decode_studio_manifest_json(&manifest_bytes).unwrap();
+    assert_eq!(
+        manifest.groups["group-scenes/loaded_zone"].load_state,
+        GroupLoadState::Loaded
+    );
+    assert_eq!(
+        manifest.groups["group-scenes/proxy_zone"].load_state,
+        GroupLoadState::ProxyBbox
+    );
+    assert_eq!(
+        manifest.groups["group-scenes/unloaded_zone"].load_state,
+        GroupLoadState::Unloaded
+    );
+
+    // 2. Streaming load hydrates ONLY `loaded_zone` heavy mesh into RAM, keeping stubs & world_aabb for proxy/unloaded!
+    let mut streamed = load_studio_bundle_streaming(&bundle_dir).unwrap().scene;
+    let (loaded_main, _, loaded_mesh) = &created_meshes[0];
+    let (proxy_main, proxy_child, proxy_mesh) = &created_meshes[1];
+    let (unloaded_main, unloaded_child, unloaded_mesh) = &created_meshes[2];
+
+    assert_eq!(streamed.lowpoly_meshes.len(), 1);
+    assert!(streamed.lowpoly_meshes.contains_key(loaded_mesh));
+    assert!(!streamed.lowpoly_meshes.contains_key(proxy_mesh));
+    assert!(!streamed.lowpoly_meshes.contains_key(unloaded_mesh));
+    assert!(streamed.nodes.contains_key(proxy_mesh));
+    assert!(streamed.nodes.contains_key(unloaded_mesh));
+    assert!(streamed.group_has_evicted_payloads(proxy_child));
+    assert!(streamed.group_has_evicted_payloads(unloaded_child));
+    // World AABB proxy bounds survive streaming load cleanly.
+    let (pmin, pmax) = streamed.render_refs[proxy_child].world_aabb_vecs();
+    assert!((pmax - pmin).length() > 1.0);
+    assert!(tessel_core::validate_studio_hierarchy(&streamed).is_ok());
+
+    // 3. Incremental save while proxy/unloaded groups are evicted preserves their on-disk item files!
+    let mut sh = HistoryStack::new();
+    sh.execute(
+        &mut streamed,
+        Command::SetNodeTransform {
+            node_id: *loaded_mesh,
+            transform: Transform {
+                translation: Vec3::new(-5.0, 0.0, 0.0),
+                ..Transform::default()
+            },
+        },
+    )
+    .unwrap();
+    let _ = streamed.recompute_render_ref_bounds(loaded_main);
+    save_studio_bundle(&bundle_dir, &streamed, &SaveBundleOptions::default()).unwrap();
+
+    // 4. Transition proxy & unloaded groups back to Loaded and stream them back from disk!
+    for mgp in [proxy_main, unloaded_main] {
+        sh.execute(
+            &mut streamed,
+            Command::SetGroupLoadState {
+                group_path: mgp.clone(),
+                load_state: GroupLoadState::Loaded,
+            },
+        )
+        .unwrap();
+        let restored = stream_reload_studio_group(&bundle_dir, &mut streamed, mgp).unwrap();
+        assert_eq!(restored, 1);
+    }
+    assert_eq!(streamed.lowpoly_meshes.len(), 3);
+    assert_eq!(
+        streamed.lowpoly_meshes[proxy_mesh].triangle_count(),
+        studio.lowpoly_meshes[proxy_mesh].triangle_count()
+    );
+    assert_eq!(
+        streamed.lowpoly_meshes[unloaded_mesh].triangle_count(),
+        studio.lowpoly_meshes[unloaded_mesh].triangle_count()
+    );
+
+    let _ = fs::remove_dir_all(&work_dir);
+}

@@ -541,6 +541,11 @@ impl ViewportRenderer {
         self.mesh_pass.compact_arenas(device, queue);
     }
 
+    /// Number of overlay line vertices currently queued for the 3D overlay pass (`TS6` telemetry/tests).
+    pub const fn overlay_vertex_count(&self) -> u32 {
+        self.overlay_pass.vertex_count()
+    }
+
     /// Number of active per-group GPU arenas currently resident in VRAM (`O1` telemetry/tests).
     pub fn arena_count(&self) -> usize {
         self.mesh_pass.arena_count()

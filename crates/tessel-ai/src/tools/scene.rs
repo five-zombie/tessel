@@ -1337,6 +1337,20 @@ pub(super) fn scene_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "scene_set_group_load_state",
+            "description": "Set streaming residency state ('loaded', 'proxy_bbox', 'unloaded') on a studio MainGroup or ChildGroup (TS6). Optionally evicts heavy geometry from RAM or streams payloads back from an existing .tesselstudio bundle while preserving world_aabb and CausalGraph.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group_path": { "type": "string", "description": "Canonical GroupPath (e.g. 'group-scenes/city' or 'group-scenes/city/buildings')" },
+                    "load_state": { "type": "string", "enum": ["loaded", "proxy_bbox", "unloaded"], "description": "Target streaming residency state" },
+                    "evict_payloads": { "type": "boolean", "description": "When true and load_state is 'proxy_bbox' or 'unloaded', also evicts heavy in-memory mesh/voxel/pixel payloads from RAM (default false)" },
+                    "bundle_path": { "type": "string", "description": "Optional relative .tesselstudio bundle directory inside the export sandbox used to stream evicted payloads back when transitioning to 'loaded'" }
+                },
+                "required": ["group_path", "load_state"]
+            }
+        }),
+        json!({
             "name": "scene_sequencer",
             "description": "Synchronize playback across multiple group-scoped CharacterRigs, optional global CharacterRig, and standalone SceneClips via the Master Sequencer (TS5). Actions: 'inspect', 'set_track', 'remove_track', 'evaluate', 'set_playback'.",
             "inputSchema": {

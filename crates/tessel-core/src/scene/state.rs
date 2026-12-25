@@ -1632,6 +1632,99 @@ impl SceneState {
             .unwrap_or(&self.palette)
     }
 
+    /// Resolves the effective [`super::studio::GroupLoadState`] for `group_path`, inheriting
+    /// restrictive `Unloaded` / `ProxyBbox` states from its enclosing `MainGroup` (`TS6`).
+    pub fn effective_group_load_state(
+        &self,
+        group_path: &GroupPath,
+    ) -> super::studio::GroupLoadState {
+        let own = self
+            .render_refs
+            .get(group_path)
+            .map(|e| e.load_state)
+            .unwrap_or_default();
+        let parent_state = group_path
+            .studio_main_group()
+            .filter(|main_gp| main_gp != group_path)
+            .and_then(|main_gp| self.render_refs.get(&main_gp))
+            .map(|e| e.load_state)
+            .unwrap_or_default();
+        super::studio::GroupLoadState::combine_effective(parent_state, own)
+    }
+
+    /// Resolves the effective [`super::studio::GroupLoadState`] for `node_id` via its owning group (`TS6`).
+    pub fn effective_node_load_state(&self, node_id: NodeId) -> super::studio::GroupLoadState {
+        self.group_path_for_node(node_id)
+            .map(|gp| self.effective_group_load_state(gp))
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` when `node_id`'s owning group is in `GroupLoadState::Loaded` (`TS6`).
+    pub fn is_node_payload_loaded(&self, node_id: NodeId) -> bool {
+        self.effective_node_load_state(node_id).is_loaded()
+    }
+
+    /// Returns `true` when `group_path` has at least one geometry/voxel/pixel node whose heavy
+    /// in-memory payload has been evicted (`TS6`).
+    pub fn group_has_evicted_payloads(&self, group_path: &GroupPath) -> bool {
+        let Some(entry) = self.render_refs.get(group_path) else {
+            return false;
+        };
+        entry.member_node_ids.iter().any(|nid| {
+            let Some(node) = self.nodes.get(nid) else {
+                return false;
+            };
+            match node.kind {
+                NodeKind::PolyMesh => !self.lowpoly_meshes.contains_key(nid),
+                NodeKind::VoxelVolume => !self.voxel_volumes.contains_key(nid),
+                NodeKind::PixelCanvas => !self.pixel_canvases.contains_key(nid),
+                _ => false,
+            }
+        })
+    }
+
+    /// Evicts heavy geometry/voxel/pixel payloads from RAM for `group_path` (and its ChildGroups
+    /// when `group_path` is a `MainGroup`) whenever its effective load state is `ProxyBbox` or
+    /// `Unloaded`, while preserving `nodes`, `render_refs`, `world_aabb`, and `CausalGraph` metadata (`TS6`).
+    pub fn evict_unloaded_group_payloads(&mut self, group_path: &GroupPath) -> usize {
+        let target_groups: Vec<GroupPath> = self
+            .render_refs
+            .keys()
+            .filter(|gp| {
+                (*gp == group_path
+                    || (group_path.is_studio_main_group()
+                        && gp.studio_main_group().as_ref() == Some(group_path)))
+                    && !self.effective_group_load_state(gp).is_loaded()
+            })
+            .cloned()
+            .collect();
+        let mut evicted = 0usize;
+        for gp in target_groups {
+            let member_ids: Vec<NodeId> = self
+                .render_refs
+                .get(&gp)
+                .map(|e| e.member_node_ids.iter().copied().collect())
+                .unwrap_or_default();
+            for nid in member_ids {
+                if self.lowpoly_meshes.remove(&nid).is_some() {
+                    evicted += 1;
+                }
+                if self.voxel_volumes.remove(&nid).is_some() {
+                    evicted += 1;
+                }
+                self.voxel_flipbooks.remove(&nid);
+                if self.pixel_canvases.remove(&nid).is_some() {
+                    evicted += 1;
+                }
+            }
+        }
+        if evicted > 0 {
+            self.bump_geometry_gen();
+            self.dirty_viewport = true;
+        }
+        evicted
+    }
+
     /// Resolves the effective [`Palette`] for `node_id` based on its owning `MainGroup` (`TS4`).
     pub fn palette_for_node(&self, node_id: NodeId) -> &Palette {
         self.group_path_for_node(node_id)

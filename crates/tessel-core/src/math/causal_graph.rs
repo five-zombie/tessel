@@ -1245,6 +1245,10 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             push_group(&mut out, group_path);
             "SetGroupLocked"
         }
+        Command::SetGroupLoadState { group_path, .. } => {
+            push_group(&mut out, group_path);
+            "SetGroupLoadState"
+        }
         Command::SetLinkedModule { group_path, .. } => {
             push_group(&mut out, group_path);
             "SetLinkedModule"

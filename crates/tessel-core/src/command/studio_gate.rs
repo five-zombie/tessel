@@ -57,9 +57,10 @@ pub fn pre_check_command(cmd: &Command, scene: &SceneState) -> Result<(), CoreEr
     }
 
     match cmd {
-        // Explicit lock/unlock & read-only/viewport/scene-replace commands stay permitted.
+        // Explicit lock/unlock, streaming load state, & read-only/viewport/scene-replace commands stay permitted.
         Command::SetNodeLocked { .. }
         | Command::SetGroupLocked { .. }
+        | Command::SetGroupLoadState { .. }
         | Command::RepairStudioScene
         | Command::SelectNode(_)
         | Command::SetViewRenderer { .. }
@@ -510,7 +511,8 @@ pub fn mark_delta_groups_dirty(scene: &mut SceneState, delta: &UndoDelta) {
         }
         UndoDelta::RestoreRenderRef { group_path, .. }
         | UndoDelta::RestoreGroupTypeFile { group_path, .. }
-        | UndoDelta::RestoreGroupLocked { group_path, .. } => {
+        | UndoDelta::RestoreGroupLocked { group_path, .. }
+        | UndoDelta::RestoreGroupLoadState { group_path, .. } => {
             if let Some(entry) = scene.render_refs.get_mut(group_path) {
                 entry.dirty = true;
             }
@@ -556,6 +558,7 @@ pub fn infer_command_group_path(
         } => return Some(child_group_path.clone()),
         Command::SetGroupTypeFile { group_path, .. }
         | Command::SetGroupLocked { group_path, .. }
+        | Command::SetGroupLoadState { group_path, .. }
         | Command::SetLinkedModule { group_path, .. }
         | Command::ReloadLinkedModuleGroup { group_path, .. }
         | Command::SetGroupPaletteEntry { group_path, .. }
@@ -989,5 +992,157 @@ mod tests {
             Err(CoreError::ViewRendererReadOnly)
         );
         assert_eq!(scene.nodes.len(), pre_clear_nodes);
+    }
+
+    #[test]
+    fn ts6_group_load_state_culling_causal_graph_and_eviction_roundtrip() {
+        use crate::math::{CausalEntityId, CausalGraph, TraversalDirection};
+        use crate::scene::{
+            evaluate_unified_culling, CullReason, CullingCameraInput, GroupLoadState,
+            StudioRenderConfig,
+        };
+        use glam::Mat4;
+
+        let (mut scene, mut history, main_gp, child_gp) = setup_studio_scene();
+        history
+            .execute(
+                &mut scene,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: child_gp.clone(),
+                    parent_node: None,
+                    command: Box::new(Command::CreatePrimitiveMesh {
+                        name: "Landmark".into(),
+                        kind: PrimitiveKind::Cube,
+                        size: 2.0,
+                        material: PaletteIndex::DEFAULT_ACTIVE,
+                    }),
+                },
+            )
+            .unwrap();
+        let landmark_id = scene.selected_node.unwrap();
+        let _ = scene.recompute_render_ref_bounds(&child_gp);
+        let _ = scene.recompute_render_ref_bounds(&main_gp);
+
+        // Lock MainGroup and verify SetGroupLoadState still succeeds (streaming does not edit geometry).
+        history
+            .execute(
+                &mut scene,
+                Command::SetGroupLocked {
+                    group_path: main_gp.clone(),
+                    locked: true,
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::SetGroupLoadState {
+                    group_path: main_gp.clone(),
+                    load_state: GroupLoadState::ProxyBbox,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            scene.effective_group_load_state(&main_gp),
+            GroupLoadState::ProxyBbox
+        );
+        // Inheritance: ChildGroup inherits ProxyBbox from MainGroup.
+        assert_eq!(
+            scene.effective_group_load_state(&child_gp),
+            GroupLoadState::ProxyBbox
+        );
+        assert_eq!(
+            scene.effective_node_load_state(landmark_id),
+            GroupLoadState::ProxyBbox
+        );
+
+        let eye = Vec3::new(0.0, 2.0, 6.0);
+        let target = Vec3::new(0.0, 1.0, 0.0);
+        let view_proj = Mat4::perspective_rh(60.0f32.to_radians(), 1.0, 0.1, 100.0)
+            * Mat4::look_at_rh(eye, target, Vec3::Y);
+        let cam = CullingCameraInput {
+            position: eye,
+            forward: (target - eye).normalize(),
+            view_proj,
+            orthographic: false,
+        };
+        let cull_proxy = evaluate_unified_culling(
+            &scene.render_refs,
+            &StudioRenderConfig::default(),
+            cam,
+            |_, _| None,
+        );
+        assert_eq!(
+            cull_proxy.decisions[&child_gp].reason,
+            CullReason::ProxyBbox
+        );
+        assert!(!cull_proxy.decisions[&child_gp].visible);
+        assert!(!cull_proxy.decisions[&child_gp].cast_shadow);
+        assert_eq!(cull_proxy.stats.culled_by_load_state, 2);
+
+        // Transition ChildGroup to Unloaded (dominates parent ProxyBbox).
+        history
+            .execute(
+                &mut scene,
+                Command::SetGroupLoadState {
+                    group_path: child_gp.clone(),
+                    load_state: GroupLoadState::Unloaded,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            scene.effective_group_load_state(&child_gp),
+            GroupLoadState::Unloaded
+        );
+        let cull_unloaded = evaluate_unified_culling(
+            &scene.render_refs,
+            &StudioRenderConfig::default(),
+            cam,
+            |_, _| None,
+        );
+        assert_eq!(
+            cull_unloaded.decisions[&child_gp].reason,
+            CullReason::Unloaded
+        );
+
+        // Evicting heavy RAM payloads preserves nodes, render_refs, world_aabb, hierarchy, and CausalGraph!
+        let evicted = scene.evict_unloaded_group_payloads(&main_gp);
+        assert_eq!(evicted, 1);
+        assert!(!scene.lowpoly_meshes.contains_key(&landmark_id));
+        assert!(scene.group_has_evicted_payloads(&child_gp));
+        assert!(validate_studio_hierarchy(&scene).is_ok());
+
+        let graph = CausalGraph::from_scene(&scene);
+        let trace = graph
+            .trace(
+                &CausalEntityId::MainGroup(main_gp.to_string()),
+                TraversalDirection::Out,
+                3,
+                None,
+            )
+            .unwrap();
+        assert!(
+            trace
+                .nodes
+                .iter()
+                .any(|n| n.entity == CausalEntityId::Node(landmark_id)),
+            "CausalGraph must preserve MainGroup -> ChildGroup -> Node lineage even when payloads are evicted"
+        );
+
+        // Undo restores previous load states cleanly.
+        history.undo(&mut scene).unwrap();
+        assert_eq!(
+            scene.effective_group_load_state(&child_gp),
+            GroupLoadState::ProxyBbox
+        );
+        history.undo(&mut scene).unwrap();
+        assert_eq!(
+            scene.effective_group_load_state(&main_gp),
+            GroupLoadState::Loaded
+        );
+        assert_eq!(
+            scene.effective_group_load_state(&child_gp),
+            GroupLoadState::Loaded
+        );
     }
 }

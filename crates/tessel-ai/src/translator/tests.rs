@@ -15880,3 +15880,153 @@ fn ts5_scoped_multi_rig_and_master_sequencer_mcp_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ts6_group_load_state_streaming_mcp_and_causal_graph_roundtrip() {
+    let dir = std::env::temp_dir().join("tessel_ts6_streaming_mcp");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    execute_tool_call(
+        "project",
+        &json!({ "action": "new", "workspace_kind": "tesselstudio", "name": "stream_city" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "create_studio_group",
+            "main_group_name": "district_a",
+            "child_group_name": "towers",
+            "type_file": "low-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let created = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "primitive",
+            "name": "Skyscraper",
+            "kind": "cube",
+            "size": 2.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let tower_id = created["node_id"].as_u64().unwrap();
+
+    // Save studio bundle before eviction so streaming reload can hydrate back from disk.
+    execute_tool_call(
+        "project",
+        &json!({ "action": "save", "filename": "stream_city.tesselstudio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // Transition district_a -> proxy_bbox with RAM eviction.
+    let proxy_res = execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "set_group_load_state",
+            "group_path": "group-scenes/district_a",
+            "load_state": "proxy_bbox",
+            "evict_payloads": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(proxy_res["load_state"], "proxy_bbox");
+    assert_eq!(proxy_res["effective_load_state"], "proxy_bbox");
+    assert_eq!(proxy_res["evicted_payloads"], 1);
+    assert!(!scene.lowpoly_meshes.contains_key(&NodeId(tower_id)));
+
+    // scene_inspect exposes load_state + effective_load_state on both MainGroup and ChildGroup.
+    let inspect = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "inspect", "include_groups": true, "include_palette": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let groups = inspect["scene"]["groups"].as_array().unwrap();
+    let child_meta = groups
+        .iter()
+        .find(|g| g["group_path"] == "group-scenes/district_a/towers")
+        .unwrap();
+    assert_eq!(child_meta["effective_load_state"], "proxy_bbox");
+    assert_eq!(child_meta["has_evicted_payloads"], true);
+
+    // Causal trace & impact stay 100% intact for evicted proxy/unloaded groups!
+    let trace = execute_tool_call(
+        "scene_spatial",
+        &json!({
+            "action": "causal_trace",
+            "entity": "main_group:group-scenes/district_a",
+            "direction": "out",
+            "max_hops": 3
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(trace["mode"], "trace");
+    let traced_nodes = trace["nodes"].as_array().unwrap();
+    assert!(
+        traced_nodes
+            .iter()
+            .any(|n| n["entity"] == format!("node:{tower_id}")),
+        "causal_trace must keep node:{tower_id} reachable when group is proxy_bbox/evicted"
+    );
+    let impact = execute_tool_call(
+        "scene_spatial",
+        &json!({
+            "action": "causal_impact",
+            "entity": "main_group:group-scenes/district_a"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let dirty_nodes = impact["dirty_nodes"].as_array().unwrap();
+    assert!(
+        dirty_nodes.iter().any(|v| v.as_u64() == Some(tower_id)),
+        "causal_impact must still report evicted member node {tower_id}"
+    );
+
+    // Stream back to loaded from disk bundle!
+    let reload_res = execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "set_group_load_state",
+            "group_path": "group-scenes/district_a",
+            "load_state": "loaded",
+            "bundle_path": "stream_city.tesselstudio"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(reload_res["load_state"], "loaded");
+    assert_eq!(reload_res["streamed_payloads"], 1);
+    assert!(scene.lowpoly_meshes.contains_key(&NodeId(tower_id)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

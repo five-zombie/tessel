@@ -1280,6 +1280,11 @@ pub enum Command {
         duration_secs: Option<f32>,
         looping: Option<bool>,
     },
+    /// Updates streaming residency state (`loaded` / `proxy_bbox` / `unloaded`) for a studio group (`TS6`).
+    SetGroupLoadState {
+        group_path: crate::scene::GroupPath,
+        load_state: crate::scene::GroupLoadState,
+    },
     Transaction(Vec<Command>),
 }
 
@@ -1723,6 +1728,10 @@ pub enum UndoDelta {
         previous_global_rig: Option<Option<Box<CharacterRig>>>,
         previous_scene_anim: Option<Box<crate::scene::SceneAnimationState>>,
     },
+    RestoreGroupLoadState {
+        group_path: crate::scene::GroupPath,
+        previous: crate::scene::GroupLoadState,
+    },
     Transaction(Vec<UndoDelta>),
 }
 
@@ -1839,6 +1848,7 @@ impl Command {
             | Self::SetNodeParent { .. }
             | Self::SetNodeLocked { .. }
             | Self::SetGroupLocked { .. }
+            | Self::SetGroupLoadState { .. }
             | Self::RepairStudioScene
             | Self::SetLinkedModule { .. }
             | Self::ReloadLinkedModuleGroup { .. }
@@ -2177,6 +2187,7 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         }
         UndoDelta::RestoreRenderRef { .. }
         | UndoDelta::RestoreGroupTypeFile { .. }
+        | UndoDelta::RestoreGroupLoadState { .. }
         | UndoDelta::RestoreGroupPalette { .. } => {
             scene.bump_render_settings_gen();
             scene.bump_geometry_gen();

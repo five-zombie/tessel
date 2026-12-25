@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use tessel_core::{AppMode, GroupTypeFile, NodeKind, SceneState};
+use tessel_core::{AppMode, GroupLoadState, GroupTypeFile, NodeKind, SceneState};
 
 use crate::error::IoError;
 
@@ -90,6 +90,8 @@ pub struct StudioManifestGroupEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_node_id: Option<u64>,
     pub locked: bool,
+    #[serde(default)]
+    pub load_state: GroupLoadState,
     pub visible: bool,
     pub world_aabb_min: [f32; 3],
     pub world_aabb_max: [f32; 3],
@@ -213,6 +215,7 @@ pub fn build_studio_canonical_manifest(
                 type_file_hash: hex_u64(rec.type_file_hash),
                 root_node_id: rec.render_ref.root_node_id.map(|id| id.0),
                 locked: rec.render_ref.locked,
+                load_state: rec.render_ref.load_state,
                 visible,
                 world_aabb_min: canonical_vec3(rec.render_ref.world_aabb[0]),
                 world_aabb_max: canonical_vec3(rec.render_ref.world_aabb[1]),

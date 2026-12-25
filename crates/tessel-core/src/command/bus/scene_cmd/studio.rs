@@ -169,6 +169,22 @@ pub(super) fn try_apply(
                 previous,
             }
         }
+        Command::SetGroupLoadState {
+            group_path,
+            load_state,
+        } => {
+            let entry_mut = scene
+                .render_refs
+                .get_mut(group_path)
+                .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
+            let previous = entry_mut.load_state;
+            entry_mut.load_state = *load_state;
+            entry_mut.dirty = true;
+            UndoDelta::RestoreGroupLoadState {
+                group_path: group_path.clone(),
+                previous,
+            }
+        }
         Command::RepairStudioScene => {
             let previous = scene.clone();
             if let Err(err) = crate::scene::repair_studio_scene(scene) {

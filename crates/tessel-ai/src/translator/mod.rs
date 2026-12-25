@@ -247,6 +247,7 @@ pub(crate) fn execute_tool_call_with_runtime(
                 | "scene_create_studio_group"
                 | "scene_set_group_type_file"
                 | "scene_set_group_locked"
+                | "scene_set_group_load_state"
                 | "tessel_change"
                 | "scene_batch"
         );
@@ -621,7 +622,8 @@ pub fn scene_summary_json(scene: &SceneState) -> Value {
     scene_summary_json_with_options(scene, SceneInspectOptions::default())
 }
 
-fn render_ref_summary_json(entry: &tessel_core::RenderRefEntry) -> Value {
+fn render_ref_summary_json(scene: &SceneState, entry: &tessel_core::RenderRefEntry) -> Value {
+    let eff_load = scene.effective_group_load_state(&entry.group_path);
     let mut obj = json!({
         "group_path": entry.group_path.as_str(),
         "type_file": entry.type_file.as_str(),
@@ -643,6 +645,9 @@ fn render_ref_summary_json(entry: &tessel_core::RenderRefEntry) -> Value {
         "collision_profile": entry.collision_profile,
         "dirty": entry.dirty,
         "locked": entry.locked,
+        "load_state": entry.load_state.as_str(),
+        "effective_load_state": eff_load.as_str(),
+        "has_evicted_payloads": scene.group_has_evicted_payloads(&entry.group_path),
     });
     if let Some(lm) = &entry.linked_module {
         obj["linked_module"] = json!({
@@ -885,12 +890,12 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         Some(gp) => scene
             .render_refs
             .get(gp)
-            .map(|e| vec![render_ref_summary_json(e)])
+            .map(|e| vec![render_ref_summary_json(scene, e)])
             .unwrap_or_default(),
         None => scene
             .render_refs
             .values()
-            .map(render_ref_summary_json)
+            .map(|e| render_ref_summary_json(scene, e))
             .collect(),
     });
     let is_paginated_or_scoped =

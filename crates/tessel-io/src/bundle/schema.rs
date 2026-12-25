@@ -529,6 +529,10 @@ pub struct StudioGroupRefRecord {
     pub type_file_hash: u64,
     #[serde(default)]
     pub items: BTreeMap<NodeId, ItemRefRecord>,
+    /// Lightweight `SceneNode` metadata stubs cached in `studio/ref` so streaming loads
+    /// (`GroupLoadState::ProxyBbox` / `Unloaded`) avoid reading heavy item files from disk (`TS6`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_stubs: BTreeMap<NodeId, SceneNode>,
     #[serde(default)]
     pub rig_hash: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

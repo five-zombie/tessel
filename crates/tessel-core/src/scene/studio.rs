@@ -635,6 +635,64 @@ impl StudioRenderConfig {
     }
 }
 
+/// Per-group streaming residency state for large `.tesselstudio` assemblies (`TS6`, Issue #23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupLoadState {
+    /// Full geometry/voxel/pixel payloads resident in memory and uploaded to GPU.
+    #[default]
+    Loaded,
+    /// Heavy geometry payloads skipped/evicted from GPU; lightweight world-AABB proxy wireframe rendered.
+    ProxyBbox,
+    /// Heavy geometry payloads skipped/evicted from GPU and hidden from viewport; manifest & CausalGraph intact.
+    Unloaded,
+}
+
+impl GroupLoadState {
+    pub const ALL: [Self; 3] = [Self::Loaded, Self::ProxyBbox, Self::Unloaded];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Loaded => "loaded",
+            Self::ProxyBbox => "proxy_bbox",
+            Self::Unloaded => "unloaded",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "loaded" | "full" => Ok(Self::Loaded),
+            "proxy_bbox" | "proxy" | "bbox" => Ok(Self::ProxyBbox),
+            "unloaded" | "offload" | "evicted" => Ok(Self::Unloaded),
+            other => Err(CoreError::InvalidGroupPath(format!(
+                "unknown group load_state '{other}'; expected loaded|proxy_bbox|unloaded"
+            ))),
+        }
+    }
+
+    pub const fn is_loaded(self) -> bool {
+        matches!(self, Self::Loaded)
+    }
+
+    pub const fn is_proxy(self) -> bool {
+        matches!(self, Self::ProxyBbox)
+    }
+
+    pub const fn is_unloaded(self) -> bool {
+        matches!(self, Self::Unloaded)
+    }
+
+    /// Combines a parent `MainGroup` load state with a `ChildGroup`'s own load state:
+    /// `Unloaded` dominates `ProxyBbox`, which dominates `Loaded`.
+    pub const fn combine_effective(parent: Self, child: Self) -> Self {
+        match (parent, child) {
+            (Self::Unloaded, _) | (_, Self::Unloaded) => Self::Unloaded,
+            (Self::ProxyBbox, _) | (_, Self::ProxyBbox) => Self::ProxyBbox,
+            (Self::Loaded, Self::Loaded) => Self::Loaded,
+        }
+    }
+}
+
 /// Role of a group or divider during Wall Occlusion & Transparent Divider culling (`§5.2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -817,6 +875,9 @@ pub struct RenderRefEntry {
     /// Prevents mutating this group or any of its member nodes until unlocked (`TS1`).
     #[serde(default)]
     pub locked: bool,
+    /// Streaming & proxy residency state (`loaded`, `proxy_bbox`, `unloaded`, `TS6`).
+    #[serde(default)]
+    pub load_state: GroupLoadState,
     /// Optional external `.tessel` module link metadata for live-reloaded ChildGroups (`TS3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_module: Option<LinkedModuleRef>,
@@ -843,6 +904,7 @@ impl RenderRefEntry {
             collision_profile: CollisionProfile::None,
             dirty: true,
             locked: false,
+            load_state: GroupLoadState::Loaded,
             linked_module: None,
         }
     }

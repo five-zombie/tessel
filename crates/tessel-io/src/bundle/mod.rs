@@ -53,7 +53,10 @@ pub use manifest::{
     StudioManifestItemEntry, StudioManifestLinkedModule, STUDIO_MANIFEST_FILENAME,
     STUDIO_MANIFEST_FORMAT, STUDIO_MANIFEST_SCHEMA_VERSION,
 };
-pub use studio::{load_studio_bundle, save_studio_bundle, save_studio_bundle_and_mark_clean};
+pub use studio::{
+    load_studio_bundle, load_studio_bundle_streaming, save_studio_bundle,
+    save_studio_bundle_and_mark_clean, stream_reload_studio_group,
+};
 
 /// Distinguishes standalone `.tessel` asset bundles from modular `.tesselstudio` assemblies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

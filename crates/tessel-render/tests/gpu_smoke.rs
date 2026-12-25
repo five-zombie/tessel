@@ -8126,3 +8126,173 @@ fn smoke_ts5_scoped_multi_rig_gpu_skinning_isolation() {
         "unexpected wgpu validation error on TS5 GPU smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_ts6_group_streaming_proxy_bbox_and_unloaded_states() {
+    use tessel_core::{Command, GroupLoadState, GroupPath, GroupTypeFile};
+
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    viewport.set_show_gizmo(false);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::Poly;
+    scene.environment.background_color = [0.02, 0.02, 0.03];
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.post_process.bloom_enabled = false;
+    scene.post_process.ssao_enabled = false;
+    Command::SetStudioWorkspace(true).apply(&mut scene).unwrap();
+
+    let red_idx = PaletteIndex::new(50).unwrap();
+    let blue_idx = PaletteIndex::new(51).unwrap();
+    let mut red =
+        tessel_core::PaletteEntry::matte("StreamRed", tessel_core::Rgba8::rgb(245, 30, 30));
+    red.emissive = 2.0;
+    let mut blue =
+        tessel_core::PaletteEntry::matte("StreamBlue", tessel_core::Rgba8::rgb(30, 60, 245));
+    blue.emissive = 2.0;
+    scene.palette.set(red_idx, red);
+    scene.palette.set(blue_idx, blue);
+
+    let main_l = GroupPath::studio_group("left_zone").unwrap();
+    let child_l = main_l.join("block").unwrap();
+    let main_r = GroupPath::studio_group("right_zone").unwrap();
+    let child_r = main_r.join("block").unwrap();
+
+    for (mgp, cgp, mname, cname, x_off, pal) in [
+        (&main_l, &child_l, "LeftZone", "LeftBlock", -1.4f32, red_idx),
+        (
+            &main_r,
+            &child_r,
+            "RightZone",
+            "RightBlock",
+            1.4f32,
+            blue_idx,
+        ),
+    ] {
+        Command::CreateStudioGroup {
+            group_path: mgp.clone(),
+            name: mname.into(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        Command::CreateStudioGroup {
+            group_path: cgp.clone(),
+            name: cname.into(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        Command::CreateInStudioChildGroup {
+            child_group_path: cgp.clone(),
+            parent_node: None,
+            command: Box::new(Command::CreatePrimitiveMesh {
+                name: format!("{mname}Cube"),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.2,
+                material: pal,
+            }),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let cid = scene.selected_node.unwrap();
+        Command::SetNodeTransform {
+            node_id: cid,
+            transform: Transform {
+                translation: Vec3::new(x_off, 0.0, 0.0),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let _ = scene.recompute_render_ref_bounds(cgp);
+        let _ = scene.recompute_render_ref_bounds(mgp);
+    }
+    scene.selected_node = None;
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 0.6, 0.0);
+    cam.distance = 5.2;
+    cam.yaw = 0.0;
+    cam.pitch = 0.0;
+    let cam_2d = PixelCamera2D::default();
+
+    let render = |vp: &mut ViewportRenderer, sc: &SceneState, preview: bool| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ts6-smoke"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, preview);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .unwrap()
+            .2
+    };
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 64 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+
+    // 1. Both groups Loaded: 2 GPU arenas resident, left=red, right=blue.
+    let loaded_rgba = render(&mut viewport, &scene, true);
+    assert_eq!(viewport.arena_count(), 2);
+    assert!(px(&loaded_rgba, 16, 32)[0] > px(&loaded_rgba, 16, 32)[2] + 40);
+    assert!(px(&loaded_rgba, 48, 32)[2] > px(&loaded_rgba, 48, 32)[0] + 40);
+
+    // 2. Switch left_zone -> ProxyBbox: left GPU arena evicted (1 arena), proxy wireframe active!
+    Command::SetGroupLoadState {
+        group_path: main_l.clone(),
+        load_state: GroupLoadState::ProxyBbox,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let proxy_preview_rgba = render(&mut viewport, &scene, true);
+    assert_eq!(
+        viewport.arena_count(),
+        1,
+        "ProxyBbox group must evict its heavy GPU mesh arena from VRAM"
+    );
+    assert!(viewport.last_culling_stats().culled_by_load_state >= 2);
+    // Solid red cube is absent in preview; right blue cube remains intact.
+    assert!(px(&proxy_preview_rgba, 16, 32)[0] < 40);
+    assert!(px(&proxy_preview_rgba, 48, 32)[2] > px(&proxy_preview_rgba, 48, 32)[0] + 40);
+
+    let _proxy_overlay_rgba = render(&mut viewport, &scene, false);
+    let proxy_overlay_verts = viewport.overlay_vertex_count();
+    assert!(
+        proxy_overlay_verts >= 28,
+        "ProxyBbox must emit wireframe AABB overlay lines (12 box edges + 2 top diagonals = 28+ verts), got {proxy_overlay_verts}"
+    );
+
+    // 3. Switch left_zone -> Unloaded: zero GPU arena AND proxy AABB overlay removed!
+    Command::SetGroupLoadState {
+        group_path: main_l,
+        load_state: GroupLoadState::Unloaded,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let unloaded_rgba = render(&mut viewport, &scene, false);
+    assert_eq!(viewport.arena_count(), 1);
+    assert!(
+        viewport.overlay_vertex_count() + 28 <= proxy_overlay_verts,
+        "Unloaded group must not emit ProxyBbox overlay lines (unloaded={}, proxy={})",
+        viewport.overlay_vertex_count(),
+        proxy_overlay_verts
+    );
+    assert!(px(&unloaded_rgba, 16, 32)[0] < 40);
+    assert!(px(&unloaded_rgba, 48, 32)[2] > px(&unloaded_rgba, 48, 32)[0] + 40);
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on TS6 GPU smoke test: {validation_err:?}"
+    );
+}

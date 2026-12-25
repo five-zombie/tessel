@@ -154,6 +154,7 @@ pub(super) fn enforce_locked_guard(
             name,
             "scene_set_node_locked"
                 | "scene_set_group_locked"
+                | "scene_set_group_load_state"
                 | "scene_select_node"
                 | "project_new"
                 | "project_open"

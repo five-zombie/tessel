@@ -447,7 +447,9 @@ pub fn select_active_scene_decals(scene: &SceneState) -> Vec<ActiveSceneDecal> {
         if !raw_decal.enabled || !raw_decal.opacity.is_finite() || raw_decal.opacity <= 1e-4 {
             continue;
         }
-        if !is_decal_node_effectively_visible(scene, node_id) {
+        if !is_decal_node_effectively_visible(scene, node_id)
+            || !scene.is_node_payload_loaded(node_id)
+        {
             continue;
         }
         let Ok(decal) = raw_decal.clone().validated() else {

@@ -1124,6 +1124,17 @@ impl UndoDelta {
                 entry.locked = *previous;
                 entry.dirty = true;
             }
+            Self::RestoreGroupLoadState {
+                group_path,
+                previous,
+            } => {
+                let entry = scene
+                    .render_refs
+                    .get_mut(group_path)
+                    .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
+                entry.load_state = *previous;
+                entry.dirty = true;
+            }
             Self::RemoveImportedModuleGroup {
                 inserted_ids,
                 group_path,

@@ -69,6 +69,7 @@ pub(super) fn execute(
         | "scene_set_node_visibility"
         | "scene_set_node_locked"
         | "scene_set_group_locked"
+        | "scene_set_group_load_state"
         | "scene_diff"
         | "camera_list_bookmarks"
         | "history_undo"

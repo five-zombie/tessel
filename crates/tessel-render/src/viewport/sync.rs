@@ -80,6 +80,9 @@ pub(super) struct Sync3DFrameState<'a> {
 
 impl<'a> Sync3DFrameState<'a> {
     pub(super) fn is_visible(&self, node_id: NodeId) -> bool {
+        if !self.scene.is_node_payload_loaded(node_id) {
+            return false;
+        }
         if let Some(sc_vis) = self.scene.effective_scenario_visibility_for_node(node_id) {
             if !sc_vis {
                 return false;
