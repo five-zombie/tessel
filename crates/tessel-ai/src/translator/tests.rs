@@ -14967,3 +14967,215 @@ fn issue_19_tesselstudio_prefab_load_bake_uvs_raw_validation_and_export_ok() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ts1_studio_invariant_gate_mcp_locks_clear_conversion_and_unified_history() {
+    let dir = std::env::temp_dir().join(format!(
+        "tessel_ts1_gate_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. Create a .tesselstudio project with MainGroup/ChildGroup
+    execute_tool_call(
+        "project",
+        &json!({
+            "action": "new",
+            "workspace_kind": "tesselstudio",
+            "type_file": "low-poly",
+            "group_name": "district",
+            "child_group_name": "towers"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 2. Direct tool creation + duplicate sibling deduplication + unified TesselChangeHistory
+    let c1 = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "Tower", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let id1 = NodeId(c1["node_id"].as_u64().unwrap());
+    let c2 = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "Tower", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let id2 = NodeId(c2["node_id"].as_u64().unwrap());
+    assert_eq!(scene.nodes[&id1].name, "Tower");
+    assert_eq!(scene.nodes[&id2].name, "Tower_2");
+
+    // 3. Node lock blocks direct tool, tessel_change(apply) dry_run/live, tessel_change(batch), and scene_clear
+    let lock_res = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "set_node_locked", "node_id": id1.0, "locked": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(lock_res["locked"], true);
+
+    let err_direct = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "set_node_transform", "node_id": id1.0, "position": [4.0, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(err_direct.structured_code(), "LOCKED_NODE_OR_GROUP");
+
+    let err_dry = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "apply",
+            "dry_run": true,
+            "targets": [{
+                "name": "scene_node",
+                "arguments": { "action": "rename_node", "node_id": id1.0, "name": "Blocked" }
+            }]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(err_dry.structured_code(), "LOCKED_NODE_OR_GROUP");
+
+    let err_batch = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "batch",
+            "calls": [
+                { "name": "scene_node", "arguments": { "action": "set_node_transform", "node_id": id2.0, "position": [9.0, 0.0, 0.0] } },
+                { "name": "scene_node", "arguments": { "action": "delete_node", "node_id": id1.0 } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(err_batch.structured_code(), "LOCKED_NODE_OR_GROUP");
+    // Atomic rollback: id2 was NOT moved!
+    assert_eq!(scene.nodes[&id2].transform.translation.x, 0.0);
+
+    // Unlock node, then lock MainGroup and verify ChildGroup/Leaf are blocked transitively
+    execute_tool_call(
+        "scene_node",
+        &json!({ "action": "set_node_locked", "node_id": id1.0, "locked": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "set_group_locked",
+            "group_path": "group-scenes/district",
+            "locked": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let err_group_lock = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "Blocked", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(err_group_lock.structured_code(), "LOCKED_NODE_OR_GROUP");
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "set_group_locked",
+            "group_path": "group-scenes/district",
+            "locked": false
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 4. Unified TesselChangeHistory captured all turns across direct + batch + apply
+    execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "apply",
+            "targets": [{
+                "group_path": "group-scenes/district/towers",
+                "name": "scene_node",
+                "arguments": { "action": "set_node_transform", "node_id": id1.0, "position": [2.0, 0.0, 0.0] }
+            }]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let hist = execute_tool_call(
+        "tessel_change",
+        &json!({ "action": "history", "history_action": "inspect" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert!(hist["active_turns"].as_u64().unwrap() >= 6);
+    assert!(hist["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["group_path"] == "group-scenes/district/towers"));
+
+    // 5. scene_clear succeeds cleanly in .tesselstudio and project(undo) restores everything
+    let pre_nodes = scene.nodes.len();
+    let cleared = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "clear" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(cleared["ok"], true);
+    assert!(scene.nodes.is_empty());
+    assert!(scene.render_refs.is_empty());
+
+    execute_tool_call(
+        "project",
+        &json!({ "action": "undo" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(scene.nodes.len(), pre_nodes);
+    assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+    assert!(tessel_core::validate_studio_unique_sibling_names(&scene).is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

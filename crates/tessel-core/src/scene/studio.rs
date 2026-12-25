@@ -723,6 +723,9 @@ pub struct RenderRefEntry {
     /// Marks this group as needing incremental GPU buffer rebuild and disk flush.
     #[serde(default)]
     pub dirty: bool,
+    /// Prevents mutating this group or any of its member nodes until unlocked (`TS1`).
+    #[serde(default)]
+    pub locked: bool,
 }
 
 impl RenderRefEntry {
@@ -745,6 +748,7 @@ impl RenderRefEntry {
             batching_mode: BatchingMode::None,
             collision_profile: CollisionProfile::None,
             dirty: true,
+            locked: false,
         }
     }
 

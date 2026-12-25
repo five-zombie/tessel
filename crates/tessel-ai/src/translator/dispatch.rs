@@ -454,6 +454,18 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "scene_node",
+        action: "set_node_locked",
+        legacy_name: "scene_set_node_locked",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_node",
+        action: "set_group_locked",
+        legacy_name: "scene_set_group_locked",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_node",
         action: "set_node_metadata",
         legacy_name: "scene_set_node_metadata",
         inner_action_key: None,

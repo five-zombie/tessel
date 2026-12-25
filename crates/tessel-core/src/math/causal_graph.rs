@@ -1180,6 +1180,10 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             out.push(CausalEntityId::Node(*node_id));
             "SetNodeVisibility"
         }
+        Command::SetNodeLocked { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetNodeLocked"
+        }
         Command::RenameNode { node_id, .. } => {
             out.push(CausalEntityId::Node(*node_id));
             "RenameNode"
@@ -1235,6 +1239,10 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
         Command::SetGroupTypeFile { group_path, .. } => {
             push_group(&mut out, group_path);
             "SetGroupTypeFile"
+        }
+        Command::SetGroupLocked { group_path, .. } => {
+            push_group(&mut out, group_path);
+            "SetGroupLocked"
         }
         Command::CreateStudioGroup { group_path, .. } => {
             push_group(&mut out, group_path);

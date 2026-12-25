@@ -1191,6 +1191,59 @@ pub(super) fn execute(
                 "max_triangles_per_mesh": target_type_file.max_triangles_per_mesh()
             }))
         }
+        "scene_set_node_locked" => {
+            let target_ids = resolve_multi_node_ids(args, scene, false)?;
+            let locked = args
+                .get("locked")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| AiError::InvalidArguments("missing boolean 'locked'".into()))?;
+            if target_ids.len() == 1 {
+                let node_id = target_ids[0];
+                history.execute(scene, Command::SetNodeLocked { node_id, locked })?;
+                Ok(json!({
+                    "ok": true,
+                    "node_id": node_id.0,
+                    "locked": scene.is_node_locked(node_id),
+                    "effectively_locked": scene.is_node_effectively_locked(node_id)
+                }))
+            } else {
+                let cmds: Vec<Command> = target_ids
+                    .iter()
+                    .copied()
+                    .map(|node_id| Command::SetNodeLocked { node_id, locked })
+                    .collect();
+                history.execute(scene, Command::Transaction(cmds))?;
+                let ids: Vec<u64> = target_ids.iter().map(|id| id.0).collect();
+                Ok(json!({
+                    "ok": true,
+                    "node_ids": ids,
+                    "updated_count": ids.len(),
+                    "locked": locked
+                }))
+            }
+        }
+        "scene_set_group_locked" => {
+            let raw_gp = parse_opt_str(args, "group_path")?
+                .ok_or_else(|| AiError::InvalidArguments("missing string 'group_path'".into()))?;
+            let group_path = tessel_core::GroupPath::new(raw_gp.trim())?;
+            let locked = args
+                .get("locked")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| AiError::InvalidArguments("missing boolean 'locked'".into()))?;
+            history.execute(
+                scene,
+                Command::SetGroupLocked {
+                    group_path: group_path.clone(),
+                    locked,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "group_path": group_path.as_str(),
+                "locked": locked,
+                "effectively_locked": scene.is_group_effectively_locked(&group_path)
+            }))
+        }
         other => Err(AiError::UnknownTool(other.to_string())),
     }
 }

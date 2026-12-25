@@ -67,6 +67,7 @@ impl AiError {
             Self::Core(CoreError::InvalidPaletteIndex) => "INVALID_PALETTE_INDEX",
             Self::Core(CoreError::OutOfBounds) | Self::OutOfBounds => "OUT_OF_BOUNDS",
             Self::Core(CoreError::ViewRendererReadOnly) => "VIEW_RENDERER_READ_ONLY",
+            Self::Core(CoreError::LockedNodeOrGroup(_)) => "LOCKED_NODE_OR_GROUP",
             Self::Core(CoreError::GroupTypeMismatch { .. })
             | Self::Io(IoError::GroupTypeViolation { .. }) => "GROUP_TYPE_MISMATCH",
             Self::Core(CoreError::InvalidGroupTypeFile(_)) => "INVALID_GROUP_TYPE_FILE",
@@ -107,6 +108,7 @@ impl AiError {
             "INVALID_PALETTE_INDEX" => "Use a palette index between 1 and 255.",
             "OUT_OF_BOUNDS" => "Keep voxel coordinates within [-256, 256].",
             "VIEW_RENDERER_READ_ONLY" => "Exit View Renderer mode via viewport_set_view_renderer(active=false) before mutating the scene.",
+            "LOCKED_NODE_OR_GROUP" => "Unlock the target node or studio group via scene_node(action=\"set_node_locked\"|\"set_group_locked\", locked=false) before mutating.",
             "GROUP_TYPE_MISMATCH" => "Ensure the target node kind, polygon tier, or operation complies with the group's type_file (pixel, voxel, low-poly, low-mid-poly, mid-poly, mid-high-poly).",
             "INVALID_GROUP_TYPE_FILE" => "Use one of: pixel, voxel, low-poly, low-mid-poly, mid-poly, mid-high-poly (high-poly is not supported).",
             "INVALID_GROUP_PATH" => "Use a canonical relative POSIX group path like 'group-scene' or 'group-scenes/<group>' without '..' or leading/trailing '/'.",

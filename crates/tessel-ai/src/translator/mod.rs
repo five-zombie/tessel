@@ -66,6 +66,7 @@ fn handles_node_name_natively(name: &str) -> bool {
             | "set_node_transform"
             | "scene_delete_node"
             | "scene_set_node_visibility"
+            | "scene_set_node_locked"
             | "scene_set_parent"
             | "scene_raycast"
             | "scene_snap_to_surface"
@@ -226,8 +227,10 @@ pub(crate) fn execute_tool_call_with_runtime(
     let resolved_buf = maybe_resolve_node_name_arg(name, args, scene)?;
     let args = resolved_buf.as_ref().unwrap_or(args);
 
-    // Centralized MF6 guards: enforce View Renderer strict read-only lock & group `type_file` contracts.
+    // Centralized Studio Invariant Gate pre-checks (TS1): View Renderer lock, locked nodes/groups,
+    // and group `type_file` contracts.
     guards::enforce_view_renderer_guard(name, args, scene)?;
+    guards::enforce_locked_guard(name, args, scene, explicit_group_path)?;
     let target_group = guards::enforce_type_file_guard(name, args, scene, explicit_group_path)?;
 
     let should_sync_refs = !scene.render_refs.is_empty()
@@ -240,6 +243,7 @@ pub(crate) fn execute_tool_call_with_runtime(
                 | "project_convert_legacy"
                 | "scene_create_studio_group"
                 | "scene_set_group_type_file"
+                | "scene_set_group_locked"
                 | "tessel_change"
                 | "scene_batch"
         );
@@ -272,7 +276,14 @@ pub(crate) fn execute_tool_call_with_runtime(
                 | "project_restore"
                 | "project_convert_legacy"
         );
+    let use_atomic_mutation_gate = should_mirror_direct_history
+        && !history.is_in_rollback_batch()
+        && !name.starts_with("workspace_")
+        && (!guards::is_allowed_in_view_renderer(name, args) || name == "project_checkpoint");
     let seq_before = history.execute_seq();
+    if use_atomic_mutation_gate {
+        history.begin_rollback_batch(scene)?;
+    }
 
     let result = if name == "tessel_change" {
         tessel_change::execute_tessel_change(
@@ -415,43 +426,88 @@ pub(crate) fn execute_tool_call_with_runtime(
     };
 
     let mut synced_groups = Vec::new();
-    if result.is_ok() && should_sync_refs {
-        synced_groups = guards::sync_render_refs_after_tool(
-            name,
-            scene,
-            &before_ids,
-            target_group.as_ref(),
-            touched_node_hint,
-        );
-    }
-    if let Ok(ref val) = result {
-        if should_mirror_direct_history && !history.is_in_diff_batch() {
-            let seq_after = history.execute_seq();
-            if seq_after > seq_before {
-                history.coalesce_undo_since_seq(seq_before);
-                let inferred_group = target_group
-                    .clone()
-                    .or_else(|| synced_groups.first().cloned())
-                    .or_else(|| {
-                        let nid = val
-                            .get("node_id")
-                            .and_then(Value::as_u64)
-                            .map(NodeId)
-                            .or(touched_node_hint)?;
-                        scene.group_path_for_node(nid).cloned()
-                    });
-                let ts_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as u64);
-                history.record_undo_since_seq_to_tessel_change(
-                    seq_before,
-                    seq_after,
-                    inferred_group,
-                    ts_ms,
+    let result = match result {
+        Ok(val) => {
+            if should_sync_refs {
+                synced_groups = guards::sync_render_refs_after_tool(
+                    name,
+                    scene,
+                    &before_ids,
+                    target_group.as_ref(),
+                    touched_node_hint,
                 );
             }
+            if use_atomic_mutation_gate {
+                if let Err(inv_err) = guards::post_validate_studio_invariants(scene) {
+                    let _ = history.rollback_batch(scene);
+                    Err(inv_err)
+                } else {
+                    let seq_after = history.execute_seq();
+                    if seq_after > seq_before {
+                        history.coalesce_undo_since_seq(seq_before);
+                    }
+                    history.commit_rollback_batch(scene)?;
+                    if seq_after > seq_before {
+                        let inferred_group = target_group
+                            .clone()
+                            .or_else(|| synced_groups.first().cloned())
+                            .or_else(|| {
+                                let nid = val
+                                    .get("node_id")
+                                    .and_then(Value::as_u64)
+                                    .map(NodeId)
+                                    .or(touched_node_hint)?;
+                                scene.group_path_for_node(nid).cloned()
+                            });
+                        let ts_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        history.record_undo_since_seq_to_tessel_change(
+                            seq_before,
+                            seq_after,
+                            inferred_group,
+                            ts_ms,
+                        );
+                    }
+                    Ok(val)
+                }
+            } else {
+                if should_mirror_direct_history && !history.is_in_diff_batch() {
+                    let seq_after = history.execute_seq();
+                    if seq_after > seq_before {
+                        history.coalesce_undo_since_seq(seq_before);
+                        let inferred_group = target_group
+                            .clone()
+                            .or_else(|| synced_groups.first().cloned())
+                            .or_else(|| {
+                                let nid = val
+                                    .get("node_id")
+                                    .and_then(Value::as_u64)
+                                    .map(NodeId)
+                                    .or(touched_node_hint)?;
+                                scene.group_path_for_node(nid).cloned()
+                            });
+                        let ts_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        history.record_undo_since_seq_to_tessel_change(
+                            seq_before,
+                            seq_after,
+                            inferred_group,
+                            ts_ms,
+                        );
+                    }
+                }
+                Ok(val)
+            }
         }
-    }
+        Err(err) => {
+            if use_atomic_mutation_gate {
+                let _ = history.rollback_batch(scene);
+            }
+            Err(err)
+        }
+    };
 
     // GS4: Self-healing validation errors attach the compact action signature and describe pointer.
     match result {
@@ -583,6 +639,7 @@ fn render_ref_summary_json(entry: &tessel_core::RenderRefEntry) -> Value {
         "batching_mode": entry.batching_mode,
         "collision_profile": entry.collision_profile,
         "dirty": entry.dirty,
+        "locked": entry.locked,
     })
 }
 
@@ -645,6 +702,7 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                     "name": n.name,
                     "kind": format!("{:?}", n.kind),
                     "visible": n.visible,
+                    "locked": scene.is_node_locked(n.id),
                     "parent": n.parent.map(|p| p.0),
                 });
                 if let Some(wb) = world_bounds {
@@ -779,6 +837,8 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                 "kind": n.kind.entity_label_for_tier(Some(node_tf)),
                 "type_file": node_tf.as_str(),
                 "visible": n.visible,
+                "locked": scene.is_node_locked(n.id),
+                "effectively_locked": scene.is_node_effectively_locked(n.id),
                 "skinned": skinned,
                 "parent": n.parent.map(|p| p.0),
                 "position": n.transform.translation.to_array(),

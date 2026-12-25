@@ -110,6 +110,7 @@ pub(super) fn try_apply(
             };
 
             let node = scene.nodes.remove(id).ok_or(CoreError::NodeNotFound(*id))?;
+            let previous_locked = scene.locked_nodes.remove(id);
             let removed_render_ref = studio_group_to_remove.and_then(|gp| {
                 scene
                     .render_refs
@@ -221,6 +222,7 @@ pub(super) fn try_apply(
                 previous_decal,
                 previous_render_refs,
                 removed_render_ref,
+                previous_locked,
             };
             if let Some(prev_sa) = previous_scene_animation {
                 UndoDelta::Transaction(vec![
@@ -294,12 +296,30 @@ pub(super) fn try_apply(
             } else {
                 Vec::new()
             };
+            let deduped_name = if scene.is_studio_workspace() {
+                let current_name = scene
+                    .nodes
+                    .get(node_id)
+                    .ok_or(CoreError::NodeNotFound(*node_id))?
+                    .name
+                    .clone();
+                let next = crate::scene::allocate_unique_sibling_name(
+                    scene,
+                    *parent,
+                    &current_name,
+                    Some(*node_id),
+                )?;
+                (next != current_name).then_some(next)
+            } else {
+                None
+            };
             let node = scene
                 .nodes
                 .get_mut(node_id)
                 .ok_or(CoreError::NodeNotFound(*node_id))?;
             let previous = node.parent;
             node.parent = *parent;
+            let previous_name = deduped_name.map(|next| std::mem::replace(&mut node.name, next));
 
             let mut moved_render_refs = Vec::new();
             if let Some((old_gp_opt, target_gp)) = studio_reparent_move {
@@ -333,6 +353,21 @@ pub(super) fn try_apply(
                 node_id: *node_id,
                 previous,
                 moved_render_refs,
+                previous_name,
+            }
+        }
+        Command::SetNodeLocked { node_id, locked } => {
+            if !scene.nodes.contains_key(node_id) {
+                return Err(CoreError::NodeNotFound(*node_id));
+            }
+            let previous = if *locked {
+                !scene.locked_nodes.insert(*node_id)
+            } else {
+                scene.locked_nodes.remove(node_id)
+            };
+            UndoDelta::RestoreNodeLocked {
+                node_id: *node_id,
+                previous,
             }
         }
         Command::CreateGroupNode {
@@ -397,7 +432,7 @@ pub(super) fn try_apply(
             {
                 return Err(CoreError::OutOfBounds);
             }
-            let next_name = match name {
+            let raw_next_name = match name {
                 Some(custom) => crate::scene::validate_node_name(custom)?,
                 None => {
                     let base: String = source
@@ -407,6 +442,16 @@ pub(super) fn try_apply(
                         .collect();
                     format!("{base} Copy")
                 }
+            };
+            let next_name = if scene.is_studio_workspace() {
+                crate::scene::allocate_unique_sibling_name(
+                    scene,
+                    source.parent,
+                    &raw_next_name,
+                    None,
+                )?
+            } else {
+                raw_next_name
             };
             let id = scene.allocate_node_id();
             let previous_selection = scene.selected_node;
@@ -481,6 +526,23 @@ pub(super) fn try_apply(
         }
         Command::RenameNode { node_id, name } => {
             let validated = crate::scene::validate_node_name(name)?;
+            let parent = scene
+                .nodes
+                .get(node_id)
+                .ok_or(CoreError::NodeNotFound(*node_id))?
+                .parent;
+            if scene.is_studio_workspace() {
+                let collides = scene
+                    .nodes
+                    .iter()
+                    .any(|(&nid, n)| nid != *node_id && n.parent == parent && n.name == validated);
+                if collides {
+                    return Err(CoreError::StudioHierarchyViolation(format!(
+                        "cannot rename node {} to '{}': sibling node with that name already exists under parent {:?}",
+                        node_id.0, validated, parent
+                    )));
+                }
+            }
             let node = scene
                 .nodes
                 .get_mut(node_id)
@@ -492,10 +554,52 @@ pub(super) fn try_apply(
             }
         }
         Command::ClearScene => {
-            let node_ids: Vec<NodeId> = scene.nodes.keys().copied().collect();
-            let mut deltas = Vec::with_capacity(node_ids.len() + 2);
-            for id in node_ids {
-                deltas.push(Command::DeleteNode(id).apply(scene)?);
+            // Delete deepest descendants first so .tesselstudio MainGroup -> ChildGroup -> Leaf
+            // deletion invariants succeed atomically without failing mid-way (`TS1`).
+            let mut node_depths: Vec<(usize, NodeId)> = scene
+                .nodes
+                .keys()
+                .copied()
+                .map(|nid| {
+                    let mut depth = 0usize;
+                    let mut curr = scene.nodes.get(&nid).and_then(|n| n.parent);
+                    while let Some(pid) = curr {
+                        if depth >= crate::scene::MAX_NODE_HIERARCHY_DEPTH {
+                            break;
+                        }
+                        depth += 1;
+                        curr = scene.nodes.get(&pid).and_then(|n| n.parent);
+                    }
+                    (depth, nid)
+                })
+                .collect();
+            node_depths.sort_by(|(da, ida), (db, idb)| db.cmp(da).then_with(|| idb.cmp(ida)));
+
+            let mut deltas = Vec::with_capacity(node_depths.len() + scene.render_refs.len() + 4);
+            for (_, id) in node_depths {
+                match Command::DeleteNode(id).apply(scene) {
+                    Ok(d) => deltas.push(d),
+                    Err(err) => {
+                        for prev in deltas.into_iter().rev() {
+                            let _ = prev.revert(scene);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            // Clear any remaining studio render_refs (e.g. empty dangling refs) cleanly so studio
+            // hierarchy remains valid post-clear and restores losslessly on Undo.
+            if scene.is_studio_workspace() && !scene.render_refs.is_empty() {
+                let remaining_paths: Vec<crate::scene::GroupPath> =
+                    scene.render_refs.keys().cloned().collect();
+                for gp in remaining_paths {
+                    if let Some(prev) = scene.render_refs.remove(&gp) {
+                        deltas.push(UndoDelta::RestoreRenderRef {
+                            group_path: gp,
+                            previous: Some(prev),
+                        });
+                    }
+                }
             }
             let prev_rig = scene.character_rig.take();
             if prev_rig.is_some() {

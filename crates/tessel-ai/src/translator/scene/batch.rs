@@ -415,6 +415,7 @@ pub(super) fn execute(
                                 | AiError::WorkspaceNotFound
                                 | AiError::WorkspaceMismatch
                                 | AiError::Core(tessel_core::CoreError::ViewRendererReadOnly)
+                                | AiError::Core(tessel_core::CoreError::LockedNodeOrGroup(_))
                                 | AiError::Core(tessel_core::CoreError::GroupTypeMismatch { .. })
                                 | AiError::Core(tessel_core::CoreError::InvalidGroupTypeFile(_))
                                 | AiError::Core(tessel_core::CoreError::InvalidGroupPath(_))
@@ -448,6 +449,13 @@ pub(super) fn execute(
                 }
             }
 
+            if batch_err.is_none() && !dry_run {
+                if let Err(inv_err) =
+                    crate::translator::guards::post_validate_studio_invariants(work_scene)
+                {
+                    batch_err = Some(inv_err);
+                }
+            }
             if let Some(err) = batch_err {
                 if using_delta_journal {
                     let _ = work_history.rollback_batch(work_scene);

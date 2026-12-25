@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::CoreError;
 use crate::scene::{
     is_ancestor_or_self, validate_node_name, GroupPath, GroupTypeFile, NodeId, NodeKind,
-    RenderRefEntry, SceneNode, SceneState, Transform, MAX_NODE_HIERARCHY_DEPTH,
+    RenderRefEntry, SceneNode, SceneState, Transform, MAX_NODE_HIERARCHY_DEPTH, MAX_NODE_NAME_LEN,
 };
 
 fn studio_err(msg: impl Into<String>) -> CoreError {
@@ -134,6 +134,55 @@ fn sanitize_studio_segment(raw: &str) -> String {
     } else {
         trimmed
     }
+}
+
+/// Allocates a deterministic sibling-unique node name under `parent` (`TS1`).
+///
+/// Validates `desired` with [`validate_node_name`], returning it unchanged if no sibling node
+/// under `parent` (excluding `exclude_node`) already uses that exact name; otherwise appends
+/// `_2`, `_3`, ... while respecting [`MAX_NODE_NAME_LEN`].
+pub fn allocate_unique_sibling_name(
+    scene: &SceneState,
+    parent: Option<NodeId>,
+    desired: &str,
+    exclude_node: Option<NodeId>,
+) -> Result<String, CoreError> {
+    let base = validate_node_name(desired)?;
+    let taken = |cand: &str| -> bool {
+        scene
+            .nodes
+            .iter()
+            .any(|(&nid, n)| exclude_node != Some(nid) && n.parent == parent && n.name == cand)
+    };
+    if !taken(&base) {
+        return Ok(base);
+    }
+    for suffix in 2u32..100_000 {
+        let tail = format!("_{suffix}");
+        let max_base = MAX_NODE_NAME_LEN.saturating_sub(tail.len());
+        let prefix: String = base.chars().take(max_base).collect();
+        let candidate = format!("{prefix}{tail}");
+        if !taken(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(CoreError::OutOfBounds)
+}
+
+/// Pure domain validator verifying that no two sibling nodes under the same `parent` share
+/// the same name in a `.tesselstudio` scene (`TS1`).
+pub fn validate_studio_unique_sibling_names(scene: &SceneState) -> Result<(), CoreError> {
+    let mut seen: BTreeMap<(Option<NodeId>, &str), NodeId> = BTreeMap::new();
+    for (&nid, node) in &scene.nodes {
+        let key = (node.parent, node.name.as_str());
+        if let Some(prev_id) = seen.insert(key, nid) {
+            return Err(studio_err(format!(
+                "duplicate sibling node name '{}' under parent {:?} (nodes {} and {})",
+                node.name, node.parent, prev_id.0, nid.0
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Pure domain validator enforcing the strict `.tesselstudio` 3-level hierarchy:
@@ -521,7 +570,7 @@ pub fn wrap_nodes_into_studio_main_child(
 ) -> Result<(GroupPath, GroupPath, NodeId, NodeId), CoreError> {
     let main_gp = next_unique_studio_group_path(scene, None, main_segment)?;
     let child_gp = next_unique_studio_group_path(scene, Some(&main_gp), child_segment)?;
-    let valid_main_label = validate_node_name(main_label)?;
+    let valid_main_label = allocate_unique_sibling_name(scene, None, main_label, None)?;
     let valid_child_label = validate_node_name(child_label)?;
 
     for &mid in member_ids {

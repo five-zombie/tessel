@@ -2188,7 +2188,12 @@ mod tests {
         let insp_val: Value =
             serde_json::from_str(insp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(insp_val["group_count"], 2);
-        assert_eq!(insp_val["active_turns"], 2);
+        // TS1 unified TesselChangeHistory captures the 4 StudioGlobal CreateStudioGroup setup turns
+        // plus the 2 per-group SceneBurst turns (1 in alpha/props, 1 in beta/props).
+        assert_eq!(insp_val["active_turns"], 6);
+        let groups_arr = insp_val["groups"].as_array().unwrap();
+        assert_eq!(groups_arr.len(), 2);
+        assert!(groups_arr.iter().all(|g| g["active_turns"] == 1));
 
         // Per-group undo on alpha removes AlphaBox while keeping BetaBox intact
         let undo_a = server

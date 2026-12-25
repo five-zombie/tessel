@@ -105,6 +105,19 @@ pub(super) fn try_apply(
                 previous,
             }
         }
+        Command::SetGroupLocked { group_path, locked } => {
+            let entry_mut = scene
+                .render_refs
+                .get_mut(group_path)
+                .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
+            let previous = entry_mut.locked;
+            entry_mut.locked = *locked;
+            entry_mut.dirty = true;
+            UndoDelta::RestoreGroupLocked {
+                group_path: group_path.clone(),
+                previous,
+            }
+        }
         Command::ImportModuleGroup {
             group_path,
             type_file,
@@ -309,17 +322,22 @@ pub(super) fn try_apply(
             }
 
             let previous_selection = scene.selected_node;
+            let previous_studio_workspace = scene.studio_workspace;
+            let had_no_prior_nodes = scene.nodes.is_empty();
             let previous_render_ref = scene.render_refs.get(group_path).cloned().map(Box::new);
             let main_group_path = main_group_plan.as_ref().map(|(mgp, _)| mgp.clone());
             let previous_main_render_ref = main_group_path
                 .as_ref()
                 .and_then(|mgp| scene.render_refs.get(mgp).cloned())
                 .map(Box::new);
+            let is_studio_import = group_path.is_studio_group();
 
             let mut inserted_ids =
                 Vec::with_capacity(nodes.len() + usize::from(create_main_group.is_some()));
             let (effective_root_parent, effective_child_root_transform) =
                 if let Some((ref main_gp, Some(ref main_name))) = main_group_plan {
+                    let unique_main_name =
+                        crate::scene::allocate_unique_sibling_name(scene, None, main_name, None)?;
                     let main_id = scene.allocate_node_id();
                     inserted_ids.push(main_id);
                     let mut main_transform = root_transform.unwrap_or_default();
@@ -329,7 +347,7 @@ pub(super) fn try_apply(
                         main_id,
                         SceneNode {
                             id: main_id,
-                            name: main_name.clone(),
+                            name: unique_main_name,
                             kind: NodeKind::Group,
                             visible: true,
                             parent: None,
@@ -385,7 +403,16 @@ pub(super) fn try_apply(
                     entry.transform
                 };
                 transform.rotation = crate::character::safe_quat_normalize(transform.rotation);
-                let valid_name = crate::scene::validate_node_name(&entry.name)?;
+                let valid_name = if is_studio_import || scene.is_studio_workspace() {
+                    crate::scene::allocate_unique_sibling_name(
+                        scene,
+                        mapped_parent,
+                        &entry.name,
+                        None,
+                    )?
+                } else {
+                    crate::scene::validate_node_name(&entry.name)?
+                };
                 scene.nodes.insert(
                     new_id,
                     SceneNode {
@@ -463,6 +490,9 @@ pub(super) fn try_apply(
                 ref_entry.dirty = true;
                 scene.render_refs.insert(group_path.clone(), ref_entry);
             }
+            if is_studio_import && had_no_prior_nodes {
+                scene.studio_workspace = true;
+            }
             let _ = scene.recompute_render_ref_bounds(group_path);
             if let Some(ref mgp) = main_group_path {
                 let _ = scene.recompute_render_ref_bounds(mgp);
@@ -479,6 +509,7 @@ pub(super) fn try_apply(
                 previous_palette,
                 previous_rig,
                 rig_was_modified,
+                previous_studio_workspace,
             }
         }
         Command::SetStudioWorkspace(enabled) => {
@@ -537,6 +568,8 @@ pub(super) fn try_apply(
                 None
             };
 
+            let valid_name =
+                crate::scene::allocate_unique_sibling_name(scene, parent_node, &valid_name, None)?;
             let mut sanitized_transform = *transform;
             sanitized_transform.rotation =
                 crate::character::safe_quat_normalize(sanitized_transform.rotation);
@@ -719,6 +752,17 @@ pub(super) fn try_apply(
                     if let Some(created) = scene.nodes.get_mut(id) {
                         created.parent = Some(attach_parent);
                     }
+                    if let Some(cur_name) = scene.nodes.get(id).map(|n| n.name.clone()) {
+                        let unique = crate::scene::allocate_unique_sibling_name(
+                            scene,
+                            Some(attach_parent),
+                            &cur_name,
+                            Some(*id),
+                        )?;
+                        if let Some(created) = scene.nodes.get_mut(id) {
+                            created.name = unique;
+                        }
+                    }
                     if let Some(entry) = scene.render_refs.get_mut(child_group_path) {
                         entry.member_node_ids.insert(*id);
                         entry.dirty = true;
@@ -730,6 +774,19 @@ pub(super) fn try_apply(
                         if let Some(created) = scene.nodes.get_mut(&id) {
                             if created.parent.is_none() {
                                 created.parent = Some(attach_parent);
+                            }
+                        }
+                        if let Some((p, cur_name)) =
+                            scene.nodes.get(&id).map(|n| (n.parent, n.name.clone()))
+                        {
+                            let unique = crate::scene::allocate_unique_sibling_name(
+                                scene,
+                                p,
+                                &cur_name,
+                                Some(id),
+                            )?;
+                            if let Some(created) = scene.nodes.get_mut(&id) {
+                                created.name = unique;
                             }
                         }
                         if let Some(entry) = scene.render_refs.get_mut(child_group_path) {

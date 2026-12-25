@@ -356,7 +356,25 @@ impl HistoryStack {
             self.tessel_change_history.truncate_redo();
         }
         self.execute_seq = self.execute_seq.saturating_add(1);
-        let record = HistoryRecord::new(command, delta, self.execute_seq);
+        let tessel_change_id = if !replaces_whole_scene
+            && self.diff_batch_depth == 0
+            && self.rollback_batch.is_none()
+        {
+            let inferred_gp = super::studio_gate::infer_command_group_path(scene, &command, &delta);
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            Some(self.tessel_change_history.record_committed_turn(
+                inferred_gp,
+                command.clone(),
+                delta.clone(),
+                ts_ms,
+            ))
+        } else {
+            None
+        };
+        let record =
+            HistoryRecord::with_change_id(command, delta, tessel_change_id, self.execute_seq);
         self.undo_bytes = self.undo_bytes.saturating_add(record.estimated_bytes);
         self.undo_stack.push(record);
         if let Some(batch) = self.rollback_batch.as_mut() {

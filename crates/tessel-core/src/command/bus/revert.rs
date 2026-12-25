@@ -21,6 +21,7 @@ use super::UndoDelta;
 
 fn remove_node_data(scene: &mut SceneState, id: NodeId) {
     scene.nodes.remove(&id);
+    scene.locked_nodes.remove(&id);
     scene.pixel_canvases.remove(&id);
     scene.voxel_volumes.remove(&id);
     scene.voxel_flipbooks.remove(&id);
@@ -116,6 +117,7 @@ impl UndoDelta {
                 previous_decal,
                 previous_render_refs,
                 removed_render_ref,
+                previous_locked,
             } => {
                 if let Some(canvas) = pixel_canvas {
                     scene.pixel_canvases.insert(node.id, (**canvas).clone());
@@ -131,6 +133,11 @@ impl UndoDelta {
                 }
                 let restored_id = node.id;
                 scene.nodes.insert(restored_id, (**node).clone());
+                if *previous_locked {
+                    scene.locked_nodes.insert(restored_id);
+                } else {
+                    scene.locked_nodes.remove(&restored_id);
+                }
                 if let Some(ext) = previous_extras {
                     scene.node_extras.insert(restored_id, ext.clone());
                 }
@@ -205,12 +212,16 @@ impl UndoDelta {
                 node_id,
                 previous,
                 moved_render_refs,
+                previous_name,
             } => {
                 let node = scene
                     .nodes
                     .get_mut(node_id)
                     .ok_or(CoreError::NodeNotFound(*node_id))?;
                 node.parent = *previous;
+                if let Some(old_name) = previous_name {
+                    node.name = old_name.clone();
+                }
                 for (sid, prev_owner, new_owner) in moved_render_refs {
                     if let Some(new_entry) = scene.render_refs.get_mut(new_owner) {
                         new_entry.member_node_ids.remove(sid);
@@ -1092,6 +1103,27 @@ impl UndoDelta {
                 entry.type_file = *previous;
                 entry.dirty = true;
             }
+            Self::RestoreNodeLocked { node_id, previous } => {
+                if !scene.nodes.contains_key(node_id) {
+                    return Err(CoreError::NodeNotFound(*node_id));
+                }
+                if *previous {
+                    scene.locked_nodes.insert(*node_id);
+                } else {
+                    scene.locked_nodes.remove(node_id);
+                }
+            }
+            Self::RestoreGroupLocked {
+                group_path,
+                previous,
+            } => {
+                let entry = scene
+                    .render_refs
+                    .get_mut(group_path)
+                    .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
+                entry.locked = *previous;
+                entry.dirty = true;
+            }
             Self::RemoveImportedModuleGroup {
                 inserted_ids,
                 group_path,
@@ -1102,10 +1134,12 @@ impl UndoDelta {
                 previous_palette,
                 previous_rig,
                 rig_was_modified,
+                previous_studio_workspace,
             } => {
                 for id in inserted_ids.iter().rev() {
                     remove_node_data(scene, *id);
                 }
+                scene.studio_workspace = *previous_studio_workspace;
                 match previous_render_ref {
                     Some(prev_entry) => {
                         scene

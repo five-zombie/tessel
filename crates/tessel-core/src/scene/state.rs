@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -1342,6 +1342,13 @@ pub struct SceneState {
     /// (`Command::CreateInStudioChildGroup`) during atomic child insertion.
     #[serde(skip)]
     pub(crate) bypass_studio_create_guard: bool,
+    /// Reentrancy depth counter for the centralized Studio Invariant Gate so post-invariant checks
+    /// run atomically at the outermost command/transaction boundary (`TS1`).
+    #[serde(skip)]
+    pub(crate) studio_gate_depth: usize,
+    /// Node IDs explicitly locked against edits, reparenting, transforms, and deletion (`TS1`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub locked_nodes: BTreeSet<NodeId>,
     /// Modular per-group render, occlusion, batching, collision, and `type_file` index (`studio/ref`).
     #[serde(default)]
     pub render_refs: BTreeMap<GroupPath, RenderRefEntry>,
@@ -1562,6 +1569,8 @@ impl SceneState {
             studio_workspace: false,
             virtual_studio_isolated: false,
             bypass_studio_create_guard: false,
+            studio_gate_depth: 0,
+            locked_nodes: BTreeSet::new(),
             render_refs: BTreeMap::new(),
             view_renderer: ViewRendererState::default(),
             nodes: BTreeMap::new(),
@@ -1678,6 +1687,67 @@ impl SceneState {
     /// Returns `true` when strict read-only `View Renderer` walkthrough mode is active (`§5.1`).
     pub const fn is_view_renderer_locked(&self) -> bool {
         self.view_renderer.active
+    }
+
+    /// Returns `true` when `node_id` itself is explicitly locked (`TS1`).
+    pub fn is_node_locked(&self, node_id: NodeId) -> bool {
+        self.locked_nodes.contains(&node_id)
+    }
+
+    /// Returns `true` when `group_path` (or its enclosing studio `MainGroup`, or their anchor root
+    /// nodes) is locked against mutations (`TS1`).
+    pub fn is_group_effectively_locked(&self, group_path: &GroupPath) -> bool {
+        if let Some(entry) = self.render_refs.get(group_path) {
+            if entry.locked
+                || entry
+                    .root_node_id
+                    .is_some_and(|rid| self.locked_nodes.contains(&rid))
+            {
+                return true;
+            }
+        }
+        if let Some(main_gp) = group_path.studio_main_group() {
+            if &main_gp != group_path {
+                if let Some(main_entry) = self.render_refs.get(&main_gp) {
+                    if main_entry.locked
+                        || main_entry
+                            .root_node_id
+                            .is_some_and(|rid| self.locked_nodes.contains(&rid))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when `node_id`, any ancestor in its parent chain, or its owning studio
+    /// `ChildGroup`/`MainGroup` is locked against mutations (`TS1`).
+    pub fn is_node_effectively_locked(&self, node_id: NodeId) -> bool {
+        let mut curr = Some(node_id);
+        let mut hops = 0usize;
+        while let Some(nid) = curr {
+            if hops >= MAX_NODE_HIERARCHY_DEPTH {
+                break;
+            }
+            if self.locked_nodes.contains(&nid) {
+                return true;
+            }
+            curr = self.nodes.get(&nid).and_then(|n| n.parent);
+            hops += 1;
+        }
+        if let Some(gp) = self.group_path_for_node(node_id) {
+            if self.is_group_effectively_locked(gp) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if any node or registered studio group in the scene is currently locked (`TS1`).
+    pub fn has_any_locked_node_or_group(&self) -> bool {
+        !self.locked_nodes.is_empty() || self.render_refs.values().any(|e| e.locked)
     }
 
     /// Returns `true` when this scene is a `.tesselstudio` assembly workspace governed by strict
@@ -2205,7 +2275,7 @@ impl SceneState {
     /// bumping `revision` so the caller can restore and commit a single atomic `Command` on release (`UX3`).
     /// Strictly blocked while `View Renderer` read-only mode is active.
     pub fn preview_mesh_vertices(&mut self, id: NodeId, vertices: &[glam::Vec3]) {
-        if self.view_renderer.active {
+        if self.view_renderer.active || self.is_node_effectively_locked(id) {
             return;
         }
         let Some(mesh_arc) = self.lowpoly_meshes.get_mut(&id) else {
@@ -2250,7 +2320,7 @@ impl SceneState {
     /// so the caller can restore and commit a single `Command::SetNodeTransform` on drag release.
     /// Strictly blocked while `View Renderer` read-only mode is active (`§5.1`).
     pub fn preview_node_transform(&mut self, id: NodeId, transform: Transform) {
-        if self.view_renderer.active {
+        if self.view_renderer.active || self.is_node_effectively_locked(id) {
             return;
         }
         if let Some(node) = self.nodes.get_mut(&id) {

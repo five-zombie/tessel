@@ -764,6 +764,16 @@ pub enum Command {
         node_id: NodeId,
         visible: bool,
     },
+    /// Locks or unlocks a specific node (and transitively its descendants) against edits (`TS1`).
+    SetNodeLocked {
+        node_id: NodeId,
+        locked: bool,
+    },
+    /// Locks or unlocks a studio group (`MainGroup` or `ChildGroup`) against edits (`TS1`).
+    SetGroupLocked {
+        group_path: crate::scene::GroupPath,
+        locked: bool,
+    },
     RenameNode {
         node_id: NodeId,
         name: String,
@@ -1223,6 +1233,7 @@ pub enum UndoDelta {
         previous_decal: Option<crate::scene::DecalNode>,
         previous_render_refs: Vec<(crate::scene::GroupPath, bool, bool)>,
         removed_render_ref: Option<(crate::scene::GroupPath, Box<crate::scene::RenderRefEntry>)>,
+        previous_locked: bool,
     },
     RestoreSelection(Option<NodeId>),
     RestoreNodeTransform {
@@ -1237,6 +1248,7 @@ pub enum UndoDelta {
             Option<crate::scene::GroupPath>,
             crate::scene::GroupPath,
         )>,
+        previous_name: Option<String>,
     },
     RestoreLightDirection {
         azimuth: f32,
@@ -1445,6 +1457,14 @@ pub enum UndoDelta {
         node_id: NodeId,
         previous: bool,
     },
+    RestoreNodeLocked {
+        node_id: NodeId,
+        previous: bool,
+    },
+    RestoreGroupLocked {
+        group_path: crate::scene::GroupPath,
+        previous: bool,
+    },
     RestoreNodeName {
         node_id: NodeId,
         previous: String,
@@ -1601,6 +1621,7 @@ pub enum UndoDelta {
         previous_palette: Vec<(PaletteIndex, Option<PaletteEntry>)>,
         previous_rig: Option<Box<CharacterRig>>,
         rig_was_modified: bool,
+        previous_studio_workspace: bool,
     },
     RestoreStudioWorkspace(bool),
     RemoveStudioGroup {
@@ -1620,7 +1641,11 @@ pub(super) fn insert_validated_scene_node(
     parent: Option<NodeId>,
     transform: Transform,
 ) -> Result<(NodeId, Option<NodeId>), CoreError> {
-    let name = crate::scene::validate_node_name(raw_name)?;
+    let name = if scene.is_studio_workspace() && !scene.bypass_studio_create_guard {
+        crate::scene::allocate_unique_sibling_name(scene, parent, raw_name, None)?
+    } else {
+        crate::scene::validate_node_name(raw_name)?
+    };
     let studio_target_child_gp = if scene.is_studio_workspace() && !scene.bypass_studio_create_guard
     {
         let Some(pid) = parent else {
@@ -1689,14 +1714,26 @@ impl Command {
         matches!(self, Self::SetViewRenderer { .. })
     }
 
-    /// Applies this command to `scene`, returning an `UndoDelta` for deterministic undo.
+    /// Applies this command to `scene` through the centralized Studio Invariant Gate (`TS1`),
+    /// returning an `UndoDelta` for deterministic undo and atomically rolling back on violation.
     pub fn apply(&self, scene: &mut SceneState) -> Result<UndoDelta, CoreError> {
-        if scene.view_renderer.active
-            && !self.allowed_in_view_renderer()
-            && !matches!(self, Self::Transaction(_))
-        {
-            return Err(CoreError::ViewRendererReadOnly);
+        crate::command::studio_gate::pre_check_command(self, scene)?;
+        let outer = scene.studio_gate_depth == 0;
+        scene.studio_gate_depth = scene.studio_gate_depth.saturating_add(1);
+        let apply_res = self.apply_inner(scene);
+        scene.studio_gate_depth = scene.studio_gate_depth.saturating_sub(1);
+        let delta = apply_res?;
+        if outer {
+            if let Err(err) = crate::command::studio_gate::post_check_studio_invariants(scene, self)
+            {
+                let _ = delta.revert(scene);
+                return Err(err);
+            }
         }
+        Ok(delta)
+    }
+
+    fn apply_inner(&self, scene: &mut SceneState) -> Result<UndoDelta, CoreError> {
         match self {
             Self::SetMode(..)
             | Self::CreateNode { .. }
@@ -1704,6 +1741,8 @@ impl Command {
             | Self::SelectNode(..)
             | Self::SetNodeTransform { .. }
             | Self::SetNodeParent { .. }
+            | Self::SetNodeLocked { .. }
+            | Self::SetGroupLocked { .. }
             | Self::SetLightDirection { .. }
             | Self::SetShadingMode(..)
             | Self::SetDraftMode(..)
@@ -2020,7 +2059,9 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         | UndoDelta::RestorePostProcess { .. }
         | UndoDelta::RestoreSumieSettings(..)
         | UndoDelta::RestoreViewRenderer(..)
-        | UndoDelta::RestoreStudioRenderConfig(..) => {
+        | UndoDelta::RestoreStudioRenderConfig(..)
+        | UndoDelta::RestoreNodeLocked { .. }
+        | UndoDelta::RestoreGroupLocked { .. } => {
             scene.bump_render_settings_gen();
         }
         UndoDelta::RestoreRenderRef { .. } | UndoDelta::RestoreGroupTypeFile { .. } => {

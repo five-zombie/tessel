@@ -67,6 +67,8 @@ pub(super) fn execute(
         | "scene_duplicate_node"
         | "scene_instance_node"
         | "scene_set_node_visibility"
+        | "scene_set_node_locked"
+        | "scene_set_group_locked"
         | "scene_diff"
         | "camera_list_bookmarks"
         | "history_undo"

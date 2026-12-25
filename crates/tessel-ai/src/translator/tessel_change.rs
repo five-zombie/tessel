@@ -11,8 +11,8 @@ use tessel_core::{
 };
 
 use super::guards::{
-    enforce_type_file_guard, enforce_view_renderer_guard, sync_render_refs_after_tool,
-    validate_dry_run_disk_write,
+    enforce_locked_guard, enforce_type_file_guard, enforce_view_renderer_guard,
+    post_validate_studio_invariants, sync_render_refs_after_tool, validate_dry_run_disk_write,
 };
 use super::helpers::{
     is_disk_write_tool, parse_opt_bool, parse_opt_usize, resolve_batch_refs,
@@ -336,6 +336,7 @@ pub(super) fn execute_tessel_change(
             } else if locked && !super::guards::is_allowed_in_view_renderer(sub_name, &sub_args) {
                 return Err(AiError::Core(CoreError::ViewRendererReadOnly));
             }
+            enforce_locked_guard(sub_name, &sub_args, scene, explicit_group.as_ref())?;
             if is_disk_write_tool(sub_name) {
                 validate_dry_run_disk_write(
                     sub_name,
@@ -785,6 +786,7 @@ pub(super) fn execute_tessel_change(
                         | AiError::WorkspaceNotFound
                         | AiError::WorkspaceMismatch
                         | AiError::Core(CoreError::ViewRendererReadOnly)
+                        | AiError::Core(CoreError::LockedNodeOrGroup(_))
                         | AiError::Core(CoreError::GroupTypeMismatch { .. })
                         | AiError::Core(CoreError::InvalidGroupTypeFile(_))
                         | AiError::Core(CoreError::InvalidGroupPath(_))
@@ -809,6 +811,12 @@ pub(super) fn execute_tessel_change(
                 }
                 next_idx = abs_idx + 1;
             }
+        }
+    }
+
+    if page_err.is_none() {
+        if let Err(inv_err) = post_validate_studio_invariants(scene) {
+            page_err = Some(inv_err);
         }
     }
 

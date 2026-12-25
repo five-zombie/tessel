@@ -47,6 +47,9 @@ pub enum CoreError {
     #[error("scene is locked read-only while View Renderer mode is active")]
     ViewRendererReadOnly,
 
+    #[error("node or studio group is locked against mutations: {0}")]
+    LockedNodeOrGroup(String),
+
     #[error("invalid group path: {0}")]
     InvalidGroupPath(String),
 

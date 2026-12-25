@@ -1287,5 +1287,30 @@ pub(super) fn scene_tools() -> Vec<Value> {
                 "required": ["event_index"]
             }
         }),
+        json!({
+            "name": "scene_set_node_locked",
+            "description": "Lock or unlock a scene node (and transitively its descendants) against edits, transforms, reparenting, and deletion (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact node name or glob pattern" },
+                    "locked": { "type": "boolean", "description": "True to lock against mutations, false to unlock" }
+                },
+                "required": ["locked"]
+            }
+        }),
+        json!({
+            "name": "scene_set_group_locked",
+            "description": "Lock or unlock a modular studio group (MainGroup or ChildGroup) against mutations and member edits (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group_path": { "type": "string", "description": "Canonical GroupPath (e.g. 'group-scenes/city' or 'group-scenes/city/buildings')" },
+                    "locked": { "type": "boolean", "description": "True to lock group and its members, false to unlock" }
+                },
+                "required": ["group_path", "locked"]
+            }
+        }),
     ]
 }
