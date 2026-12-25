@@ -380,10 +380,10 @@ fn enrich_tool_annotations(tools: &mut [Value]) {
     }
 }
 
-/// Returns all 315 flat legacy tool schemas (retained internally for backward-compatibility
+/// Returns all 317 flat legacy tool schemas (retained internally for backward-compatibility
 /// validation and parity testing).
 pub fn legacy_tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(315);
+    let mut tools = Vec::with_capacity(317);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -585,7 +585,7 @@ mod tests {
         assert!(!names.contains("workspace_list"));
 
         let legacy_defs = super::legacy_tool_definitions();
-        assert_eq!(legacy_defs.len(), 315);
+        assert_eq!(legacy_defs.len(), 317);
         let legacy_names: HashSet<&str> = legacy_defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -4291,7 +4291,7 @@ mod tests {
         let legacy = super::legacy_tool_definitions();
 
         assert_eq!(grouped.len(), 17);
-        assert_eq!(legacy.len(), 315);
+        assert_eq!(legacy.len(), 317);
 
         let grouped_bytes = serde_json::to_vec(&grouped)
             .expect("serialize grouped tools")
@@ -4357,7 +4357,7 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|n| n.as_str()).map(|n| (n, d)))
             .collect();
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 315);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 317);
 
         for entry in GROUPED_TOOL_DISPATCH {
             let desc = super::schema_registry::describe_action(entry.group, entry.action, None)
@@ -4452,8 +4452,8 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(legacy_names.len(), 315);
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 315);
+        assert_eq!(legacy_names.len(), 317);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 317);
 
         let mut seen_group_actions = HashSet::new();
         let mut seen_legacy = HashSet::new();
@@ -6657,5 +6657,277 @@ mod tests {
             &export_dir,
         )
         .is_err());
+    }
+
+    #[test]
+    fn dt3_voxel_convert_to_poly_mesh_convert_poly_tier_and_preflight_tier_group_budgets() {
+        use tessel_core::{GroupPath, GroupTypeFile};
+
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_dt3_mcp_test");
+
+        // 1. Setup mixed `.tesselstudio` scene with pixel, voxel, low-poly, and mid-poly Child Groups.
+        execute_tool_call(
+            "project",
+            &json!({ "action": "new", "workspace_kind": "tesselstudio" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("new tesselstudio");
+
+        for (child, tf) in [
+            ("voxels", "voxel"),
+            ("low_props", "low-poly"),
+            ("mid_hero", "mid-poly"),
+            ("sprites", "pixel"),
+        ] {
+            execute_tool_call(
+                "scene_node",
+                &json!({
+                    "action": "create_studio_group",
+                    "main_group_name": "world",
+                    "child_group_name": child,
+                    "type_file": tf
+                }),
+                &mut scene,
+                &mut history,
+                &export_dir,
+            )
+            .unwrap_or_else(|e| panic!("create child {child}: {e}"));
+        }
+
+        // Create voxel volume and fill a 3x3x3 block.
+        let vx = execute_tool_call(
+            "voxel",
+            &json!({
+                "action": "create_volume",
+                "name": "SculptBlock",
+                "group_path": "group-scenes/world/voxels"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create voxel");
+        let vx_id = vx["node_id"].as_u64().unwrap();
+        execute_tool_call(
+            "voxel",
+            &json!({
+                "action": "fill_box",
+                "node_id": vx_id,
+                "min": [0, 0, 0],
+                "max": [2, 2, 2],
+                "palette_index": 4
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("fill voxel box");
+
+        // 2. `voxel(action="convert_to_poly")` targeting an explicit mid-poly Child Group.
+        let conv = execute_tool_call(
+            "voxel",
+            &json!({
+                "action": "convert_to_poly",
+                "node_id": vx_id,
+                "name": "HeroMidMesh",
+                "target_type_file": "mid-poly",
+                "target_group_path": "group-scenes/world/mid_hero",
+                "mode": "greedy"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("voxel.convert_to_poly -> mid-poly Child Group");
+        assert_eq!(conv["target_type_file"], json!("mid-poly"));
+        assert_eq!(conv["max_triangles_per_mesh"], json!(100_000));
+        assert_eq!(conv["group_path"], json!("group-scenes/world/mid_hero"));
+        let hero_id = conv["new_node_id"].as_u64().unwrap();
+        assert_eq!(
+            scene.group_path_for_node(tessel_core::NodeId(hero_id)),
+            Some(&GroupPath::new("group-scenes/world/mid_hero").unwrap())
+        );
+
+        // Reject mismatched target_type_file vs target_group_path and reject non-poly targets.
+        assert!(execute_tool_call(
+            "voxel",
+            &json!({
+                "action": "convert_to_poly",
+                "node_id": vx_id,
+                "target_type_file": "low-poly",
+                "target_group_path": "group-scenes/world/mid_hero"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert!(execute_tool_call(
+            "voxel",
+            &json!({
+                "action": "convert_to_poly",
+                "node_id": vx_id,
+                "target_type_file": "high-poly"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+
+        // 3. `mesh_edit(action="convert_poly_tier")` migrating across Child Groups + Undo/Redo.
+        let migrated = execute_tool_call(
+            "mesh_edit",
+            &json!({
+                "action": "convert_poly_tier",
+                "node_id": hero_id,
+                "target_type_file": "low-poly",
+                "target_group_path": "group-scenes/world/low_props",
+                "update_shading": true
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_edit.convert_poly_tier mid-poly -> low-poly Child Group");
+        assert_eq!(migrated["from_type_file"], json!("mid-poly"));
+        assert_eq!(migrated["to_type_file"], json!("low-poly"));
+        assert_eq!(
+            migrated["group_path"],
+            json!("group-scenes/world/low_props")
+        );
+        assert_eq!(
+            scene.group_path_for_node(tessel_core::NodeId(hero_id)),
+            Some(&GroupPath::new("group-scenes/world/low_props").unwrap())
+        );
+
+        // Undo restores original group membership cleanly.
+        history.undo(&mut scene).expect("undo convert_poly_tier");
+        assert_eq!(
+            scene.group_path_for_node(tessel_core::NodeId(hero_id)),
+            Some(&GroupPath::new("group-scenes/world/mid_hero").unwrap())
+        );
+        history.redo(&mut scene).expect("redo convert_poly_tier");
+        assert_eq!(
+            scene.group_path_for_node(tessel_core::NodeId(hero_id)),
+            Some(&GroupPath::new("group-scenes/world/low_props").unwrap())
+        );
+
+        // 4. `mesh_edit(action="convert_poly_tier")` budget gate & `auto_decimate=true` on a dense mid-poly mesh.
+        let dense = execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "terrain",
+                "name": "DenseHill",
+                "subdiv_x": 80,
+                "subdiv_z": 80,
+                "group_path": "group-scenes/world/mid_hero"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create 12800-tri terrain in mid_hero");
+        let dense_id = dense["node_id"].as_u64().unwrap();
+        assert!(
+            scene.lowpoly_meshes[&tessel_core::NodeId(dense_id)].triangle_count() > 10_000,
+            "expected > 10k tris on dense terrain"
+        );
+        // Without auto_decimate, downgrading 12,800 tris to low-poly (10k cap) MUST fail.
+        assert!(execute_tool_call(
+            "mesh_edit",
+            &json!({
+                "action": "convert_poly_tier",
+                "node_id": dense_id,
+                "target_type_file": "low-poly",
+                "target_group_path": "group-scenes/world/low_props"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        // With auto_decimate=true, manifold-safe decimation brings it <= 10,000 tris and succeeds!
+        let decimated_mig = execute_tool_call(
+            "mesh_edit",
+            &json!({
+                "action": "convert_poly_tier",
+                "node_id": dense_id,
+                "target_type_file": "low-poly",
+                "target_group_path": "group-scenes/world/low_props",
+                "auto_decimate": true
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("convert_poly_tier with auto_decimate=true");
+        assert_eq!(decimated_mig["decimated"], json!(true));
+        let after_tris = decimated_mig["triangles_after"].as_u64().unwrap();
+        assert!(
+            after_tris <= 10_000,
+            "expected <= 10000 tris, got {after_tris}"
+        );
+
+        // 5. Add a pixel canvas and inspect `mesh_material(action="preflight")` per-tier & per-ChildGroup budgets.
+        execute_tool_call(
+            "pixel",
+            &json!({
+                "action": "create_canvas",
+                "name": "Badge",
+                "width": 16,
+                "height": 16,
+                "group_path": "group-scenes/world/sprites"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create pixel canvas");
+        // Also put a fresh mid-poly cube in mid_hero so both tiers are non-zero.
+        execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "primitive",
+                "kind": "sphere",
+                "name": "MidOrb",
+                "group_path": "group-scenes/world/mid_hero"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create mid orb");
+
+        let preflight = execute_tool_call(
+            "mesh_material",
+            &json!({ "action": "preflight" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_material preflight");
+        let tb = &preflight["budget"]["tier_budgets"];
+        assert!(tb["low_poly"]["triangles"].as_u64().unwrap() > 0);
+        assert!(tb["mid_poly"]["triangles"].as_u64().unwrap() > 0);
+        assert!(tb["voxel"]["triangles"].as_u64().unwrap() > 0);
+        assert_eq!(tb["pixel"]["canvas_pixels"], json!(256));
+        assert_eq!(tb["low_mid_poly"]["triangles"], json!(0));
+        assert_eq!(tb["mid_high_poly"]["triangles"], json!(0));
+
+        let gbs = preflight["budget"]["group_budgets"]
+            .as_array()
+            .expect("group_budgets array");
+        assert_eq!(gbs.len(), 4);
+        let low_g = gbs
+            .iter()
+            .find(|g| g["group_path"] == "group-scenes/world/low_props")
+            .unwrap();
+        assert_eq!(low_g["type_file"], json!(GroupTypeFile::LowPoly.as_str()));
+        assert_eq!(low_g["exceeds_tier_cap"], json!(false));
     }
 }

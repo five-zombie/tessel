@@ -705,13 +705,111 @@ pub(super) fn execute(
                 "total_voxels": total
             }))
         }
-        "voxel_convert_to_lowpoly" => {
+        "voxel_convert_to_lowpoly" | "voxel_convert_to_poly" => {
             let voxel_node_id = find_voxel_node(args, scene)?;
-            let name = args
+            let default_name = if name == "voxel_convert_to_poly" {
+                "Converted Poly"
+            } else {
+                "Converted LowPoly"
+            };
+            let out_name = args
                 .get("name")
                 .and_then(Value::as_str)
-                .unwrap_or("Converted LowPoly")
+                .unwrap_or(default_name)
                 .to_string();
+
+            let explicit_dest_group: Option<tessel_core::GroupPath> = match args
+                .get("target_group_path")
+                .filter(|v| !v.is_null())
+                .or_else(|| args.get("group_path").filter(|v| !v.is_null()))
+            {
+                None => None,
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(AiError::InvalidArguments(
+                            "'target_group_path' must be a non-empty GroupPath string".into(),
+                        ));
+                    }
+                    let gp = tessel_core::GroupPath::new(trimmed)?;
+                    if !scene.render_refs.contains_key(&gp) {
+                        return Err(AiError::Core(tessel_core::CoreError::RenderRefNotFound(
+                            gp.to_string(),
+                        )));
+                    }
+                    if scene.is_group_effectively_locked(&gp) {
+                        return Err(AiError::Core(tessel_core::CoreError::LockedNodeOrGroup(
+                            format!("target studio group '{}' is locked", gp.as_str()),
+                        )));
+                    }
+                    if scene.is_studio_workspace()
+                        && !gp.is_studio_direct_child_group()
+                        && !gp.is_studio_main_group()
+                    {
+                        return Err(AiError::Core(
+                            tessel_core::CoreError::StudioHierarchyViolation(format!(
+                                "target_group_path '{}' must be a registered Child Group ('group-scenes/<main>/<child>') or Main Group ('group-scenes/<main>')",
+                                gp.as_str()
+                            )),
+                        ));
+                    }
+                    Some(gp)
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'target_group_path' must be a string".into(),
+                    ));
+                }
+            };
+            let resolved_target_group = explicit_dest_group.as_ref().or(target_group);
+
+            let explicit_target_tf = match args.get("target_type_file").filter(|v| !v.is_null()) {
+                None => None,
+                Some(Value::String(raw)) => {
+                    let parsed = tessel_core::GroupTypeFile::parse(raw)?;
+                    if !parsed.is_poly() {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'target_type_file' must be a polygonal tier (low-poly|low-mid-poly|mid-poly|mid-high-poly), got '{}'",
+                            parsed.as_str()
+                        )));
+                    }
+                    Some(parsed)
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'target_type_file' must be a string".into(),
+                    ));
+                }
+            };
+
+            let target_tf = if let Some(gp) = resolved_target_group
+                .filter(|gp| gp.is_studio_direct_child_group() || gp.is_single_asset_root())
+            {
+                if let Some(entry) = scene.render_refs.get(gp) {
+                    if !entry.type_file.is_poly() {
+                        return Err(AiError::Core(tessel_core::CoreError::GroupTypeMismatch {
+                            group_path: gp.to_string(),
+                            expected: entry.type_file.to_string(),
+                            kind: tessel_core::NodeKind::PolyMesh,
+                        }));
+                    }
+                    if let Some(req_tf) = explicit_target_tf {
+                        if req_tf != entry.type_file {
+                            return Err(AiError::Core(tessel_core::CoreError::GroupTypeMismatch {
+                                group_path: gp.to_string(),
+                                expected: entry.type_file.to_string(),
+                                kind: tessel_core::NodeKind::PolyMesh,
+                            }));
+                        }
+                    }
+                    entry.type_file
+                } else {
+                    explicit_target_tf.unwrap_or(tessel_core::GroupTypeFile::LowPoly)
+                }
+            } else {
+                explicit_target_tf.unwrap_or(tessel_core::GroupTypeFile::LowPoly)
+            };
+
             let mode_arg = args
                 .get("mode")
                 .filter(|v| !v.is_null())
@@ -789,7 +887,13 @@ pub(super) fn execute(
                     Some(deg)
                 }
             };
-            let max_triangles = super::mesh_csg_uv::parse_opt_max_triangles(args)?;
+            let explicit_max_tris = super::mesh_csg_uv::parse_opt_max_triangles(args)?;
+            let tier_cap = target_tf.max_triangles_per_mesh();
+            let max_triangles = if name == "voxel_convert_to_poly" || explicit_target_tf.is_some() {
+                Some(explicit_max_tris.map_or(tier_cap, |m| m.min(tier_cap)))
+            } else {
+                explicit_max_tris
+            };
             let sharp_features =
                 super::helpers::parse_opt_bool_default(args, "sharp_features", false)?;
             let qef_threshold =
@@ -817,17 +921,18 @@ pub(super) fn execute(
                     .into_result()?
             };
             let eff_iters = remesh.effective_smooth_iterations();
+            let base_group_slug = format!("converted_{}", target_tf.as_str().replace('-', "_"));
             super::guards::execute_studio_conversion(
                 history,
                 scene,
                 Command::ConvertVoxelToLowPoly {
                     voxel_node_id,
-                    name,
+                    name: out_name,
                     remesh,
                 },
-                target_group,
-                "converted_lowpoly",
-                tessel_core::GroupTypeFile::LowPoly,
+                resolved_target_group,
+                &base_group_slug,
+                target_tf,
             )?;
             let new_id = scene.selected_node;
             let (vertices, faces, triangles, out_smooth, topo) = new_id
@@ -843,6 +948,24 @@ pub(super) fn execute(
                     )
                 })
                 .unwrap_or((0, 0, 0, false, None));
+            if (name == "voxel_convert_to_poly" || explicit_target_tf.is_some())
+                && triangles > tier_cap
+            {
+                return Err(AiError::Core(
+                    tessel_core::CoreError::PolycountGuardExceeded {
+                        operation: format!("voxel_convert_to_poly({})", target_tf.as_str()),
+                        estimated: triangles as u64,
+                        limit: tier_cap as u64,
+                        reason: format!(
+                            "converted mesh exceeds '{}' per-mesh triangle ceiling ({tier_cap})",
+                            target_tf.as_str()
+                        ),
+                    },
+                ));
+            }
+            let out_group_path = new_id
+                .and_then(|nid| scene.group_path_for_node(nid))
+                .map(|gp| gp.as_str().to_string());
             let mut warnings: Vec<Value> = guard_report
                 .warnings
                 .iter()
@@ -866,6 +989,8 @@ pub(super) fn execute(
             let mut resp = json!({
                 "ok": true,
                 "new_node_id": new_id.map(|n| n.0),
+                "target_type_file": target_tf.as_str(),
+                "max_triangles_per_mesh": tier_cap,
                 "mode": mode.as_str(),
                 "smooth_iterations": eff_iters,
                 "smooth_shading": out_smooth,
@@ -876,6 +1001,9 @@ pub(super) fn execute(
                 "non_manifold_edges": topo.as_ref().map_or(0, |r| r.non_manifold_edges),
                 "polyguard": super::mesh_csg_uv::polyguard_summary_json(&guard_report)
             });
+            if let Some(gp) = out_group_path {
+                resp["group_path"] = json!(gp);
+            }
             if !warnings.is_empty() {
                 resp["warnings"] = json!(warnings);
             }

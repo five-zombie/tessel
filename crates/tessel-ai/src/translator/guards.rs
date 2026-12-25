@@ -188,7 +188,7 @@ pub(super) fn enforce_locked_guard(
             ))));
         }
     }
-    for key in ["group_path", "parent_group_path"] {
+    for key in ["group_path", "parent_group_path", "target_group_path"] {
         if let Some(raw) = args.get(key).and_then(Value::as_str) {
             if let Ok(gp) = GroupPath::new(raw.trim()) {
                 if scene.is_group_effectively_locked(&gp) {
@@ -288,7 +288,9 @@ fn classify_tool_type_requirement(name: &str, has_target_node: bool) -> ToolType
             ToolTypeRequirement::CreateKind(NodeKind::VoxelVolume)
         }
         "pixel_convert_to_voxel" => ToolTypeRequirement::CrossMediumConvert(NodeKind::VoxelVolume),
-        "voxel_convert_to_lowpoly" => ToolTypeRequirement::CrossMediumConvert(NodeKind::PolyMesh),
+        "voxel_convert_to_lowpoly" | "voxel_convert_to_poly" => {
+            ToolTypeRequirement::CrossMediumConvert(NodeKind::PolyMesh)
+        }
         "scene_create_group" => ToolTypeRequirement::CreateKind(NodeKind::Group),
         "scene_add_light" | "scene_apply_three_point_lighting" => {
             ToolTypeRequirement::CreateKind(NodeKind::Light)
@@ -952,19 +954,24 @@ pub(super) fn enforce_type_file_guard(
                 }
             }
             if let Some(gp) = explicit_group_path {
-                if scene.is_studio_workspace() && !gp.is_studio_direct_child_group() {
+                if scene.is_studio_workspace()
+                    && !gp.is_studio_direct_child_group()
+                    && !gp.is_studio_main_group()
+                {
                     return Err(AiError::Core(CoreError::StudioHierarchyViolation(format!(
-                        "cross-medium conversion target '{}' must be a Child Group ('group-scenes/<main>/<child>')",
+                        "cross-medium conversion target '{}' must be a registered Child Group ('group-scenes/<main>/<child>') or Main Group ('group-scenes/<main>')",
                         gp.as_str()
                     ))));
                 }
-                if let Some(entry) = scene.render_refs.get(gp) {
-                    if !entry.type_file.allows_node_kind(dest_kind) {
-                        return Err(AiError::Core(CoreError::GroupTypeMismatch {
-                            group_path: gp.to_string(),
-                            expected: entry.type_file.to_string(),
-                            kind: dest_kind,
-                        }));
+                if gp.is_studio_direct_child_group() || gp.is_single_asset_root() {
+                    if let Some(entry) = scene.render_refs.get(gp) {
+                        if !entry.type_file.allows_node_kind(dest_kind) {
+                            return Err(AiError::Core(CoreError::GroupTypeMismatch {
+                                group_path: gp.to_string(),
+                                expected: entry.type_file.to_string(),
+                                kind: dest_kind,
+                            }));
+                        }
                     }
                 }
             }

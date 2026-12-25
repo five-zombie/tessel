@@ -95,8 +95,9 @@ pub use pattern::{
 pub use pipeline::{
     cleanup_mesh, evaluate_modifier_stack, extract_rgba_silhouette_and_palette, pack_orm_texture,
     preflight_check_scene, preflight_check_scene_with_options, preflight_check_scene_with_top_n,
-    CollisionHull, ImageSilhouettePalette, MeshModifier, PreflightHeavyNode, PreflightIssue,
-    PreflightReport, PreflightSeverity, PreflightVramPreset, SceneBudgetReport,
+    CollisionHull, ImageSilhouettePalette, MeshModifier, PreflightGroupBudget, PreflightHeavyNode,
+    PreflightIssue, PreflightReport, PreflightSeverity, PreflightTierBudget, PreflightTierBudgets,
+    PreflightVramPreset, SceneBudgetReport,
 };
 pub use poly::{MeshMaterial, MorphTarget, NprTextureSlot, PolyMesh, TriVertex, TriangulatedMesh};
 pub use polyguard::{

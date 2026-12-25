@@ -862,6 +862,40 @@ pub(super) fn mesh_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "mesh_convert_poly_tier",
+            "description": "Migrate a Poly mesh (or its owning group) to another polygonal tier ('low-poly' | 'low-mid-poly' | 'mid-poly' | 'mid-high-poly') with strict triangle budget validation, optional manifold-safe decimation ('auto_decimate' / 'decimate_ratio'), optional tier shading update, and optional .tesselstudio destination group ('target_group_path') in 1 atomic undoable transaction (DT3, #21).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "target_type_file": {
+                        "type": "string",
+                        "enum": ["low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"],
+                        "description": "Destination polygonal tier (rejects pixel, voxel, and high-poly)"
+                    },
+                    "target_group_path": {
+                        "type": "string",
+                        "description": "Optional .tesselstudio destination Child Group ('group-scenes/<main>/<child>') or Main Group ('group-scenes/<main>') to move the mesh into (omit to update the owning group's type_file in place)"
+                    },
+                    "auto_decimate": {
+                        "type": "boolean",
+                        "description": "Automatically apply manifold-preserving decimation when the mesh exceeds the target tier's triangle ceiling (default false)"
+                    },
+                    "decimate_ratio": {
+                        "type": "number",
+                        "minimum": 0.05,
+                        "maximum": 0.99,
+                        "description": "Optional explicit decimation target ratio (0.05..=0.99) applied before validating the destination tier budget"
+                    },
+                    "update_shading": {
+                        "type": "boolean",
+                        "description": "Apply the destination tier's default smooth_shading and auto_smooth_angle_deg profile (default false)"
+                    }
+                },
+                "required": ["target_type_file"]
+            }
+        }),
+        json!({
             "name": "mesh_set_shading",
             "description": "Configure smooth/flat shading and optional angle-based Auto-Smooth normal splitting ('auto_smooth_angle_deg', e.g. 35..45 degrees) on a Poly mesh (Phase D1c).",
             "inputSchema": {

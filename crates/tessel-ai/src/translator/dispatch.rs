@@ -1013,6 +1013,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         legacy_name: "voxel_convert_to_lowpoly",
         inner_action_key: None,
     },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "convert_to_poly",
+        legacy_name: "voxel_convert_to_poly",
+        inner_action_key: None,
+    },
     // -------------------------------------------------------------------------
     // 12. mesh_create (16) — ToolMode::Poly
     // -------------------------------------------------------------------------
@@ -1269,6 +1275,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "mesh_edit",
         action: "decimate",
         legacy_name: "mesh_decimate",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "mesh_edit",
+        action: "convert_poly_tier",
+        legacy_name: "mesh_convert_poly_tier",
         inner_action_key: None,
     },
     GroupedActionEntry {
