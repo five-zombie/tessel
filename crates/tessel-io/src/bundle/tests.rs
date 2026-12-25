@@ -2586,3 +2586,228 @@ fn ts2_canonical_manifest_determinism_dirty_group_save_locks_and_on_disk_doctor(
 
     let _ = fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn ts3_linked_module_non_destructive_overrides_reload_localize_and_doctor() {
+    use crate::bundle::{
+        link_module_into_scene, localize_linked_module_in_scene, reload_linked_modules_in_scene,
+        LinkModuleOptions, ModuleImportOptions, ModuleImportTarget,
+    };
+    use tessel_core::{
+        Command, GroupPath, GroupTypeFile, HistoryStack, LinkedModuleOverride,
+        NodeMaterialOverride, PrimitiveKind, Transform,
+    };
+
+    let work_dir = unique_test_dir("ts3_linked_modules");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. Author standalone external `.tessel` (v3) bundle `chair.tessel`.
+    let chair_dir = work_dir.join("chair.tessel");
+    let mut chair_scene = SceneState::new();
+    Command::CreatePrimitiveMesh {
+        name: "ChairSeat".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::DEFAULT_ACTIVE,
+    }
+    .apply(&mut chair_scene)
+    .unwrap();
+    save_asset_bundle(
+        &chair_dir,
+        &chair_scene,
+        &SaveBundleOptions::default().with_asset_type_file(GroupTypeFile::LowPoly),
+    )
+    .unwrap();
+    let original_chair_meta = fs::read(chair_dir.join("meta")).unwrap();
+
+    // 2. Link `chair.tessel` into a fresh `.tesselstudio` scene with non-destructive overrides.
+    let mut studio = SceneState::new();
+    let mut history = HistoryStack::new();
+    history
+        .execute(&mut studio, Command::SetStudioWorkspace(true))
+        .unwrap();
+
+    let override_tr = Transform {
+        translation: Vec3::new(5.0, 0.0, 2.0),
+        ..Transform::default()
+    };
+    let override_mat = NodeMaterialOverride {
+        color_tint: [1.5, 0.4, 0.2],
+        roughness_offset: 0.2,
+        ..NodeMaterialOverride::default()
+    };
+    let link_rep = link_module_into_scene(
+        &mut studio,
+        Some(&mut history),
+        &chair_dir,
+        &LinkModuleOptions {
+            import: ModuleImportOptions {
+                target: ModuleImportTarget::Studio,
+                group_name_override: Some("lobby".into()),
+                child_group_name_override: Some("chair_a".into()),
+                ..Default::default()
+            },
+            relative_source_path: "chair.tessel".into(),
+            overrides: LinkedModuleOverride {
+                transform: Some(override_tr),
+                visible: Some(false),
+                material_override: Some(override_mat),
+                variant: Some("oak".into()),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(link_rep.group_path, "group-scenes/lobby/chair_a");
+    assert_eq!(link_rep.variant.as_deref(), Some("oak"));
+    // Source `.tessel` must never be mutated by linking.
+    assert_eq!(
+        fs::read(chair_dir.join("meta")).unwrap(),
+        original_chair_meta
+    );
+
+    let child_gp = GroupPath::new(&link_rep.group_path).unwrap();
+    let root_id = studio.render_refs[&child_gp].root_node_id.unwrap();
+    assert_eq!(
+        studio.nodes[&root_id].transform.translation,
+        Vec3::new(5.0, 0.0, 2.0)
+    );
+    assert!(!studio.nodes[&root_id].visible);
+    assert_eq!(
+        studio.node_extras[&root_id]
+            .get("linked_variant")
+            .map(String::as_str),
+        Some("oak")
+    );
+    let mesh_id = studio.render_refs[&child_gp]
+        .member_node_ids
+        .iter()
+        .copied()
+        .find(|id| studio.lowpoly_meshes.contains_key(id))
+        .unwrap();
+    assert_eq!(studio.node_material_overrides[&mesh_id], override_mat);
+
+    // 3. Save & reload `.tesselstudio` -> `linked_module` persists in `studio/ref` and `studio/manifest.json`!
+    let studio_dir = work_dir.join("assembly.tesselstudio");
+    save_studio_bundle(&studio_dir, &studio, &SaveBundleOptions::default()).unwrap();
+    let manifest_bytes =
+        fs::read(studio_dir.join("studio").join(STUDIO_MANIFEST_FILENAME)).unwrap();
+    let manifest = decode_studio_manifest_json(&manifest_bytes).unwrap();
+    assert_eq!(
+        manifest.groups["group-scenes/lobby/chair_a"]
+            .linked_module
+            .as_ref()
+            .map(|m| m.source_path.as_str()),
+        Some("chair.tessel")
+    );
+    let mut reloaded_studio = load_studio_bundle(&studio_dir).unwrap().scene;
+    assert!(reloaded_studio.render_refs[&child_gp]
+        .linked_module
+        .is_some());
+
+    // 4. Reload when source is unchanged -> O(1) skip (`unchanged_count == 1`).
+    let noop = reload_linked_modules_in_scene(
+        &mut reloaded_studio,
+        Some(&mut history),
+        &work_dir,
+        false,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(noop.unchanged_count, 1);
+    assert_eq!(noop.reloaded_count, 0);
+
+    // 5. Modify external `chair.tessel` (add a backrest mesh) and reload -> fresh geometry + overrides preserved!
+    Command::CreatePrimitiveMesh {
+        name: "ChairBackrest".into(),
+        kind: PrimitiveKind::Cube,
+        size: 0.8,
+        material: PaletteIndex::DEFAULT_ACTIVE,
+    }
+    .apply(&mut chair_scene)
+    .unwrap();
+    save_asset_bundle(
+        &chair_dir,
+        &chair_scene,
+        &SaveBundleOptions::default().with_asset_type_file(GroupTypeFile::LowPoly),
+    )
+    .unwrap();
+
+    let mut studio_hist = HistoryStack::new();
+    let rel_rep = reload_linked_modules_in_scene(
+        &mut reloaded_studio,
+        Some(&mut studio_hist),
+        &work_dir,
+        false,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(rel_rep.reloaded_count, 1);
+    assert_eq!(rel_rep.unchanged_count, 0);
+    let new_root = reloaded_studio.render_refs[&child_gp].root_node_id.unwrap();
+    assert_eq!(
+        reloaded_studio.nodes[&new_root].transform.translation,
+        Vec3::new(5.0, 0.0, 2.0)
+    );
+    assert!(!reloaded_studio.nodes[&new_root].visible);
+    let reloaded_meshes: Vec<_> = reloaded_studio.render_refs[&child_gp]
+        .member_node_ids
+        .iter()
+        .copied()
+        .filter(|id| reloaded_studio.lowpoly_meshes.contains_key(id))
+        .collect();
+    assert_eq!(reloaded_meshes.len(), 2);
+    for mid in &reloaded_meshes {
+        assert_eq!(reloaded_studio.node_material_overrides[mid], override_mat);
+    }
+
+    // Undo restores exact 1-mesh state; Redo restores 2-mesh state!
+    studio_hist.undo(&mut reloaded_studio).unwrap();
+    let undone_meshes = reloaded_studio.render_refs[&child_gp]
+        .member_node_ids
+        .iter()
+        .filter(|id| reloaded_studio.lowpoly_meshes.contains_key(id))
+        .count();
+    assert_eq!(undone_meshes, 1);
+    studio_hist.redo(&mut reloaded_studio).unwrap();
+    let redone_meshes = reloaded_studio.render_refs[&child_gp]
+        .member_node_ids
+        .iter()
+        .filter(|id| reloaded_studio.lowpoly_meshes.contains_key(id))
+        .count();
+    assert_eq!(redone_meshes, 2);
+
+    // 6. Localize detaches the link while preserving all 2 meshes & overrides!
+    let loc_rep =
+        localize_linked_module_in_scene(&mut reloaded_studio, Some(&mut studio_hist), &child_gp)
+            .unwrap();
+    assert_eq!(loc_rep.previous_source_path, "chair.tessel");
+    assert!(reloaded_studio.render_refs[&child_gp]
+        .linked_module
+        .is_none());
+    assert_eq!(
+        reloaded_studio.render_refs[&child_gp]
+            .member_node_ids
+            .iter()
+            .filter(|id| reloaded_studio.lowpoly_meshes.contains_key(id))
+            .count(),
+        2
+    );
+    // Undo localize re-attaches the link!
+    studio_hist.undo(&mut reloaded_studio).unwrap();
+    assert!(reloaded_studio.render_refs[&child_gp]
+        .linked_module
+        .is_some());
+
+    // 7. Missing external `.tessel` link is flagged by `studio_doctor` (`MissingExternalLink`).
+    fs::remove_dir_all(&chair_dir).unwrap();
+    let mut doc_report = tessel_core::diagnose_studio_scene(&reloaded_studio);
+    crate::bundle::check_external_links_in_scene(&reloaded_studio, &[&work_dir], &mut doc_report);
+    assert!(doc_report
+        .issues
+        .iter()
+        .any(|i| i.kind == tessel_core::StudioDoctorIssueKind::MissingExternalLink));
+
+    let _ = fs::remove_dir_all(&work_dir);
+}

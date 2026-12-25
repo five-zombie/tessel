@@ -182,6 +182,56 @@ pub(super) fn project_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "project_link_module",
+            "description": "Link an external modular .tessel (v3) bundle into a .tesselstudio Child Group without mutating the source asset, preserving non-destructive local overrides (position/rotation_deg/scale, visible, color_tint, roughness_offset, wrap_sss_strength, variant) across reloads (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filename": { "type": "string", "description": "Relative path to an external .tessel (v3) asset bundle inside exports/ or active workspace root" },
+                    "placement": { "type": "string", "enum": ["auto", "main_group", "child_of"] },
+                    "parent_group_path": { "type": "string", "description": "Existing top-level Main Group path when placement='child_of'" },
+                    "group_name": { "type": "string" },
+                    "child_group_name": { "type": "string" },
+                    "type_file": { "type": "string", "enum": ["pixel", "voxel", "low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"] },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "visible": { "type": "boolean" },
+                    "color_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 2.0 }, "minItems": 3, "maxItems": 3 },
+                    "roughness_offset": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "wrap_sss_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "variant": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "replace_existing_rig": { "type": "boolean" },
+                    "workspace_id": { "type": "string" }
+                },
+                "required": ["filename"]
+            }
+        }),
+        json!({
+            "name": "project_reload_linked_modules",
+            "description": "Reload one or all linked external .tessel Child Groups from disk when their source hash changed (or force=true), preserving non-destructive local placement, visibility, material tint/shading, and variant overrides atomically (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group_path": { "type": "string", "description": "Optional specific linked Child Group path ('group-scenes/<main>/<child>') to reload (omit to reload all linked groups)" },
+                    "force": { "type": "boolean", "description": "Reload even when source content hash is unchanged (default false)" },
+                    "workspace_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "project_localize_module",
+            "description": "Detach a linked external .tessel Child Group into independent local editable studio nodes while keeping its current geometry, transforms, visibility, and material overrides (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group_path": { "type": "string", "description": "Linked studio Child Group path ('group-scenes/<main>/<child>') to localize" },
+                    "workspace_id": { "type": "string" }
+                },
+                "required": ["group_path"]
+            }
+        }),
+        json!({
             "name": "project_convert_legacy",
             "description": "Convert a legacy v1/v2 .tessel (ZIP+JSON) archive inside exports/ or active authorized workspace into a modular v3 .tessel asset bundle (or split mixed-medium scenes into a .tesselstudio bundle), with automatic .bak backup and palette cleanup.",
             "inputSchema": {

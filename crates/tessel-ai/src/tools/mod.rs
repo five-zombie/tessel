@@ -306,6 +306,8 @@ pub fn tool_annotations_for_name(name: &str) -> Value {
                 | "character_apply_anatomical_limits"
                 | "character_clamp_floor"
                 | "project_studio_doctor"
+                | "project_reload_linked_modules"
+                | "project_localize_module"
                 | "workspace_mkdir"
         );
 
@@ -330,10 +332,10 @@ fn enrich_tool_annotations(tools: &mut [Value]) {
     }
 }
 
-/// Returns all 304 flat legacy tool schemas (retained internally for backward-compatibility
+/// Returns all 307 flat legacy tool schemas (retained internally for backward-compatibility
 /// validation and parity testing).
 pub fn legacy_tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(304);
+    let mut tools = Vec::with_capacity(307);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -535,7 +537,7 @@ mod tests {
         assert!(!names.contains("workspace_list"));
 
         let legacy_defs = super::legacy_tool_definitions();
-        assert_eq!(legacy_defs.len(), 304);
+        assert_eq!(legacy_defs.len(), 307);
         let legacy_names: HashSet<&str> = legacy_defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -4241,7 +4243,7 @@ mod tests {
         let legacy = super::legacy_tool_definitions();
 
         assert_eq!(grouped.len(), 17);
-        assert_eq!(legacy.len(), 304);
+        assert_eq!(legacy.len(), 307);
 
         let grouped_bytes = serde_json::to_vec(&grouped)
             .expect("serialize grouped tools")
@@ -4307,7 +4309,7 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|n| n.as_str()).map(|n| (n, d)))
             .collect();
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 304);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 307);
 
         for entry in GROUPED_TOOL_DISPATCH {
             let desc = super::schema_registry::describe_action(entry.group, entry.action, None)
@@ -4402,8 +4404,8 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(legacy_names.len(), 304);
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 304);
+        assert_eq!(legacy_names.len(), 307);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 307);
 
         let mut seen_group_actions = HashSet::new();
         let mut seen_legacy = HashSet::new();
@@ -5158,7 +5160,7 @@ mod tests {
         )
         .expect("project describe group");
         assert_eq!(summary["ok"], json!(true));
-        assert_eq!(summary["action_count"], json!(14));
+        assert_eq!(summary["action_count"], json!(17));
 
         let single = execute_tool_call(
             "project",

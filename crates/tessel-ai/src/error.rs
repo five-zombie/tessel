@@ -61,21 +61,29 @@ pub enum AiError {
 }
 
 impl AiError {
+    fn core_structured_code(err: &CoreError) -> &'static str {
+        match err {
+            CoreError::NodeNotFound(_) => "NODE_NOT_FOUND",
+            CoreError::InvalidPaletteIndex => "INVALID_PALETTE_INDEX",
+            CoreError::OutOfBounds => "OUT_OF_BOUNDS",
+            CoreError::ViewRendererReadOnly => "VIEW_RENDERER_READ_ONLY",
+            CoreError::LockedNodeOrGroup(_) => "LOCKED_NODE_OR_GROUP",
+            CoreError::GroupTypeMismatch { .. } => "GROUP_TYPE_MISMATCH",
+            CoreError::InvalidGroupTypeFile(_) => "INVALID_GROUP_TYPE_FILE",
+            CoreError::InvalidGroupPath(_) => "INVALID_GROUP_PATH",
+            CoreError::RenderRefNotFound(_) => "RENDER_REF_NOT_FOUND",
+            CoreError::StudioHierarchyViolation(_) => "STUDIO_HIERARCHY_VIOLATION",
+            CoreError::PolycountGuardExceeded { .. } => "POLYCOUNT_LIMIT_EXCEEDED",
+            CoreError::InvalidGeometry { .. } => "INVALID_ARGUMENTS",
+            _ => "INTERNAL_ERROR",
+        }
+    }
+
     pub fn structured_code(&self) -> &'static str {
         match self {
-            Self::Core(CoreError::NodeNotFound(_)) => "NODE_NOT_FOUND",
-            Self::Core(CoreError::InvalidPaletteIndex) => "INVALID_PALETTE_INDEX",
-            Self::Core(CoreError::OutOfBounds) | Self::OutOfBounds => "OUT_OF_BOUNDS",
-            Self::Core(CoreError::ViewRendererReadOnly) => "VIEW_RENDERER_READ_ONLY",
-            Self::Core(CoreError::LockedNodeOrGroup(_)) => "LOCKED_NODE_OR_GROUP",
-            Self::Core(CoreError::GroupTypeMismatch { .. })
-            | Self::Io(IoError::GroupTypeViolation { .. }) => "GROUP_TYPE_MISMATCH",
-            Self::Core(CoreError::InvalidGroupTypeFile(_)) => "INVALID_GROUP_TYPE_FILE",
-            Self::Core(CoreError::InvalidGroupPath(_)) => "INVALID_GROUP_PATH",
-            Self::Core(CoreError::RenderRefNotFound(_)) => "RENDER_REF_NOT_FOUND",
-            Self::Core(CoreError::StudioHierarchyViolation(_)) => "STUDIO_HIERARCHY_VIOLATION",
-            Self::Core(CoreError::PolycountGuardExceeded { .. }) => "POLYCOUNT_LIMIT_EXCEEDED",
-            Self::Core(CoreError::InvalidGeometry { .. }) => "INVALID_ARGUMENTS",
+            Self::Core(err) | Self::Io(IoError::Core(err)) => Self::core_structured_code(err),
+            Self::OutOfBounds => "OUT_OF_BOUNDS",
+            Self::Io(IoError::GroupTypeViolation { .. }) => "GROUP_TYPE_MISMATCH",
             Self::Io(IoError::UnsupportedNestedStudioImport(_)) => {
                 "UNSUPPORTED_NESTED_STUDIO_IMPORT"
             }

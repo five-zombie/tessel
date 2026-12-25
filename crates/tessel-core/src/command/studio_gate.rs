@@ -221,7 +221,10 @@ pub fn pre_check_command(cmd: &Command, scene: &SceneState) -> Result<(), CoreEr
         }
 
         Command::UpsertRenderRef(entry) => check_group_unlocked(scene, &entry.group_path),
-        Command::RemoveRenderRef(gp) | Command::SetGroupTypeFile { group_path: gp, .. } => {
+        Command::RemoveRenderRef(gp)
+        | Command::SetGroupTypeFile { group_path: gp, .. }
+        | Command::SetLinkedModule { group_path: gp, .. }
+        | Command::ReloadLinkedModuleGroup { group_path: gp, .. } => {
             check_group_unlocked(scene, gp)
         }
 
@@ -525,6 +528,8 @@ pub fn infer_command_group_path(
         } => return Some(child_group_path.clone()),
         Command::SetGroupTypeFile { group_path, .. }
         | Command::SetGroupLocked { group_path, .. }
+        | Command::SetLinkedModule { group_path, .. }
+        | Command::ReloadLinkedModuleGroup { group_path, .. }
         | Command::ImportModuleGroup { group_path, .. } => {
             if group_path.is_studio_direct_child_group() || group_path.is_single_asset_root() {
                 return Some(group_path.clone());

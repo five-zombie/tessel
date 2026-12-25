@@ -238,6 +238,9 @@ pub(crate) fn execute_tool_call_with_runtime(
         && !matches!(
             name,
             "project_import_module"
+                | "project_link_module"
+                | "project_reload_linked_modules"
+                | "project_localize_module"
                 | "project_new"
                 | "project_open"
                 | "project_convert_legacy"
@@ -619,7 +622,7 @@ pub fn scene_summary_json(scene: &SceneState) -> Value {
 }
 
 fn render_ref_summary_json(entry: &tessel_core::RenderRefEntry) -> Value {
-    json!({
+    let mut obj = json!({
         "group_path": entry.group_path.as_str(),
         "type_file": entry.type_file.as_str(),
         "root_node_id": entry.root_node_id.map(|id| id.0),
@@ -640,7 +643,19 @@ fn render_ref_summary_json(entry: &tessel_core::RenderRefEntry) -> Value {
         "collision_profile": entry.collision_profile,
         "dirty": entry.dirty,
         "locked": entry.locked,
-    })
+    });
+    if let Some(lm) = &entry.linked_module {
+        obj["linked_module"] = json!({
+            "source_path": lm.source_path,
+            "source_hash": format!("{:016x}", lm.source_hash),
+            "source_commit_seq": lm.source_commit_seq,
+            "variant": lm.overrides.variant,
+            "has_transform_override": lm.overrides.transform.is_some(),
+            "visible_override": lm.overrides.visible,
+            "has_material_override": lm.overrides.material_override.is_some(),
+        });
+    }
+    obj
 }
 
 pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOptions<'_>) -> Value {

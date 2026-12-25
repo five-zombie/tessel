@@ -61,9 +61,10 @@ pub use state::{
 };
 pub use studio::{
     default_type_file_for_mode, validate_group_type_file_transition, validate_type_file_for_mode,
-    BatchingMode, CollisionProfile, GroupPath, GroupTypeFile, OccluderRole, PolyTierProfile,
-    RenderRefEntry, StudioRenderConfig, ViewRendererHelper, ViewRendererState,
-    MAX_GROUP_PATH_DEPTH, MAX_GROUP_PATH_LEN, SINGLE_ASSET_GROUP_PATH, STUDIO_GROUPS_PREFIX,
+    BatchingMode, CollisionProfile, GroupPath, GroupTypeFile, LinkedModuleOverride,
+    LinkedModuleRef, OccluderRole, PolyTierProfile, RenderRefEntry, StudioRenderConfig,
+    ViewRendererHelper, ViewRendererState, MAX_GROUP_PATH_DEPTH, MAX_GROUP_PATH_LEN,
+    SINGLE_ASSET_GROUP_PATH, STUDIO_GROUPS_PREFIX,
 };
 pub use studio_doctor::{
     diagnose_studio_scene, repair_studio_scene, StudioDoctorIssue, StudioDoctorIssueKind,

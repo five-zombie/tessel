@@ -15390,3 +15390,156 @@ fn ts2_studio_doctor_mcp_dirty_group_save_and_canonical_manifest() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ts3_linked_modules_mcp_link_reload_localize_and_lock_guards() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join(format!(
+        "tessel_ts3_mcp_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    // 1. Author external standalone `.tessel` asset `lamp.tessel`.
+    execute_tool_call(
+        "project",
+        &json!({ "action": "new", "workspace_kind": "tessel", "type_file": "low-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "LampBase", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "project",
+        &json!({ "action": "save", "filename": "lamp.tessel" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 2. Open fresh `.tesselstudio` and link `lamp.tessel` with overrides.
+    execute_tool_call(
+        "project",
+        &json!({
+            "action": "new",
+            "workspace_kind": "tesselstudio",
+            "type_file": "low-poly",
+            "group_name": "street",
+            "child_group_name": "road"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let linked = execute_tool_call(
+        "project",
+        &json!({
+            "action": "link_module",
+            "filename": "lamp.tessel",
+            "placement": "child_of",
+            "parent_group_path": "group-scenes/street",
+            "child_group_name": "lamp_01",
+            "position": [3.0, 0.0, 1.0],
+            "color_tint": [1.2, 0.8, 0.5],
+            "variant": "warm"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(linked["ok"], true);
+    assert_eq!(linked["linked"], true);
+    assert_eq!(linked["group_path"], "group-scenes/street/lamp_01");
+    assert_eq!(linked["variant"], "warm");
+
+    // `scene_inspect` reports linked_module metadata.
+    let inspected = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "inspect", "group_path": "group-scenes/street/lamp_01" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(
+        inspected["scene"]["groups"][0]["linked_module"]["source_path"],
+        "lamp.tessel"
+    );
+
+    // 3. Locking the linked group blocks reload with LOCKED_NODE_OR_GROUP.
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "set_group_locked",
+            "group_path": "group-scenes/street/lamp_01",
+            "locked": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let locked_err = execute_tool_call(
+        "project",
+        &json!({ "action": "reload_linked_modules", "force": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(locked_err.structured_code(), "LOCKED_NODE_OR_GROUP");
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "set_group_locked",
+            "group_path": "group-scenes/street/lamp_01",
+            "locked": false
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 4. Reload with force=true succeeds and preserves overrides.
+    let reloaded = execute_tool_call(
+        "project",
+        &json!({ "action": "reload_linked_modules", "force": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(reloaded["ok"], true);
+    assert_eq!(reloaded["reloaded_count"], 1);
+
+    // 5. Localize detaches link cleanly and preserves nodes.
+    let localized = execute_tool_call(
+        "project",
+        &json!({ "action": "localize_module", "group_path": "group-scenes/street/lamp_01" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(localized["ok"], true);
+    assert_eq!(localized["localized"], true);
+    assert_eq!(localized["previous_source_path"], "lamp.tessel");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

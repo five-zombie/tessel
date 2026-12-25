@@ -133,6 +133,24 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "project",
+        action: "link_module",
+        legacy_name: "project_link_module",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "project",
+        action: "reload_linked_modules",
+        legacy_name: "project_reload_linked_modules",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "project",
+        action: "localize_module",
+        legacy_name: "project_localize_module",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "project",
         action: "convert_legacy",
         legacy_name: "project_convert_legacy",
         inner_action_key: None,

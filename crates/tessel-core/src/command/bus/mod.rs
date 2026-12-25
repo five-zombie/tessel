@@ -777,6 +777,24 @@ pub enum Command {
     /// Deterministically repairs structural `.tesselstudio` hierarchy, `render_refs`, `type_file`,
     /// and duplicate sibling names atomically (`TS2`).
     RepairStudioScene,
+    /// Attaches, updates non-destructive overrides on, or detaches (`None` = localize) an external
+    /// `.tessel` module link on a studio ChildGroup (`TS3`).
+    SetLinkedModule {
+        group_path: crate::scene::GroupPath,
+        linked_module: Option<crate::scene::LinkedModuleRef>,
+    },
+    /// Atomically reloads a linked `.tessel` ChildGroup from fresh external module payloads while
+    /// preserving local non-destructive overrides (transform, visibility, material tint/shading,
+    /// variant) and studio group policies (`TS3`).
+    ReloadLinkedModuleGroup {
+        group_path: crate::scene::GroupPath,
+        type_file: crate::scene::GroupTypeFile,
+        nodes: Vec<crate::scene::PrefabSubtreeNode>,
+        palette_entries: Vec<(PaletteIndex, PaletteEntry)>,
+        rig: Option<Box<CharacterRig>>,
+        replace_existing_rig: bool,
+        linked_module: crate::scene::LinkedModuleRef,
+    },
     RenameNode {
         node_id: NodeId,
         name: String,
@@ -1748,6 +1766,8 @@ impl Command {
             | Self::SetNodeLocked { .. }
             | Self::SetGroupLocked { .. }
             | Self::RepairStudioScene
+            | Self::SetLinkedModule { .. }
+            | Self::ReloadLinkedModuleGroup { .. }
             | Self::SetLightDirection { .. }
             | Self::SetShadingMode(..)
             | Self::SetDraftMode(..)

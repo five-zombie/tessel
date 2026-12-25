@@ -1245,6 +1245,21 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             push_group(&mut out, group_path);
             "SetGroupLocked"
         }
+        Command::SetLinkedModule { group_path, .. } => {
+            push_group(&mut out, group_path);
+            "SetLinkedModule"
+        }
+        Command::ReloadLinkedModuleGroup {
+            group_path,
+            palette_entries,
+            ..
+        } => {
+            push_group(&mut out, group_path);
+            for (idx, _) in palette_entries {
+                out.push(CausalEntityId::MaterialSlot(*idx));
+            }
+            "ReloadLinkedModuleGroup"
+        }
         Command::CreateStudioGroup { group_path, .. } => {
             push_group(&mut out, group_path);
             "CreateStudioGroup"

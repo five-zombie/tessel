@@ -72,6 +72,33 @@ pub fn check_external_links_in_scene(
             });
         }
     }
+
+    // Check external `.tessel` linked modules (`TS3`).
+    for (gp, entry) in &scene.render_refs {
+        let Some(lm) = &entry.linked_module else {
+            continue;
+        };
+        let exists = search_roots.iter().any(|root| {
+            let cand = root.join(lm.source_path.trim());
+            fs::symlink_metadata(&cand).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                && is_regular_non_symlink_file(&cand.join("meta"))
+        });
+        if !exists {
+            report.push_issue(StudioDoctorIssue {
+                severity: StudioDoctorSeverity::Warning,
+                kind: StudioDoctorIssueKind::MissingExternalLink,
+                group_path: Some(gp.to_string()),
+                node_id: entry.root_node_id.map(|id| id.0),
+                path: Some(lm.source_path.clone()),
+                message: format!(
+                    "linked module group '{}' points to missing external .tessel bundle '{}'",
+                    gp.as_str(),
+                    lm.source_path
+                ),
+                repairable: false,
+            });
+        }
+    }
 }
 
 struct TolerantBundleLoad {

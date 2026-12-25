@@ -674,6 +674,97 @@ pub enum CollisionProfile {
     ConvexOrBox,
 }
 
+/// Non-destructive per-instance overrides preserved across `reload_linked_modules` (`TS3`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LinkedModuleOverride {
+    /// Optional local ChildGroup root transform override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<crate::scene::Transform>,
+    /// Optional local visibility override on the ChildGroup root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    /// Optional non-destructive tint/roughness/SSS/dissolve override applied to linked member nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_override: Option<crate::scene::NodeMaterialOverride>,
+    /// Optional named variant tag stored on the linked instance (`<= 64` chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
+impl LinkedModuleOverride {
+    pub fn validated(&self) -> Result<(), CoreError> {
+        if let Some(tr) = &self.transform {
+            if !tr.translation.is_finite()
+                || !tr.rotation.is_finite()
+                || tr.rotation.length_squared() <= 1e-8
+                || !tr.scale.is_finite()
+            {
+                return Err(CoreError::OutOfBounds);
+            }
+        }
+        if let Some(ov) = self.material_override {
+            let _ = ov.validated()?;
+        }
+        if let Some(var) = &self.variant {
+            let trimmed = var.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > 64
+                || var.chars().any(char::is_control)
+            {
+                return Err(CoreError::InvalidGroupPath(format!(
+                    "invalid linked module variant '{var}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.transform.is_none()
+            && self.visible.is_none()
+            && self.material_override.is_none()
+            && self.variant.is_none()
+    }
+}
+
+/// External `.tessel` (v3) module reference metadata stored on a `.tesselstudio` ChildGroup (`TS3`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkedModuleRef {
+    /// Safe relative POSIX path to the external `.tessel` v3 bundle inside the workspace/export sandbox.
+    pub source_path: String,
+    /// Deterministic FNV-1a content hash of the external `.tessel` bundle at last link/reload.
+    #[serde(default)]
+    pub source_hash: u64,
+    /// Commit sequence of the external `.tessel` bundle at last link/reload.
+    #[serde(default)]
+    pub source_commit_seq: u64,
+    /// Non-destructive local overrides re-applied on every reload without mutating the source `.tessel`.
+    #[serde(default)]
+    pub overrides: LinkedModuleOverride,
+}
+
+impl LinkedModuleRef {
+    pub fn validated(&self) -> Result<(), CoreError> {
+        let trimmed = self.source_path.trim();
+        if trimmed.is_empty()
+            || self.source_path.chars().any(char::is_control)
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.contains('\\')
+        {
+            return Err(CoreError::InvalidGroupPath(self.source_path.clone()));
+        }
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Err(CoreError::InvalidGroupPath(self.source_path.clone()));
+        }
+        if trimmed.split('/').any(|seg| seg.is_empty() || seg == "..") {
+            return Err(CoreError::InvalidGroupPath(self.source_path.clone()));
+        }
+        self.overrides.validated()
+    }
+}
+
 /// Sub-Unit: Unified composable render, occlusion, batching, and collision metadata per
 /// `group-scene` / `child-group` persisted in `studio/ref`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -726,6 +817,9 @@ pub struct RenderRefEntry {
     /// Prevents mutating this group or any of its member nodes until unlocked (`TS1`).
     #[serde(default)]
     pub locked: bool,
+    /// Optional external `.tessel` module link metadata for live-reloaded ChildGroups (`TS3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_module: Option<LinkedModuleRef>,
 }
 
 impl RenderRefEntry {
@@ -749,6 +843,7 @@ impl RenderRefEntry {
             collision_profile: CollisionProfile::None,
             dirty: true,
             locked: false,
+            linked_module: None,
         }
     }
 
@@ -773,6 +868,9 @@ impl RenderRefEntry {
             {
                 return Err(CoreError::OutOfBounds);
             }
+        }
+        if let Some(lm) = &self.linked_module {
+            lm.validated()?;
         }
         Ok(())
     }

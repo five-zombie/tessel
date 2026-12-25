@@ -68,6 +68,16 @@ pub struct StudioManifestAnimEntry {
     pub content_hash: String,
 }
 
+/// Deterministic linked external module record inside [`StudioManifestGroupEntry`] (`TS3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudioManifestLinkedModule {
+    pub source_path: String,
+    pub source_hash: String,
+    pub source_commit_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
 /// Deterministic per-group record inside [`StudioCanonicalManifest`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StudioManifestGroupEntry {
@@ -90,6 +100,8 @@ pub struct StudioManifestGroupEntry {
     pub rig_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub animations: Vec<StudioManifestAnimEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_module: Option<StudioManifestLinkedModule>,
 }
 
 /// Deterministic, Git-friendly canonical JSON manifest persisted at `<bundle>.tesselstudio/studio/manifest.json`.
@@ -165,6 +177,16 @@ pub fn build_studio_canonical_manifest(
             .root_node_id
             .and_then(|id| scene.nodes.get(&id))
             .is_none_or(|n| n.visible);
+        let linked_module =
+            rec.render_ref
+                .linked_module
+                .as_ref()
+                .map(|lm| StudioManifestLinkedModule {
+                    source_path: lm.source_path.clone(),
+                    source_hash: hex_u64(lm.source_hash),
+                    source_commit_seq: lm.source_commit_seq,
+                    variant: lm.overrides.variant.clone(),
+                });
         groups.insert(
             gp.to_string(),
             StudioManifestGroupEntry {
@@ -182,6 +204,7 @@ pub fn build_studio_canonical_manifest(
                 has_rig: rec.rig_hash.is_some(),
                 rig_hash: rec.rig_hash.map(hex_u64),
                 animations,
+                linked_module,
             },
         );
     }

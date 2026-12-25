@@ -4,6 +4,7 @@ pub mod converter;
 pub mod doctor;
 pub mod export;
 pub mod import;
+pub mod link;
 pub mod manifest;
 pub mod schema;
 pub mod studio;
@@ -41,11 +42,16 @@ pub use import::{
     ModuleImportOptions, ModuleImportReport, ModuleImportTarget, PreparedModuleImport,
     MAX_MODULAR_POLY_TRIANGLES,
 };
+pub use link::{
+    compute_asset_bundle_fingerprint, link_module_into_scene, localize_linked_module_in_scene,
+    reload_linked_modules_in_scene, LinkModuleOptions, LinkModuleReport, LocalizeModuleReport,
+    ReloadLinkedModulesReport, ReloadedLinkedGroupEntry,
+};
 pub use manifest::{
     build_studio_canonical_manifest, decode_studio_manifest_json, encode_studio_manifest_json,
     StudioCanonicalManifest, StudioManifestAnimEntry, StudioManifestGroupEntry,
-    StudioManifestItemEntry, STUDIO_MANIFEST_FILENAME, STUDIO_MANIFEST_FORMAT,
-    STUDIO_MANIFEST_SCHEMA_VERSION,
+    StudioManifestItemEntry, StudioManifestLinkedModule, STUDIO_MANIFEST_FILENAME,
+    STUDIO_MANIFEST_FORMAT, STUDIO_MANIFEST_SCHEMA_VERSION,
 };
 pub use studio::{load_studio_bundle, save_studio_bundle, save_studio_bundle_and_mark_clean};
 

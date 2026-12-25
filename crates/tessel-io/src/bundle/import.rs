@@ -374,7 +374,7 @@ fn infer_standalone_existing_type_file(scene: &SceneState) -> Option<GroupTypeFi
     }
 }
 
-fn extract_scene_nodes_topological(src: &SceneState) -> Vec<PrefabSubtreeNode> {
+pub(crate) fn extract_scene_nodes_topological(src: &SceneState) -> Vec<PrefabSubtreeNode> {
     // Emit parents before children deterministically in BTreeMap NodeId order.
     let mut visited = BTreeSet::new();
     let mut ordered_ids = Vec::with_capacity(src.nodes.len());
@@ -436,7 +436,7 @@ fn extract_scene_nodes_topological(src: &SceneState) -> Vec<PrefabSubtreeNode> {
 /// Unconditionally wraps every imported top-level node (objects and/or internal groups) under a
 /// fresh `Child Group` anchor (`NodeKind::Group`) so `.tesselstudio` strictly obeys
 /// `MainGroup -> ChildGroup -> Object` regardless of the imported file's internal structure (`SO1`).
-fn wrap_nodes_in_child_group_for_studio(
+pub(crate) fn wrap_nodes_in_child_group_for_studio(
     nodes: &mut Vec<PrefabSubtreeNode>,
     child_group_label: &str,
 ) {
