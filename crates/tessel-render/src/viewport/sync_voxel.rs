@@ -8,14 +8,14 @@ use crate::arena::{transform_aabb, GroupArenaKey};
 use crate::mesh_pass::CustomMeshUpload;
 use crate::skinning::{compute_skinned_world_aabb, GpuRestSkinVertex};
 use crate::vertex::{
-    GpuModelMatrix, InstanceRaw, StudioVertex3D, CLAY_TINT_TRANSPARENT, CLAY_TINT_VOXEL,
-    STRUCTURAL_FLAG_TRANSPARENT_DIVIDER, STRUCTURAL_FLAG_VOXEL,
+    srgb_rgb_to_linear, GpuModelMatrix, InstanceRaw, StudioVertex3D, CLAY_TINT_TRANSPARENT,
+    CLAY_TINT_VOXEL, STRUCTURAL_FLAG_TRANSPARENT_DIVIDER, STRUCTURAL_FLAG_VOXEL,
 };
 
 use super::cache::{
     compute_bounds_of, compute_centroid_of, fnv1a_f32, fnv1a_step, fnv1a_u64, hash_mat4,
-    hash_node_override_c2b, hash_node_skin_binding, make_chunk_draw_id, merge_bounds,
-    resolve_node_group_meta, voxel_custom_node_override, CachedVoxelChunk,
+    hash_node_override_c2b, hash_node_skin_binding, hash_palette_rgba, make_chunk_draw_id,
+    merge_bounds, resolve_node_group_meta, voxel_custom_node_override, CachedVoxelChunk,
 };
 use super::sync::{ArenaVoxelEntry, Sync3DFrameState};
 use super::vertex_build::fill_smooth_outline_normals_rest_skin;
@@ -67,14 +67,47 @@ struct BuiltVoxelChunk {
     local_translucent_centroid: [f32; 3],
 }
 
+fn voxel_palette_uv_and_color(
+    scene: &tessel_core::SceneState,
+    node_id: NodeId,
+    palette_index: tessel_core::PaletteIndex,
+    use_group_palette: bool,
+) -> ([f32; 2], [f32; 4]) {
+    if use_group_palette {
+        let rgba = scene
+            .palette_entry_for_node(node_id, palette_index)
+            .map(|e| e.color)
+            .unwrap_or(tessel_core::Rgba8::rgb(255, 255, 255));
+        let lin = srgb_rgb_to_linear(
+            [
+                f32::from(rgba.r) / 255.0,
+                f32::from(rgba.g) / 255.0,
+                f32::from(rgba.b) / 255.0,
+            ],
+            [1.0, 1.0, 1.0],
+        );
+        (
+            [0.5 / 256.0, 0.5],
+            [lin[0], lin[1], lin[2], f32::from(rgba.a) / 255.0],
+        )
+    } else {
+        (
+            [(f32::from(palette_index.get()) + 0.5) / 256.0, 0.5],
+            [1.0, 1.0, 1.0, 1.0],
+        )
+    }
+}
+
 fn pack_skinned_voxel_vertices(
     verts: Vec<tessel_core::VoxelVertex>,
     info: &VoxelNodeSyncInfo<'_>,
+    scene: &tessel_core::SceneState,
     skin_solver: Option<&tessel_core::AutoSkinSolver>,
     need_outline_normals: bool,
     bones: &mut Vec<u16>,
     bounds: &mut ([f32; 3], [f32; 3]),
 ) -> (Vec<GpuRestSkinVertex>, [f32; 3]) {
+    let use_group_palette = scene.has_group_palette_override(info.node_id);
     let mut out = Vec::with_capacity(verts.len());
     let mut sum = glam::Vec3::ZERO;
     for v in &verts {
@@ -83,7 +116,8 @@ fn pack_skinned_voxel_vertices(
             bounds.1[axis] = bounds.1[axis].max(v.position[axis]);
         }
         sum += glam::Vec3::from_array(v.position);
-        let u = (f32::from(v.palette_index.get()) + 0.5) / 256.0;
+        let (uv, vcol) =
+            voxel_palette_uv_and_color(scene, info.node_id, v.palette_index, use_group_palette);
         let skin_w = if let Some(solver) = skin_solver {
             let rest_wp = info
                 .rest_node_mat
@@ -103,12 +137,12 @@ fn pack_skinned_voxel_vertices(
         out.push(GpuRestSkinVertex::new(
             v.position,
             v.normal,
-            [u, 0.5],
+            uv,
             v.ao,
             [1.0, 0.0, 0.0, 1.0],
             v.normal,
             [0.0, 0.0],
-            [1.0, 1.0, 1.0, 1.0],
+            vcol,
             skin_w,
         ));
     }
@@ -131,7 +165,9 @@ fn build_dirty_voxel_chunk(
     need_outline_normals: bool,
 ) -> BuiltVoxelChunk {
     let info = &voxel_nodes_info[task.node_idx];
-    let split = greedy_mesh_chunk_split(info.vol, task.cc, &scene.palette, scene.unit_scale);
+    let use_group_palette = scene.has_group_palette_override(info.node_id);
+    let effective_palette = scene.palette_for_node(info.node_id);
+    let split = greedy_mesh_chunk_split(info.vol, task.cc, effective_palette, scene.unit_scale);
     let mut cbounds = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     let mut used_bones: Vec<u16> = Vec::new();
     let (opaque_verts, opaque_rest_skin, trans_verts, trans_rest_skin, local_translucent_centroid) =
@@ -139,6 +175,7 @@ fn build_dirty_voxel_chunk(
             let (op_rest, _) = pack_skinned_voxel_vertices(
                 split.opaque.vertices,
                 info,
+                scene,
                 skin_solver,
                 need_outline_normals,
                 &mut used_bones,
@@ -147,6 +184,7 @@ fn build_dirty_voxel_chunk(
             let (tr_rest, tr_cent) = pack_skinned_voxel_vertices(
                 split.translucent.vertices,
                 info,
+                scene,
                 skin_solver,
                 need_outline_normals,
                 &mut used_bones,
@@ -156,16 +194,21 @@ fn build_dirty_voxel_chunk(
             (Vec::new(), op_rest, Vec::new(), tr_rest, tr_cent)
         } else {
             let pack_vert = |v: tessel_core::VoxelVertex| -> StudioVertex3D {
-                let u = (f32::from(v.palette_index.get()) + 0.5) / 256.0;
+                let (uv, vcol) = voxel_palette_uv_and_color(
+                    scene,
+                    info.node_id,
+                    v.palette_index,
+                    use_group_palette,
+                );
                 StudioVertex3D::new(
                     v.position,
                     v.normal,
-                    [u, 0.5],
+                    uv,
                     v.ao,
                     [1.0, 0.0, 0.0, 1.0],
                     v.normal,
                     [0.0, 0.0],
-                    [1.0, 1.0, 1.0, 1.0],
+                    vcol,
                 )
             };
             let op_v: Vec<StudioVertex3D> =
@@ -360,18 +403,20 @@ impl ViewportRenderer {
                     hash_node_skin_binding(scene.character_rig.as_ref(), *node_id),
                 )
             };
-            let node_ov = scene
-                .node_material_overrides
-                .get(node_id)
-                .copied()
-                .unwrap_or_default();
+            let node_ov = scene.effective_node_material_override(*node_id);
             let needs_opaque_custom =
                 is_skinned || node_ov.roughness_offset.abs() > 1e-5 || node_ov.has_c2b_shading();
             let (arena_key, clay_tint, structural_flags, group_cast_shadow) =
                 resolve_node_group_meta(scene, *node_id, CLAY_TINT_VOXEL, STRUCTURAL_FLAG_VOXEL);
 
+            let group_palette_fp = if scene.has_group_palette_override(*node_id) {
+                hash_palette_rgba(scene.palette_for_node(*node_id))
+            } else {
+                0
+            };
             let mut base_fp = 0xcbf2_9ce4_8422_2325u64;
             base_fp = fnv1a_u64(base_fp, frame.palette_trans_hash);
+            base_fp = fnv1a_u64(base_fp, group_palette_fp);
             base_fp = fnv1a_f32(base_fp, scene.unit_scale);
             base_fp = fnv1a_step(base_fp, u8::from(needs_opaque_custom));
             base_fp = fnv1a_step(base_fp, u8::from(frame.need_outline_normals));

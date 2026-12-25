@@ -423,7 +423,18 @@ pub(super) fn hash_edit_overlay_state(scene: &SceneState) -> u64 {
 }
 
 fn hash_env_lighting_post(mut h: u64, scene: &SceneState) -> u64 {
-    let e = &scene.environment;
+    if let Some(active) = scene.studio_scenarios.active_scenario.as_deref() {
+        h = fnv1a_step(h, 1);
+        for &b in active.as_bytes() {
+            h = fnv1a_step(h, b);
+        }
+    } else {
+        h = fnv1a_step(h, 0);
+    }
+    let (eff_az, eff_el, eff_l, eff_e, eff_p) = scene.effective_lighting_and_env();
+    h = fnv1a_f32(h, eff_az);
+    h = fnv1a_f32(h, eff_el);
+    let e = &eff_e;
     h = fnv1a_step(h, e.background_mode as u8);
     h = fnv1a_step(h, e.sky_preset as u8);
     for v in [
@@ -483,7 +494,7 @@ fn hash_env_lighting_post(mut h: u64, scene: &SceneState) -> u64 {
     ] {
         h = fnv1a_step(h, u8::from(flag));
     }
-    let l = &scene.lighting;
+    let l = &eff_l;
     for v in [
         l.shadow_strength,
         l.key_light_color[0],
@@ -496,7 +507,7 @@ fn hash_env_lighting_post(mut h: u64, scene: &SceneState) -> u64 {
     ] {
         h = fnv1a_f32(h, v);
     }
-    let p = &scene.post_process;
+    let p = &eff_p;
     for v in [
         p.bloom_threshold,
         p.bloom_intensity,

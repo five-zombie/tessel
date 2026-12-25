@@ -5,8 +5,9 @@ pub mod culling;
 mod decal;
 mod light;
 pub mod lut3d;
-mod nano;
+pub mod nano;
 pub mod scatter;
+pub mod scenario;
 pub mod spatial;
 mod state;
 pub mod studio;
@@ -45,6 +46,7 @@ pub use nano::{AppMode, NodeId, NodeKind, Transform};
 pub use scatter::{
     generate_scatter_transforms, ScatterParams, ScatterRegion, ScatterResult, MAX_SCATTER_COUNT,
 };
+pub use scenario::{StudioScenario, StudioScenarioState, MAX_STUDIO_SCENARIOS};
 pub use spatial::{
     check_scene_overlaps, compute_align_to_node_transform, compute_ground_node_transform,
     compute_ground_node_transform_cached, compute_snap_to_surface_transform, is_ancestor_or_self,

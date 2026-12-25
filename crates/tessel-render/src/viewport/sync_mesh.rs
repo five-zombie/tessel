@@ -38,6 +38,7 @@ enum LowPolyInstanceGroupKey {
         arc_ptr: usize,
         version: u64,
         morph_fp: u64,
+        group_palette_fp: u64,
         clay_tint: [u8; 4],
         structural_flags: u32,
         cast_shadow: bool,
@@ -46,6 +47,7 @@ enum LowPolyInstanceGroupKey {
         arc_ptr: usize,
         version: u64,
         morph_fp: u64,
+        group_palette_fp: u64,
         node_ov_bits: [u32; 16],
         clay_tint: [u8; 4],
         structural_flags: u32,
@@ -64,6 +66,7 @@ struct LowPolyMember<'a> {
     has_anim_override: bool,
     node_rest_skin_fp: u64,
     morph_fp: u64,
+    group_palette_fp: u64,
     has_custom: bool,
     node_ov: tessel_core::NodeMaterialOverride,
     arena_key: GroupArenaKey,
@@ -252,6 +255,10 @@ fn build_dirty_poly_group(
     };
     let tri = active_mesh.to_triangulated_flat();
 
+    let group_palette = scene
+        .has_group_palette_override(leader_id)
+        .then(|| scene.palette_for_node(leader_id));
+    let fallback_palette = group_palette.map(|_| &scene.palette);
     let (verts, rest_skin_verts, used_bones, raw_bounds, local_centroid) = if leader.is_skinned {
         let rest_out = build_lowpoly_rest_skin_vertices(&RestSkinBuildParams {
             tri: &tri,
@@ -262,6 +269,8 @@ fn build_dirty_poly_group(
             skin_solver,
             has_custom: leader.has_custom,
             need_outline_normals,
+            group_palette,
+            fallback_palette,
         });
         (
             Vec::new(),
@@ -282,6 +291,8 @@ fn build_dirty_poly_group(
             skin: None,
             has_custom: leader.has_custom,
             need_outline_normals,
+            group_palette,
+            fallback_palette,
         });
         let rb = compute_bounds_of(&v);
         let rc = compute_centroid_of(&v);
@@ -471,11 +482,12 @@ impl ViewportRenderer {
                 )
             };
             let morph_fp = hash_morph_weights(scene, *node_id, mesh);
-            let node_ov = scene
-                .node_material_overrides
-                .get(node_id)
-                .copied()
-                .unwrap_or_default();
+            let group_palette_fp = if scene.has_group_palette_override(*node_id) {
+                hash_palette_rgba(scene.palette_for_node(*node_id))
+            } else {
+                0
+            };
+            let node_ov = scene.effective_node_material_override(*node_id);
             let has_custom = mesh.texture.is_some()
                 || mesh.normal_map.is_some()
                 || mesh.ao_map.is_some()
@@ -510,6 +522,7 @@ impl ViewportRenderer {
                     arc_ptr: Arc::as_ptr(mesh) as usize,
                     version: mesh.version(),
                     morph_fp,
+                    group_palette_fp,
                     node_ov_bits: [
                         node_ov.color_tint[0].to_bits(),
                         node_ov.color_tint[1].to_bits(),
@@ -538,6 +551,7 @@ impl ViewportRenderer {
                     arc_ptr: Arc::as_ptr(mesh) as usize,
                     version: mesh.version(),
                     morph_fp,
+                    group_palette_fp,
                     clay_tint,
                     structural_flags,
                     cast_shadow,
@@ -559,6 +573,7 @@ impl ViewportRenderer {
                 has_anim_override,
                 node_rest_skin_fp,
                 morph_fp,
+                group_palette_fp,
                 has_custom,
                 node_ov,
                 arena_key,
@@ -603,6 +618,7 @@ impl ViewportRenderer {
                 None => fnv1a_step(local_geo_fp, 0),
             };
             local_geo_fp = fnv1a_u64(local_geo_fp, leader.morph_fp);
+            local_geo_fp = fnv1a_u64(local_geo_fp, leader.group_palette_fp);
             local_geo_fp = hash_mesh_modifiers(local_geo_fp, &mesh.modifiers);
             local_geo_fp = fnv1a_step(local_geo_fp, u8::from(leader.has_custom));
             local_geo_fp = fnv1a_step(local_geo_fp, u8::from(frame.need_outline_normals));

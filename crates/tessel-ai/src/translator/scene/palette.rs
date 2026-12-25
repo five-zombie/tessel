@@ -187,6 +187,42 @@ pub(super) fn execute(
                 entry.dissolve_threshold = v;
             }
             let out_entry = entry.clone();
+            if let Some(raw_gp) = parse_opt_str(args, "group_path")? {
+                let gp = tessel_core::GroupPath::new(raw_gp.trim())?;
+                let main_gp = gp.studio_main_group().ok_or_else(|| {
+                    AiError::InvalidArguments(format!(
+                        "'group_path' for group palette must be under 'group-scenes/<main>', got '{}'",
+                        gp.as_str()
+                    ))
+                })?;
+                history.execute(
+                    scene,
+                    Command::SetGroupPaletteEntry {
+                        group_path: main_gp.clone(),
+                        index,
+                        entry: Some(entry),
+                    },
+                )?;
+                return Ok(json!({
+                    "ok": true,
+                    "group_path": main_gp.as_str(),
+                    "palette_index": index.get(),
+                    "name": name,
+                    "alpha": color.a,
+                    "hex": format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b),
+                    "roughness": out_entry.roughness,
+                    "metallic": out_entry.metallic,
+                    "emissive": out_entry.emissive,
+                    "transmission": out_entry.transmission,
+                    "ior": out_entry.ior,
+                    "thin_walled": out_entry.thin_walled,
+                    "wrap_sss_strength": out_entry.wrap_sss_strength,
+                    "sss_tint": out_entry.sss_tint,
+                    "fresnel_fade_power": out_entry.fresnel_fade_power,
+                    "dissolve_noise_scale": out_entry.dissolve_noise_scale,
+                    "dissolve_threshold": out_entry.dissolve_threshold
+                }));
+            }
             history.execute(scene, Command::SetPaletteEntry { index, entry })?;
             Ok(json!({
                 "ok": true,
@@ -209,7 +245,24 @@ pub(super) fn execute(
         }
         "palette_set_material" => {
             let index = parse_palette_index(args, 0)?;
-            let mut entry = scene.palette.get(index).cloned().ok_or_else(|| {
+            let target_main_gp = match parse_opt_str(args, "group_path")? {
+                None => None,
+                Some(raw_gp) => {
+                    let gp = tessel_core::GroupPath::new(raw_gp.trim())?;
+                    let main_gp = gp.studio_main_group().ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "'group_path' for group palette must be under 'group-scenes/<main>', got '{}'",
+                            gp.as_str()
+                        ))
+                    })?;
+                    Some(main_gp)
+                }
+            };
+            let source_pal = target_main_gp
+                .as_ref()
+                .and_then(|mg| scene.group_palettes.get(mg))
+                .unwrap_or(&scene.palette);
+            let mut entry = source_pal.get(index).cloned().ok_or_else(|| {
                 AiError::InvalidArguments(format!(
                     "palette slot {} is empty; create it first with palette_set_color",
                     index.get()
@@ -271,6 +324,33 @@ pub(super) fn execute(
                 entry.dissolve_threshold = v;
             }
             let out_entry = entry.clone();
+            if let Some(main_gp) = target_main_gp {
+                history.execute(
+                    scene,
+                    Command::SetGroupPaletteEntry {
+                        group_path: main_gp.clone(),
+                        index,
+                        entry: Some(entry),
+                    },
+                )?;
+                return Ok(json!({
+                    "ok": true,
+                    "group_path": main_gp.as_str(),
+                    "palette_index": index.get(),
+                    "name": out_entry.name,
+                    "roughness": out_entry.roughness,
+                    "metallic": out_entry.metallic,
+                    "emissive": out_entry.emissive,
+                    "transmission": out_entry.transmission,
+                    "ior": out_entry.ior,
+                    "thin_walled": out_entry.thin_walled,
+                    "wrap_sss_strength": out_entry.wrap_sss_strength,
+                    "sss_tint": out_entry.sss_tint,
+                    "fresnel_fade_power": out_entry.fresnel_fade_power,
+                    "dissolve_noise_scale": out_entry.dissolve_noise_scale,
+                    "dissolve_threshold": out_entry.dissolve_threshold
+                }));
+            }
             history.execute(scene, Command::SetPaletteEntry { index, entry })?;
             Ok(json!({
                 "ok": true,

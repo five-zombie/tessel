@@ -485,6 +485,110 @@ pub(super) fn try_apply(
 
             UndoDelta::RestoreSceneState(Arc::new(previous))
         }
+        Command::SetGroupPaletteEntry {
+            group_path,
+            index,
+            entry,
+        } => {
+            let main_gp = group_path.studio_main_group().ok_or_else(|| {
+                CoreError::InvalidGroupPath(format!(
+                    "group palette requires a studio MainGroup path ('group-scenes/<main>'), got '{}'",
+                    group_path.as_str()
+                ))
+            })?;
+            if !scene.render_refs.contains_key(&main_gp) {
+                return Err(CoreError::RenderRefNotFound(main_gp.to_string()));
+            }
+            let previous = scene.group_palettes.get(&main_gp).cloned();
+            let pal = scene
+                .group_palettes
+                .entry(main_gp.clone())
+                .or_insert_with(|| scene.palette.clone());
+            match entry {
+                Some(e) => {
+                    pal.set(*index, e.clone());
+                }
+                None => {
+                    pal.remove(*index);
+                }
+            }
+            if let Some(rref) = scene.render_refs.get_mut(&main_gp) {
+                rref.dirty = true;
+            }
+            UndoDelta::RestoreGroupPalette {
+                group_path: main_gp,
+                previous,
+            }
+        }
+        Command::SetGroupPalette {
+            group_path,
+            palette,
+        } => {
+            let main_gp = group_path.studio_main_group().ok_or_else(|| {
+                CoreError::InvalidGroupPath(format!(
+                    "group palette requires a studio MainGroup path ('group-scenes/<main>'), got '{}'",
+                    group_path.as_str()
+                ))
+            })?;
+            if !scene.render_refs.contains_key(&main_gp) && palette.is_some() {
+                // Permit pre-seeding a MainGroup palette inside a Transaction right before ImportModuleGroup.
+            }
+            let previous = match palette {
+                Some(p) => scene.group_palettes.insert(main_gp.clone(), p.clone()),
+                None => scene.group_palettes.remove(&main_gp),
+            };
+            if let Some(rref) = scene.render_refs.get_mut(&main_gp) {
+                rref.dirty = true;
+            }
+            UndoDelta::RestoreGroupPalette {
+                group_path: main_gp,
+                previous,
+            }
+        }
+        Command::UpsertStudioScenario(scenario) => {
+            let validated = (**scenario).clone().validated()?;
+            if !scene
+                .studio_scenarios
+                .scenarios
+                .contains_key(&validated.name)
+                && scene.studio_scenarios.scenarios.len() >= crate::scene::MAX_STUDIO_SCENARIOS
+            {
+                return Err(CoreError::OutOfBounds);
+            }
+            let previous = scene.studio_scenarios.clone();
+            scene
+                .studio_scenarios
+                .scenarios
+                .insert(validated.name.clone(), validated);
+            UndoDelta::RestoreStudioScenarios(Box::new(previous))
+        }
+        Command::RemoveStudioScenario { name } => {
+            let key = name.trim();
+            if !scene.studio_scenarios.scenarios.contains_key(key) {
+                return Err(CoreError::RenderRefNotFound(format!("scenario '{key}'")));
+            }
+            let previous = scene.studio_scenarios.clone();
+            scene.studio_scenarios.scenarios.remove(key);
+            if scene.studio_scenarios.active_scenario.as_deref() == Some(key) {
+                scene.studio_scenarios.active_scenario = None;
+            }
+            UndoDelta::RestoreStudioScenarios(Box::new(previous))
+        }
+        Command::SetActiveStudioScenario(target) => {
+            let normalized = target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref name) = normalized {
+                if !scene.studio_scenarios.scenarios.contains_key(name) {
+                    return Err(CoreError::RenderRefNotFound(format!("scenario '{name}'")));
+                }
+            }
+            let previous = scene.studio_scenarios.clone();
+            scene.studio_scenarios.active_scenario = normalized;
+            UndoDelta::RestoreStudioScenarios(Box::new(previous))
+        }
         Command::ImportModuleGroup {
             group_path,
             type_file,

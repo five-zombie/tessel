@@ -160,6 +160,11 @@ pub(crate) fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoErro
         .studio_render_config
         .validated()
         .map_err(|e| IoError::InvalidFormat(format!("invalid studio_render_config: {e}")))?;
+    scene.studio_scenarios = scene
+        .studio_scenarios
+        .clone()
+        .validated()
+        .map_err(|e| IoError::InvalidFormat(format!("invalid studio_scenarios: {e}")))?;
     for (gp, entry) in &scene.render_refs {
         if &entry.group_path != gp {
             return Err(IoError::InvalidFormat(format!(

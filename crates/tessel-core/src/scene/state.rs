@@ -1244,6 +1244,15 @@ pub struct SceneState {
     #[serde(default)]
     pub draft_mode: bool,
     pub palette: Palette,
+    /// Per-`MainGroup` namespaced palettes preventing 255-slot collisions across assembled modules (`TS4`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_palettes: BTreeMap<GroupPath, Palette>,
+    /// Non-destructive Studio Scenarios / Variants (lighting, sky, group visibility & material overlays, `TS4`).
+    #[serde(
+        default,
+        skip_serializing_if = "super::scenario::StudioScenarioState::is_empty"
+    )]
+    pub studio_scenarios: super::scenario::StudioScenarioState,
     pub active_color: PaletteIndex,
     pub pixel_tool: PixelTool,
     pub pixel_symmetry: Symmetry2D,
@@ -1522,6 +1531,8 @@ impl SceneState {
             shading_mode: ViewportShadingMode::Pbr,
             draft_mode: false,
             palette: Palette::studio_default(),
+            group_palettes: BTreeMap::new(),
+            studio_scenarios: super::scenario::StudioScenarioState::default(),
             active_color,
             pixel_tool: PixelTool::Pencil,
             pixel_symmetry: Symmetry2D::default(),
@@ -1599,6 +1610,164 @@ impl SceneState {
     /// Process-unique monotonic identifier distinguishing independent `SceneState` instances.
     pub const fn scene_uid(&self) -> u64 {
         self.scene_uid.0
+    }
+
+    /// Resolves the effective [`Palette`] for `group_path` (checking its enclosing `MainGroup`'s
+    /// dedicated namespace in `group_palettes`, falling back to global `self.palette`, `TS4`).
+    pub fn palette_for_group(&self, group_path: &GroupPath) -> &Palette {
+        group_path
+            .studio_main_group()
+            .and_then(|main_gp| self.group_palettes.get(&main_gp))
+            .unwrap_or(&self.palette)
+    }
+
+    /// Resolves the effective [`Palette`] for `node_id` based on its owning `MainGroup` (`TS4`).
+    pub fn palette_for_node(&self, node_id: NodeId) -> &Palette {
+        self.group_path_for_node(node_id)
+            .map(|gp| self.palette_for_group(gp))
+            .unwrap_or(&self.palette)
+    }
+
+    /// Returns `true` when `node_id` belongs to a `MainGroup` with a dedicated `group_palettes` namespace (`TS4`).
+    pub fn has_group_palette_override(&self, node_id: NodeId) -> bool {
+        self.group_path_for_node(node_id)
+            .and_then(GroupPath::studio_main_group)
+            .is_some_and(|main_gp| self.group_palettes.contains_key(&main_gp))
+    }
+
+    /// Looks up a single [`crate::palette::PaletteEntry`] for `node_id`, checking the node's
+    /// `MainGroup` namespace first and falling back to global `self.palette` (`TS4`).
+    pub fn palette_entry_for_node(
+        &self,
+        node_id: NodeId,
+        index: PaletteIndex,
+    ) -> Option<&crate::palette::PaletteEntry> {
+        if let Some(main_gp) = self
+            .group_path_for_node(node_id)
+            .and_then(GroupPath::studio_main_group)
+        {
+            if let Some(gpal) = self.group_palettes.get(&main_gp) {
+                if let Some(entry) = gpal.get(index) {
+                    return Some(entry);
+                }
+            }
+        }
+        self.palette.get(index)
+    }
+
+    /// Resolves non-destructive visibility override for `node_id` from the active Studio Scenario
+    /// (ChildGroup override takes precedence over enclosing MainGroup override, `TS4`).
+    pub fn effective_scenario_visibility_for_node(&self, node_id: NodeId) -> Option<bool> {
+        let sc = self.studio_scenarios.active()?;
+        if sc.group_visibility.is_empty() {
+            return None;
+        }
+        let gp = self.group_path_for_node(node_id)?;
+        if let Some(&vis) = sc.group_visibility.get(gp) {
+            return Some(vis);
+        }
+        gp.studio_main_group()
+            .and_then(|main_gp| sc.group_visibility.get(&main_gp).copied())
+    }
+
+    /// Computes effective [`NodeMaterialOverride`] for `node_id`, non-destructively composing base
+    /// `node_material_overrides` with any active Studio Scenario group override (`TS4`).
+    pub fn effective_node_material_override(&self, node_id: NodeId) -> NodeMaterialOverride {
+        let base = self
+            .node_material_overrides
+            .get(&node_id)
+            .copied()
+            .unwrap_or_default();
+        let Some(sc) = self.studio_scenarios.active() else {
+            return base;
+        };
+        if sc.group_material_overrides.is_empty() {
+            return base;
+        }
+        let Some(gp) = self.group_path_for_node(node_id) else {
+            return base;
+        };
+        let group_ov = sc.group_material_overrides.get(gp).copied().or_else(|| {
+            gp.studio_main_group()
+                .and_then(|mg| sc.group_material_overrides.get(&mg).copied())
+        });
+        let Some(gov) = group_ov else {
+            return base;
+        };
+        NodeMaterialOverride {
+            color_tint: [
+                (base.color_tint[0] * gov.color_tint[0]).clamp(0.0, 2.0),
+                (base.color_tint[1] * gov.color_tint[1]).clamp(0.0, 2.0),
+                (base.color_tint[2] * gov.color_tint[2]).clamp(0.0, 2.0),
+            ],
+            roughness_offset: (base.roughness_offset + gov.roughness_offset).clamp(-1.0, 1.0),
+            wrap_sss_strength: if gov.wrap_sss_strength > 1e-4 {
+                gov.wrap_sss_strength
+            } else {
+                base.wrap_sss_strength
+            },
+            sss_tint: if gov.wrap_sss_strength > 1e-4 {
+                gov.sss_tint
+            } else {
+                base.sss_tint
+            },
+            fresnel_fade_power: if gov.fresnel_fade_power > 1e-4 {
+                gov.fresnel_fade_power
+            } else {
+                base.fresnel_fade_power
+            },
+            dissolve_noise_scale: if gov.dissolve_threshold > 1e-4 {
+                gov.dissolve_noise_scale
+            } else {
+                base.dissolve_noise_scale
+            },
+            dissolve_threshold: base.dissolve_threshold.max(gov.dissolve_threshold),
+            dissolve_edge_width: if gov.dissolve_edge_width > 1e-4 {
+                gov.dissolve_edge_width
+            } else {
+                base.dissolve_edge_width
+            },
+            dissolve_edge_color: if gov.dissolve_edge_width > 1e-4 {
+                gov.dissolve_edge_color
+            } else {
+                base.dissolve_edge_color
+            },
+            dissolve_edge_intensity: if gov.dissolve_edge_width > 1e-4 {
+                gov.dissolve_edge_intensity
+            } else {
+                base.dissolve_edge_intensity
+            },
+        }
+    }
+
+    /// Resolves effective `(light_azimuth, light_elevation, lighting, environment, post_process)`
+    /// overlaying the active Studio Scenario non-destructively on top of base scene settings (`TS4`).
+    pub fn effective_lighting_and_env(
+        &self,
+    ) -> (
+        f32,
+        f32,
+        LightingSettings,
+        EnvironmentSettings,
+        PostProcessSettings,
+    ) {
+        if let Some(sc) = self.studio_scenarios.active() {
+            (
+                sc.light_azimuth.unwrap_or(self.light_azimuth),
+                sc.light_elevation.unwrap_or(self.light_elevation),
+                sc.lighting.unwrap_or(self.lighting),
+                sc.environment.unwrap_or(self.environment),
+                sc.post_process.unwrap_or(self.post_process),
+            )
+        } else {
+            (
+                self.light_azimuth,
+                self.light_elevation,
+                self.lighting,
+                self.environment,
+                self.post_process,
+            )
+        }
     }
 
     /// Resolves `(custom_albedo, normal_map)` textures for a projected decal (`AR3.3`), preferring

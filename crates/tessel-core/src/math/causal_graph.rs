@@ -1260,6 +1260,28 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             }
             "ReloadLinkedModuleGroup"
         }
+        Command::SetGroupPaletteEntry {
+            group_path, index, ..
+        } => {
+            push_group(&mut out, group_path);
+            out.push(CausalEntityId::MaterialSlot(*index));
+            "SetGroupPaletteEntry"
+        }
+        Command::SetGroupPalette { group_path, .. } => {
+            push_group(&mut out, group_path);
+            "SetGroupPalette"
+        }
+        Command::UpsertStudioScenario(sc) => {
+            for gp in sc.group_visibility.keys() {
+                push_group(&mut out, gp);
+            }
+            for gp in sc.group_material_overrides.keys() {
+                push_group(&mut out, gp);
+            }
+            "UpsertStudioScenario"
+        }
+        Command::RemoveStudioScenario { .. } => "RemoveStudioScenario",
+        Command::SetActiveStudioScenario(_) => "SetActiveStudioScenario",
         Command::CreateStudioGroup { group_path, .. } => {
             push_group(&mut out, group_path);
             "CreateStudioGroup"

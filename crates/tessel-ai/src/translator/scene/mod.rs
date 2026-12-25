@@ -89,7 +89,8 @@ pub(super) fn execute(
         | "viewport_set_view_renderer"
         | "scene_set_lookdev"
         | "scene_set_post_process"
-        | "scene_set_sumie_settings" => lighting_env::execute(name, args, &mut ctx),
+        | "scene_set_sumie_settings"
+        | "scene_scenario" => lighting_env::execute(name, args, &mut ctx),
         "scene_scatter" | "scene_add_reference_plane" => scatter_ref::execute(name, args, &mut ctx),
         other => Err(AiError::UnknownTool(other.to_string())),
     }

@@ -115,6 +115,13 @@ pub struct SceneSettingsSnapshot {
     pub scene_animation: tessel_core::SceneAnimationState,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub locked_nodes: BTreeSet<NodeId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_palettes: BTreeMap<GroupPath, Palette>,
+    #[serde(
+        default,
+        skip_serializing_if = "tessel_core::StudioScenarioState::is_empty"
+    )]
+    pub studio_scenarios: tessel_core::StudioScenarioState,
 }
 
 fn default_unit_scale() -> f32 {
@@ -200,6 +207,8 @@ impl SceneSettingsSnapshot {
             view_renderer: scene.view_renderer,
             scene_animation: scene.scene_animation.clone(),
             locked_nodes: scene.locked_nodes.clone(),
+            group_palettes: scene.group_palettes.clone(),
+            studio_scenarios: scene.studio_scenarios.clone(),
         }
     }
 
@@ -262,6 +271,8 @@ impl SceneSettingsSnapshot {
         scene.view_renderer = self.view_renderer;
         scene.scene_animation = self.scene_animation;
         scene.locked_nodes = self.locked_nodes;
+        scene.group_palettes = self.group_palettes;
+        scene.studio_scenarios = self.studio_scenarios;
     }
 }
 

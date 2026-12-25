@@ -2811,3 +2811,124 @@ fn ts3_linked_module_non_destructive_overrides_reload_localize_and_doctor() {
 
     let _ = fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn ts4_group_palette_namespacing_overflow_import_and_scenarios_bundle_roundtrip() {
+    use crate::bundle::{import_module_into_scene, ModuleImportOptions, ModuleImportTarget};
+    use tessel_core::{
+        Command, GroupPath, GroupTypeFile, HistoryStack, PaletteEntry, PrimitiveKind,
+        StudioScenario,
+    };
+
+    let work_dir = unique_test_dir("ts4_pal_scenario");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. Author external `.tessel` with a unique neon cyan color not present in the saturated studio palette.
+    let prop_dir = work_dir.join("neon_prop.tessel");
+    let mut prop_scene = SceneState::new();
+    let neon_color = Rgba8::rgb(12, 244, 233);
+    prop_scene.palette.set(
+        PaletteIndex::new(1).unwrap(),
+        PaletteEntry::matte("NeonCyan", neon_color),
+    );
+    Command::CreatePrimitiveMesh {
+        name: "NeonSign".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::new(1).unwrap(),
+    }
+    .apply(&mut prop_scene)
+    .unwrap();
+    save_asset_bundle(
+        &prop_dir,
+        &prop_scene,
+        &SaveBundleOptions::default().with_asset_type_file(GroupTypeFile::LowPoly),
+    )
+    .unwrap();
+
+    // 2. Saturate global studio palette to ALL 255 slots with warm shades!
+    let mut studio = SceneState::new();
+    let mut history = HistoryStack::new();
+    history
+        .execute(&mut studio, Command::SetStudioWorkspace(true))
+        .unwrap();
+    for raw in 1u8..=255 {
+        studio.palette.set(
+            PaletteIndex::new(raw).unwrap(),
+            PaletteEntry::matte(format!("Warm_{raw}"), Rgba8::rgb(200, raw, 10)),
+        );
+    }
+    assert_eq!(studio.palette.len(), 255);
+
+    // 3. Import `neon_prop.tessel` into `.tesselstudio` -> auto-namespaces into MainGroup palette with ZERO color loss!
+    let rep = import_module_into_scene(
+        &mut studio,
+        Some(&mut history),
+        &prop_dir,
+        &ModuleImportOptions {
+            target: ModuleImportTarget::Studio,
+            group_name_override: Some("cyber_zone".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let main_gp = GroupPath::studio_group("cyber_zone").unwrap();
+    assert!(studio.group_palettes.contains_key(&main_gp));
+    let imported_mesh_id = rep
+        .allocated_node_ids
+        .iter()
+        .copied()
+        .find(|id| studio.lowpoly_meshes.contains_key(id))
+        .unwrap();
+    let used_idx = studio.lowpoly_meshes[&imported_mesh_id].faces[0].material;
+    assert_eq!(
+        studio
+            .palette_entry_for_node(imported_mesh_id, used_idx)
+            .unwrap()
+            .color,
+        neon_color
+    );
+
+    // 4. Add Studio Scenario (`Sunset`), save `.tesselstudio`, reload, and verify manifest + roundtrip!
+    let mut sunset = StudioScenario::preset("sunset").unwrap();
+    sunset.group_visibility.insert(main_gp.clone(), false);
+    history
+        .execute(&mut studio, Command::UpsertStudioScenario(Box::new(sunset)))
+        .unwrap();
+    history
+        .execute(
+            &mut studio,
+            Command::SetActiveStudioScenario(Some("Sunset".into())),
+        )
+        .unwrap();
+
+    let studio_dir = work_dir.join("cyber_city.tesselstudio");
+    save_studio_bundle(&studio_dir, &studio, &SaveBundleOptions::default()).unwrap();
+    let manifest_bytes =
+        fs::read(studio_dir.join("studio").join(STUDIO_MANIFEST_FILENAME)).unwrap();
+    let manifest = decode_studio_manifest_json(&manifest_bytes).unwrap();
+    assert!(manifest
+        .group_palette_namespaces
+        .contains("group-scenes/cyber_zone"));
+    assert_eq!(manifest.active_scenario.as_deref(), Some("Sunset"));
+    assert!(manifest.scenarios.contains("Sunset"));
+
+    let reloaded = load_studio_bundle(&studio_dir).unwrap().scene;
+    assert_eq!(
+        reloaded
+            .palette_entry_for_node(imported_mesh_id, used_idx)
+            .unwrap()
+            .color,
+        neon_color
+    );
+    assert_eq!(
+        reloaded.studio_scenarios.active_scenario.as_deref(),
+        Some("Sunset")
+    );
+    assert_eq!(
+        reloaded.effective_scenario_visibility_for_node(imported_mesh_id),
+        Some(false)
+    );
+
+    let _ = fs::remove_dir_all(&work_dir);
+}

@@ -73,6 +73,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "group_path": { "type": "string", "description": "Optional studio MainGroup path ('group-scenes/<main>') to write into a per-MainGroup namespaced palette instead of global palette" },
                     "preset": { "type": "string", "enum": ["stone_weathered", "terracotta", "dark_iron", "organic_matte", "water"], "description": "Optional built-in PBR material preset seeding color, name, and physical PBR/optical properties (explicit fields override preset)" },
                     "name": { "type": "string" },
                     "rgb": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "minItems": 3, "maxItems": 3 },
@@ -100,6 +101,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "group_path": { "type": "string", "description": "Optional studio MainGroup path ('group-scenes/<main>') targeting a per-MainGroup namespaced palette" },
                     "preset": { "type": "string", "enum": ["stone_weathered", "terracotta", "dark_iron", "organic_matte", "water"], "description": "Optional built-in PBR preset applied before explicit field overrides" },
                     "roughness": { "type": "number", "minimum": 0.05, "maximum": 1.0 },
                     "metallic": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
@@ -143,6 +145,28 @@ pub(super) fn scene_tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {}
+            }
+        }),
+        json!({
+            "name": "scene_scenario",
+            "description": "Manage non-destructive Studio Scenarios / Variants (Day, Sunset, Night, Rain, Damaged, Layout_A, custom) capturing lighting, sky/environment, post-process, per-group visibility, and per-group material overrides without duplicating geometry (undoable; list/apply/reset allowed in View Renderer mode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["save", "apply", "list", "delete", "reset"], "description": "Scenario operation (default 'list')" },
+                    "name": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Scenario name (required for save/apply/delete)" },
+                    "preset": { "type": "string", "enum": ["day", "sunset", "night", "rain"], "description": "Optional built-in lighting/sky preset to seed when action='save'" },
+                    "capture_current": { "type": "boolean", "description": "Capture current scene lighting/environment/post-process into the scenario when action='save'" },
+                    "apply": { "type": "boolean", "description": "Activate the scenario immediately after saving (default false)" },
+                    "azimuth_deg": { "type": "number" },
+                    "elevation_deg": { "type": "number" },
+                    "key_intensity": { "type": "number", "minimum": 0.0, "maximum": 3.0 },
+                    "ambient_intensity": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+                    "exposure": { "type": "number", "minimum": 0.1, "maximum": 4.0 },
+                    "fog_enabled": { "type": "boolean" },
+                    "group_visibility": { "type": "object", "description": "Map of GroupPath -> bool visibility overrides" },
+                    "group_material_overrides": { "type": "object", "description": "Map of GroupPath -> { color_tint, roughness_offset, wrap_sss_strength, dissolve_threshold }" }
+                }
             }
         }),
         json!({

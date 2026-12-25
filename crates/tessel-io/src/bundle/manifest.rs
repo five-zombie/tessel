@@ -119,6 +119,12 @@ pub struct StudioCanonicalManifest {
     pub node_count: usize,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub locked_nodes: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub group_palette_namespaces: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_scenario: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub scenarios: BTreeSet<String>,
     #[serde(default)]
     pub groups: BTreeMap<String, StudioManifestGroupEntry>,
 }
@@ -210,6 +216,13 @@ pub fn build_studio_canonical_manifest(
     }
 
     let locked_nodes: BTreeSet<u64> = scene.locked_nodes.iter().map(|id| id.0).collect();
+    let group_palette_namespaces: BTreeSet<String> = scene
+        .group_palettes
+        .keys()
+        .map(|gp| gp.to_string())
+        .collect();
+    let active_scenario = scene.studio_scenarios.active_scenario.clone();
+    let scenarios: BTreeSet<String> = scene.studio_scenarios.scenarios.keys().cloned().collect();
 
     StudioCanonicalManifest {
         format: STUDIO_MANIFEST_FORMAT.to_string(),
@@ -223,6 +236,9 @@ pub fn build_studio_canonical_manifest(
         group_count: groups.len(),
         node_count: total_nodes,
         locked_nodes,
+        group_palette_namespaces,
+        active_scenario,
+        scenarios,
         groups,
     }
 }

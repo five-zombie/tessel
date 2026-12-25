@@ -15543,3 +15543,183 @@ fn ts3_linked_modules_mcp_link_reload_localize_and_lock_guards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ts4_palette_namespacing_and_studio_scenarios_mcp_including_view_renderer() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join(format!(
+        "tessel_ts4_mcp_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    execute_tool_call(
+        "project",
+        &json!({
+            "action": "new",
+            "workspace_kind": "tesselstudio",
+            "type_file": "low-poly",
+            "group_name": "north",
+            "child_group_name": "props"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "create_studio_group",
+            "main_group_name": "south",
+            "child_group_name": "props",
+            "type_file": "low-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 1. Set colliding palette slot #1 independently in MainGroup `north` (red) vs `south` (blue)!
+    let p_north = execute_tool_call(
+        "palette",
+        &json!({
+            "action": "set_color",
+            "group_path": "group-scenes/north",
+            "palette_index": 1,
+            "name": "NorthRed",
+            "rgb": [240, 20, 20]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(p_north["group_path"], "group-scenes/north");
+    let p_south = execute_tool_call(
+        "palette",
+        &json!({
+            "action": "set_color",
+            "group_path": "group-scenes/south",
+            "palette_index": 1,
+            "name": "SouthBlue",
+            "rgb": [20, 40, 245]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(p_south["group_path"], "group-scenes/south");
+    assert_eq!(
+        scene.group_palettes[&tessel_core::GroupPath::studio_group("north").unwrap()]
+            .get(tessel_core::PaletteIndex::new(1).unwrap())
+            .unwrap()
+            .color,
+        tessel_core::Rgba8::rgb(240, 20, 20)
+    );
+    assert_eq!(
+        scene.group_palettes[&tessel_core::GroupPath::studio_group("south").unwrap()]
+            .get(tessel_core::PaletteIndex::new(1).unwrap())
+            .unwrap()
+            .color,
+        tessel_core::Rgba8::rgb(20, 40, 245)
+    );
+
+    // 2. Save & apply non-destructive Studio Scenarios (`Night` and `Day`) via `scene_lighting(action="scenario")`!
+    let saved_night = execute_tool_call(
+        "scene_lighting",
+        &json!({
+            "action": "scenario",
+            "scenario_action": "save",
+            "name": "Night",
+            "preset": "night",
+            "apply": true,
+            "group_visibility": { "group-scenes/south": false },
+            "group_material_overrides": {
+                "group-scenes/north": { "color_tint": [0.5, 0.7, 1.2], "roughness_offset": -0.2 }
+            }
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(saved_night["ok"], true);
+    assert_eq!(saved_night["active_scenario"], "Night");
+
+    let listed = execute_tool_call(
+        "scene_lighting",
+        &json!({ "action": "scenario", "scenario_action": "list" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["active_scenario"], "Night");
+
+    // 3. View Renderer read-only mode allows `list` / `reset` / `apply` and blocks `save` / `delete`!
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let reset_ro = execute_tool_call(
+        "scene_lighting",
+        &json!({ "action": "scenario", "scenario_action": "reset" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(reset_ro["active_scenario"], Value::Null);
+    let apply_ro = execute_tool_call(
+        "scene_lighting",
+        &json!({ "action": "scenario", "scenario_action": "apply", "name": "Night" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(apply_ro["active_scenario"], "Night");
+    let blocked_save = execute_tool_call(
+        "scene_lighting",
+        &json!({ "action": "scenario", "scenario_action": "save", "name": "Day", "preset": "day" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(blocked_save.structured_code(), "VIEW_RENDERER_READ_ONLY");
+
+    // Exit View Renderer and delete scenario cleanly.
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let del = execute_tool_call(
+        "scene_lighting",
+        &json!({ "action": "scenario", "scenario_action": "delete", "name": "Night" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(del["deleted"], "Night");
+    assert_eq!(del["active_scenario"], Value::Null);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

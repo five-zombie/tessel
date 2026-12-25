@@ -985,6 +985,22 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
     if let Some(groups) = groups_json {
         out["groups"] = json!(groups);
     }
+    if !scene.group_palettes.is_empty() {
+        let gp_names: Vec<&str> = scene.group_palettes.keys().map(|g| g.as_str()).collect();
+        out["group_palettes"] = json!(gp_names);
+    }
+    if !scene.studio_scenarios.is_empty() {
+        let sc_names: Vec<&str> = scene
+            .studio_scenarios
+            .scenarios
+            .keys()
+            .map(String::as_str)
+            .collect();
+        out["studio_scenarios"] = json!({
+            "active_scenario": scene.studio_scenarios.active_scenario,
+            "scenarios": sc_names
+        });
+    }
     sanitize_f32_json_value(&mut out);
     out
 }

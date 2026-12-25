@@ -569,15 +569,69 @@ pub fn prepare_module_import(
                 }
 
                 // Compute non-destructive palette merge & remap every incoming node payload.
+                // When targeting a studio MainGroup that already owns a dedicated palette namespace
+                // OR when the global 255-slot palette cannot fit all incoming distinct colors losslessly,
+                // allocate into the MainGroup's namespaced palette (`TS4`) so zero colors collide or degrade!
                 let mut used_palette = BTreeSet::new();
                 for &nid in loaded.scene.nodes.keys() {
                     loaded
                         .scene
                         .collect_node_palette_indices(nid, &mut used_palette);
                 }
-                let (palette_remap, new_palette_entries) = scene
-                    .palette
-                    .plan_merge_from(&loaded.scene.palette, &used_palette);
+
+                let mut namespaced_group_palette: Option<(GroupPath, tessel_core::Palette)> = None;
+                let (palette_remap, new_palette_entries) =
+                    if options.target == ModuleImportTarget::Studio {
+                        let main_gp_opt = placement.main_group_path.clone();
+                        let global_unmatched_count = used_palette
+                            .iter()
+                            .filter(|&&src_idx| {
+                                let entry =
+                                    loaded.scene.palette.get(src_idx).cloned().unwrap_or_else(
+                                        || {
+                                            tessel_core::PaletteEntry::matte(
+                                                format!("Imported #{}", src_idx.get()),
+                                                tessel_core::Rgba8::rgb(200, 200, 200),
+                                            )
+                                        },
+                                    );
+                                scene.palette.find_matching_entry(&entry).is_none()
+                            })
+                            .count();
+                        let global_free_slots = 255usize.saturating_sub(scene.palette.len());
+                        let use_group_namespace = main_gp_opt.as_ref().is_some_and(|mg| {
+                            scene.group_palettes.contains_key(mg)
+                                || global_unmatched_count > global_free_slots
+                        });
+                        if use_group_namespace {
+                            if let Some(mg) = main_gp_opt {
+                                let mut base_gp_pal = scene
+                                    .group_palettes
+                                    .get(&mg)
+                                    .cloned()
+                                    .unwrap_or_else(tessel_core::Palette::new);
+                                let (remap, added) = base_gp_pal
+                                    .plan_merge_from(&loaded.scene.palette, &used_palette);
+                                for (slot, entry) in &added {
+                                    base_gp_pal.set(*slot, entry.clone());
+                                }
+                                namespaced_group_palette = Some((mg, base_gp_pal));
+                                (remap, added)
+                            } else {
+                                scene
+                                    .palette
+                                    .plan_merge_from(&loaded.scene.palette, &used_palette)
+                            }
+                        } else {
+                            scene
+                                .palette
+                                .plan_merge_from(&loaded.scene.palette, &used_palette)
+                        }
+                    } else {
+                        scene
+                            .palette
+                            .plan_merge_from(&loaded.scene.palette, &used_palette)
+                    };
                 for node in &mut nodes {
                     remap_prefab_node_palette(node, &palette_remap);
                 }
@@ -597,17 +651,33 @@ pub fn prepare_module_import(
                 let added_palette_slots = new_palette_entries.len();
                 let is_child_group = placement.target_group_path.is_child_group();
 
-                let command = Command::ImportModuleGroup {
+                let global_palette_entries = if namespaced_group_palette.is_some() {
+                    Vec::new()
+                } else {
+                    new_palette_entries
+                };
+                let import_cmd = Command::ImportModuleGroup {
                     group_path: placement.target_group_path.clone(),
                     type_file: final_type,
                     nodes,
-                    palette_entries: new_palette_entries,
+                    palette_entries: global_palette_entries,
                     root_parent: placement.root_parent,
                     root_transform: options.root_transform,
                     rig: loaded.scene.character_rig.map(Box::new),
                     replace_existing_rig: options.replace_existing_rig,
                     render_ref_template: source_ref.map(Box::new),
                     create_main_group: placement.create_main_group,
+                };
+                let command = if let Some((mg, gpal)) = namespaced_group_palette {
+                    Command::Transaction(vec![
+                        import_cmd,
+                        Command::SetGroupPalette {
+                            group_path: mg,
+                            palette: Some(gpal),
+                        },
+                    ])
+                } else {
+                    import_cmd
                 };
 
                 return Ok(PreparedModuleImport {

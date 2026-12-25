@@ -7783,3 +7783,168 @@ fn smoke_issue_35_glass_depth_rejection_thin_walled_multi_layer_and_fresnel() {
         "unexpected wgpu validation error on Issue #35 glass GPU smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_ts4_group_palette_namespacing_and_studio_scenario_rendering() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::Poly;
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_color = [0.05, 0.05, 0.05];
+    scene.studio_workspace = true;
+    scene.studio_render_config.structural_clay_only = false;
+
+    let main_l = tessel_core::GroupPath::studio_group("left_zone").unwrap();
+    let child_l = main_l.join("cube").unwrap();
+    let main_r = tessel_core::GroupPath::studio_group("right_zone").unwrap();
+    let child_r = main_r.join("cube").unwrap();
+    for (gp, name) in [
+        (&main_l, "Left"),
+        (&child_l, "LeftCube"),
+        (&main_r, "Right"),
+        (&child_r, "RightCube"),
+    ] {
+        tessel_core::Command::CreateStudioGroup {
+            group_path: gp.clone(),
+            name: name.into(),
+            type_file: tessel_core::GroupTypeFile::LowPoly,
+            transform: Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+    }
+
+    // Both cubes use PaletteIndex(1), but MainGroup `left_zone` maps slot 1 -> Red and `right_zone` maps slot 1 -> Blue!
+    let slot1 = PaletteIndex::new(1).unwrap();
+    tessel_core::Command::SetGroupPaletteEntry {
+        group_path: main_l.clone(),
+        index: slot1,
+        entry: Some(tessel_core::PaletteEntry::matte(
+            "PureRed",
+            tessel_core::Rgba8::rgb(245, 20, 20),
+        )),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    tessel_core::Command::SetGroupPaletteEntry {
+        group_path: main_r.clone(),
+        index: slot1,
+        entry: Some(tessel_core::PaletteEntry::matte(
+            "PureBlue",
+            tessel_core::Rgba8::rgb(20, 40, 245),
+        )),
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    tessel_core::Command::CreateInStudioChildGroup {
+        child_group_path: child_l,
+        parent_node: None,
+        command: Box::new(tessel_core::Command::CreatePrimitiveMesh {
+            name: "RedCube".into(),
+            kind: tessel_core::PrimitiveKind::Cube,
+            size: 1.4,
+            material: slot1,
+        }),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let red_id = scene.selected_node.unwrap();
+    tessel_core::Command::SetNodeTransform {
+        node_id: red_id,
+        transform: Transform {
+            translation: Vec3::new(-1.1, 0.0, 0.0),
+            ..Transform::default()
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    tessel_core::Command::CreateInStudioChildGroup {
+        child_group_path: child_r,
+        parent_node: None,
+        command: Box::new(tessel_core::Command::CreatePrimitiveMesh {
+            name: "BlueCube".into(),
+            kind: tessel_core::PrimitiveKind::Cube,
+            size: 1.4,
+            material: slot1,
+        }),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let blue_id = scene.selected_node.unwrap();
+    tessel_core::Command::SetNodeTransform {
+        node_id: blue_id,
+        transform: Transform {
+            translation: Vec3::new(1.1, 0.0, 0.0),
+            ..Transform::default()
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::ZERO;
+    cam.distance = 5.0;
+    cam.yaw = 0.0;
+    cam.pitch = 0.1;
+    let cam_2d = PixelCamera2D::default();
+
+    let render = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ts4-smoke"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, false);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .unwrap()
+            .2
+    };
+
+    let base_rgba = render(&mut viewport, &scene);
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 64 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+    let left_px = px(&base_rgba, 18, 32);
+    let right_px = px(&base_rgba, 46, 32);
+    assert!(
+        left_px[0] > left_px[2] + 40,
+        "left MainGroup cube must render red via its namespaced slot 1, got {left_px:?}"
+    );
+    assert!(
+        right_px[2] > right_px[0] + 40,
+        "right MainGroup cube must render blue via its namespaced slot 1, got {right_px:?}"
+    );
+
+    // Activate non-destructive Studio Scenario hiding `right_zone` -> blue cube disappears while red stays!
+    let mut hide_right = tessel_core::StudioScenario::new("HideRight");
+    hide_right.group_visibility.insert(main_r, false);
+    tessel_core::Command::UpsertStudioScenario(Box::new(hide_right))
+        .apply(&mut scene)
+        .unwrap();
+    tessel_core::Command::SetActiveStudioScenario(Some("HideRight".into()))
+        .apply(&mut scene)
+        .unwrap();
+    let sc_rgba = render(&mut viewport, &scene);
+    let right_hidden_px = px(&sc_rgba, 46, 32);
+    assert!(
+        right_hidden_px[2] < right_px[2].saturating_sub(30),
+        "StudioScenario group_visibility=false must hide right MainGroup non-destructively (before={right_px:?}, after={right_hidden_px:?})"
+    );
+    assert!(scene.nodes[&blue_id].visible);
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on TS4 GPU smoke test: {validation_err:?}"
+    );
+}

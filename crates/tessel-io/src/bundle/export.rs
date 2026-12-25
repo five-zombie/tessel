@@ -293,7 +293,7 @@ fn extract_group_export_scene(
     let mut sub = SceneState::new();
     sub.active_mode = scene.active_mode;
     sub.unit_scale = scene.unit_scale;
-    sub.palette = scene.palette.clone();
+    sub.palette = scene.palette_for_group(group_path).clone();
     sub.active_color = scene.active_color;
     sub.studio_render_config = scene.studio_render_config;
     sub.studio_render_config.structural_clay_only = false;

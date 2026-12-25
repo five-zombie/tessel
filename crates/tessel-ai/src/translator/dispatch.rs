@@ -595,6 +595,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "scene_lighting",
+        action: "scenario",
+        legacy_name: "scene_scenario",
+        inner_action_key: Some("scenario_action"),
+    },
+    GroupedActionEntry {
+        group: "scene_lighting",
         action: "apply_three_point_lighting",
         legacy_name: "scene_apply_three_point_lighting",
         inner_action_key: None,

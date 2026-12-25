@@ -795,6 +795,25 @@ pub enum Command {
         replace_existing_rig: bool,
         linked_module: crate::scene::LinkedModuleRef,
     },
+    /// Updates or removes a single slot in a `MainGroup`'s namespaced palette (`TS4`).
+    SetGroupPaletteEntry {
+        group_path: crate::scene::GroupPath,
+        index: PaletteIndex,
+        entry: Option<PaletteEntry>,
+    },
+    /// Replaces or clears an entire `MainGroup` namespaced palette (`TS4`).
+    SetGroupPalette {
+        group_path: crate::scene::GroupPath,
+        palette: Option<crate::palette::Palette>,
+    },
+    /// Saves or updates a named non-destructive Studio Scenario overlay (`TS4`).
+    UpsertStudioScenario(Box<crate::scene::StudioScenario>),
+    /// Removes a saved Studio Scenario overlay by name (`TS4`).
+    RemoveStudioScenario {
+        name: String,
+    },
+    /// Switches the active non-destructive Studio Scenario (`None` = base scene; permitted in View Renderer, `TS4`).
+    SetActiveStudioScenario(Option<String>),
     RenameNode {
         node_id: NodeId,
         name: String,
@@ -1652,6 +1671,11 @@ pub enum UndoDelta {
         previous_studio_workspace: bool,
     },
     RestoreSceneAnimation(Box<crate::scene::SceneAnimationState>),
+    RestoreGroupPalette {
+        group_path: crate::scene::GroupPath,
+        previous: Option<crate::palette::Palette>,
+    },
+    RestoreStudioScenarios(Box<crate::scene::StudioScenarioState>),
     Transaction(Vec<UndoDelta>),
 }
 
@@ -1732,7 +1756,10 @@ pub(super) fn insert_validated_scene_node(
 impl Command {
     /// Returns `true` when this command is permitted while strict read-only `View Renderer` mode is active.
     pub const fn allowed_in_view_renderer(&self) -> bool {
-        matches!(self, Self::SetViewRenderer { .. })
+        matches!(
+            self,
+            Self::SetViewRenderer { .. } | Self::SetActiveStudioScenario(_)
+        )
     }
 
     /// Applies this command to `scene` through the centralized Studio Invariant Gate (`TS1`),
@@ -1768,6 +1795,11 @@ impl Command {
             | Self::RepairStudioScene
             | Self::SetLinkedModule { .. }
             | Self::ReloadLinkedModuleGroup { .. }
+            | Self::SetGroupPaletteEntry { .. }
+            | Self::SetGroupPalette { .. }
+            | Self::UpsertStudioScenario(..)
+            | Self::RemoveStudioScenario { .. }
+            | Self::SetActiveStudioScenario(..)
             | Self::SetLightDirection { .. }
             | Self::SetShadingMode(..)
             | Self::SetDraftMode(..)
@@ -2089,7 +2121,14 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         | UndoDelta::RestoreGroupLocked { .. } => {
             scene.bump_render_settings_gen();
         }
-        UndoDelta::RestoreRenderRef { .. } | UndoDelta::RestoreGroupTypeFile { .. } => {
+        UndoDelta::RestoreRenderRef { .. }
+        | UndoDelta::RestoreGroupTypeFile { .. }
+        | UndoDelta::RestoreGroupPalette { .. } => {
+            scene.bump_render_settings_gen();
+            scene.bump_geometry_gen();
+        }
+        UndoDelta::RestoreStudioScenarios(..) => {
+            scene.bump_lighting_gen();
             scene.bump_render_settings_gen();
             scene.bump_geometry_gen();
         }

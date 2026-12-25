@@ -72,6 +72,9 @@ pub fn pre_check_command(cmd: &Command, scene: &SceneState) -> Result<(), CoreEr
         | Command::SetPaletteEntry { .. }
         | Command::RemapPaletteIndex { .. }
         | Command::PruneUnusedPalette
+        | Command::UpsertStudioScenario(..)
+        | Command::RemoveStudioScenario { .. }
+        | Command::SetActiveStudioScenario(..)
         | Command::SetLookDevPreset { .. }
         | Command::SaveCameraBookmark { .. }
         | Command::DeleteCameraBookmark { .. }
@@ -224,9 +227,9 @@ pub fn pre_check_command(cmd: &Command, scene: &SceneState) -> Result<(), CoreEr
         Command::RemoveRenderRef(gp)
         | Command::SetGroupTypeFile { group_path: gp, .. }
         | Command::SetLinkedModule { group_path: gp, .. }
-        | Command::ReloadLinkedModuleGroup { group_path: gp, .. } => {
-            check_group_unlocked(scene, gp)
-        }
+        | Command::ReloadLinkedModuleGroup { group_path: gp, .. }
+        | Command::SetGroupPaletteEntry { group_path: gp, .. }
+        | Command::SetGroupPalette { group_path: gp, .. } => check_group_unlocked(scene, gp),
 
         Command::JoinLowPolyMeshes {
             target_node_id,
@@ -530,6 +533,8 @@ pub fn infer_command_group_path(
         | Command::SetGroupLocked { group_path, .. }
         | Command::SetLinkedModule { group_path, .. }
         | Command::ReloadLinkedModuleGroup { group_path, .. }
+        | Command::SetGroupPaletteEntry { group_path, .. }
+        | Command::SetGroupPalette { group_path, .. }
         | Command::ImportModuleGroup { group_path, .. } => {
             if group_path.is_studio_direct_child_group() || group_path.is_single_asset_root() {
                 return Some(group_path.clone());

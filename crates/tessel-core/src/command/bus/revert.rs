@@ -1358,6 +1358,25 @@ impl UndoDelta {
             Self::RestoreSceneAnimation(prev) => {
                 scene.scene_animation = (**prev).clone();
             }
+            Self::RestoreGroupPalette {
+                group_path,
+                previous,
+            } => {
+                match previous {
+                    Some(p) => {
+                        scene.group_palettes.insert(group_path.clone(), p.clone());
+                    }
+                    None => {
+                        scene.group_palettes.remove(group_path);
+                    }
+                }
+                if let Some(rref) = scene.render_refs.get_mut(group_path) {
+                    rref.dirty = true;
+                }
+            }
+            Self::RestoreStudioScenarios(prev) => {
+                scene.studio_scenarios = (**prev).clone();
+            }
             Self::Transaction(deltas) => {
                 for delta in deltas.iter().rev() {
                     delta.revert(scene)?;
