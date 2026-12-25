@@ -476,12 +476,13 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_set_parent",
-            "description": "Parent or group child node(s) (by node_id or node_name/glob) under parent_node_id / parent_node_name (or null to unparent).",
+            "description": "Parent or group child node(s) (by node_id or node_name/glob) under parent_node_id / parent_node_name (or null to unparent). Glob expansion automatically skips the target parent (and its ancestors) to prevent accidental cycles; pass 'exclude_pattern' to omit additional matches. Returns matched node IDs, names, and count.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "node_name": { "type": "string", "description": "Exact node name or glob pattern (e.g. 'Pillar_*')" },
+                    "exclude_pattern": { "type": "string", "description": "Optional exact name or glob pattern (* / ?) excluded from matched nodes" },
                     "parent_node_id": { "type": ["integer", "null"] },
                     "parent_node_name": { "type": ["string", "null"], "description": "Unique name of the parent node" }
                 }

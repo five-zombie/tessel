@@ -792,6 +792,7 @@ pub(super) fn execute_tessel_change(
                         | AiError::Core(CoreError::InvalidGroupPath(_))
                         | AiError::Core(CoreError::RenderRefNotFound(_))
                         | AiError::Core(CoreError::StudioHierarchyViolation(_))
+                        | AiError::Core(CoreError::HierarchyCycle { .. })
                         | AiError::Io(tessel_io::IoError::WorkspaceAccessDenied(_))
                         | AiError::Io(tessel_io::IoError::ExportPathDenied(_))
                         | AiError::Io(tessel_io::IoError::UnsupportedNestedStudioImport(_))

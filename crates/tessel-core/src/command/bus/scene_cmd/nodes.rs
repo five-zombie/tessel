@@ -268,8 +268,15 @@ pub(super) fn try_apply(
                 return Err(CoreError::NodeNotFound(*node_id));
             }
             if let Some(pid) = parent {
-                if *pid == *node_id || !scene.nodes.contains_key(pid) {
-                    return Err(CoreError::OutOfBounds);
+                if *pid == *node_id {
+                    return Err(CoreError::HierarchyCycle {
+                        node_id: *node_id,
+                        parent_id: *pid,
+                        reason: "a node cannot be its own parent".into(),
+                    });
+                }
+                if !scene.nodes.contains_key(pid) {
+                    return Err(CoreError::NodeNotFound(*pid));
                 }
                 let ancestor_hops = validate_parent_depth(scene, *pid, Some(*node_id))?;
                 let mut max_sub_depth = 0usize;

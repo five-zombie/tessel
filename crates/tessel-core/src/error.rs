@@ -85,4 +85,13 @@ pub enum CoreError {
 
     #[error("invalid geometry for '{operation}': {reason}")]
     InvalidGeometry { operation: String, reason: String },
+
+    #[error(
+        "hierarchy cycle detected: cannot parent node {node_id:?} under {parent_id:?} ({reason})"
+    )]
+    HierarchyCycle {
+        node_id: NodeId,
+        parent_id: NodeId,
+        reason: String,
+    },
 }

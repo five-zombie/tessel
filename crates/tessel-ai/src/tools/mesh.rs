@@ -172,14 +172,14 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                         "minItems": 2,
                         "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
                     },
-                    "radius": { "type": "number", "minimum": 0.005 },
+                    "radius": { "type": "number", "minimum": 0.0005 },
                     "radii": {
                         "type": "array",
-                        "items": { "type": "number", "minimum": 0.005 },
-                        "description": "Optional per-point radius array (must match points length) for organic tapering"
+                        "items": { "type": "number", "minimum": 0.0005 },
+                        "description": "Optional per-point radius array (must match points length) for organic tapering (each >= 0.0005 m)"
                     },
-                    "radius_start": { "type": "number", "minimum": 0.005, "description": "Optional start radius for linear taper along path" },
-                    "radius_end": { "type": "number", "minimum": 0.005, "description": "Optional end radius for linear taper along path" },
+                    "radius_start": { "type": "number", "minimum": 0.0005, "description": "Optional start radius for linear taper along path (>= 0.0005 m)" },
+                    "radius_end": { "type": "number", "minimum": 0.0005, "description": "Optional end radius for linear taper along path (>= 0.0005 m)" },
                     "flatness": { "type": "number", "minimum": 0.1, "maximum": 1.0 },
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 }
                 },
@@ -648,14 +648,15 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_join",
-            "description": "Merge source Poly meshes into target, baking world transforms into target local space, preserving per-face materials/UVs, and deleting source nodes. Provide 'target_node_id' or 'target_node_name', and 'source_node_ids' or 'source_node_name'.",
+            "description": "Merge source Poly meshes into target, baking world transforms into target local space, preserving per-face materials/UVs, and deleting source nodes. Provide 'target_node_id' or 'target_node_name', and 'source_node_ids' or 'source_node_name' (optionally filtered by 'exclude_pattern'). Returns matched source node IDs, names, and count.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_node_id": { "type": "integer", "minimum": 1 },
                     "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target mesh node" },
                     "source_node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1 },
-                    "source_node_name": { "type": "string", "description": "Exact name or glob pattern (e.g. 'Wall_*') of source Poly mesh nodes to merge into target" }
+                    "source_node_name": { "type": "string", "description": "Exact name or glob pattern (e.g. 'Wall_*') of source Poly mesh nodes to merge into target" },
+                    "exclude_pattern": { "type": "string", "description": "Optional exact name or glob pattern (* / ?) excluded from matched source nodes" }
                 }
             }
         }),

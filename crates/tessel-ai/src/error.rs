@@ -32,6 +32,9 @@ pub enum AiError {
     #[error("invalid tool arguments: {0}")]
     InvalidArguments(String),
 
+    #[error("invalid tool arguments: {message}")]
+    InvalidArgumentsWithDetails { message: String, details: Value },
+
     #[error("tool loop limit reached (max 8 iterations)")]
     ToolLoopLimitReached,
 
@@ -75,6 +78,7 @@ impl AiError {
             CoreError::StudioHierarchyViolation(_) => "STUDIO_HIERARCHY_VIOLATION",
             CoreError::PolycountGuardExceeded { .. } => "POLYCOUNT_LIMIT_EXCEEDED",
             CoreError::InvalidGeometry { .. } => "INVALID_ARGUMENTS",
+            CoreError::HierarchyCycle { .. } => "HIERARCHY_CYCLE",
             _ => "INTERNAL_ERROR",
         }
     }
@@ -98,7 +102,9 @@ impl AiError {
             Self::WorkspaceMismatch => "WORKSPACE_MISMATCH",
             Self::BatchLimitExceeded => "BATCH_LIMIT_EXCEEDED",
             Self::UnknownTool(_) => "UNKNOWN_TOOL",
-            Self::InvalidArguments(_) => "INVALID_ARGUMENTS",
+            Self::InvalidArguments(_) | Self::InvalidArgumentsWithDetails { .. } => {
+                "INVALID_ARGUMENTS"
+            }
             Self::MissingApiKey => "MISSING_API_KEY",
             Self::ToolLoopLimitReached => "TOOL_LOOP_LIMIT_REACHED",
             Self::Timeout { .. } => "TIMEOUT",
@@ -122,6 +128,7 @@ impl AiError {
             "INVALID_GROUP_PATH" => "Use a canonical relative POSIX group path like 'group-scene' or 'group-scenes/<group>' without '..' or leading/trailing '/'.",
             "RENDER_REF_NOT_FOUND" => "Call scene_inspect to list active studio/ref group_paths before targeting one.",
             "STUDIO_HIERARCHY_VIOLATION" => "TesselStudio strictly enforces MainGroup (group-scenes/<main>) -> ChildGroup (group-scenes/<main>/<child>) -> Object. Target a Child Group or import via project_import_module.", 
+            "HIERARCHY_CYCLE" => "Ensure parent_node_id is neither the target node itself nor one of its descendants, or pass exclude_pattern when matching nodes via glob.",
             "POLYCOUNT_LIMIT_EXCEEDED" => "Reduce subdivision iterations, texture bake resolution/samples, or remesh resolution (or pass a higher max_triangles within your group type_file tier, or run mesh_decimate first).",
             "UNSUPPORTED_NESTED_STUDIO_IMPORT" => "Import .tessel, .glb, or .obj modules into .tesselstudio; nesting a .tesselstudio inside another .tesselstudio is forbidden.",
             "LEGACY_FORMAT_REQUIRES_CONVERTER" => "Convert legacy v1/v2 .tessel archives first using project_convert_legacy.",
@@ -160,6 +167,15 @@ impl AiError {
                 "reason": reason,
                 "blocked": true,
             });
+        }
+        if let Self::InvalidArgumentsWithDetails { details, .. } = self {
+            if let (Some(out_obj), Some(det_obj)) = (out.as_object_mut(), details.as_object()) {
+                for (k, v) in det_obj {
+                    if !matches!(k.as_str(), "ok" | "code" | "message" | "hint") {
+                        out_obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
         }
         out
     }

@@ -10863,7 +10863,7 @@ fn d20_guards_enforce_morph_cloth_bone_grid_and_weight_paint_tiers() {
         .unwrap();
     execute_tool_call(
         "mesh_create_primitive",
-        &json!({ "name": "LpActor", "primitive": "cube", "size": 1.0 }),
+        &json!({ "name": "LpActor", "kind": "cube", "size": 1.0 }),
         &mut scene,
         &mut history,
         &dir,
@@ -13395,7 +13395,7 @@ fn issue15_tesselstudio_mcp_parity_and_geometry_regression() {
         "mesh_create",
         &json!({
             "action": "primitive",
-            "primitive": "cube",
+            "kind": "cube",
             "name": "Sakura_Petal_Tmpl",
             "group_path": "group-scenes/courtyard/props",
             "position": [1.6, 0.055, 0.35],
@@ -16235,6 +16235,272 @@ fn ts7_view_renderer_solo_group_section_plane_and_render_queue_mcp_roundtrip() {
     // Confirm live scene solo_group and active_scenario were not mutated by queue planning.
     assert!(scene.solo_group.is_none());
     assert!(scene.studio_scenarios.active_scenario.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn er1_issue11_cyclic_parent_required_kind_spatial_bounds_exclude_and_curve_tube_min() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join("tessel_er1_issue11_test");
+    let _ = std::fs::create_dir_all(&dir);
+
+    // 1. mesh_create_primitive missing 'kind' is rejected both directly and inside batch (no silent cube fallback).
+    let missing_kind_direct = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "NoKind", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(missing_kind_direct.structured_code(), "INVALID_ARGUMENTS");
+    assert!(missing_kind_direct.to_string().contains("kind"));
+
+    let missing_kind_batch = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "batch",
+            "calls": [
+                { "name": "mesh_create_primitive", "arguments": { "name": "BatchNoKind", "size": 1.0 } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(missing_kind_batch.structured_code(), "INVALID_ARGUMENTS");
+    assert!(scene.nodes.is_empty());
+
+    // 2. Cyclic parenting produces a clear HIERARCHY_CYCLE error (never "out of bounds").
+    let grp = execute_tool_call(
+        "scene_create_group",
+        &json!({ "name": "Car_Group" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let grp_id = grp["node_id"].as_u64().unwrap();
+
+    let wheel_a = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Car_Wheel_FL", "kind": "cylinder", "size": 0.6 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let wheel_b = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Car_Wheel_FR", "kind": "cylinder", "size": 0.6 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let spare = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Car_Spare_Exclude", "kind": "cube", "size": 0.4 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+
+    // Explicit self-parenting fails with HIERARCHY_CYCLE.
+    let self_cycle = execute_tool_call(
+        "scene_set_parent",
+        &json!({ "node_id": grp_id, "parent_node_id": grp_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(self_cycle.structured_code(), "HIERARCHY_CYCLE");
+    assert!(self_cycle.to_string().contains("cycle"));
+    assert!(!self_cycle.to_string().contains("out of bounds"));
+
+    // 3. scene_set_parent glob auto-skips parent ('Car_Group'), honors exclude_pattern, and reports matched nodes.
+    let parented = execute_tool_call(
+        "scene_set_parent",
+        &json!({
+            "node_name": "Car_*",
+            "exclude_pattern": "*_Exclude",
+            "parent_node_name": "Car_Group"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(parented["ok"], true);
+    assert_eq!(parented["matched_count"], 2);
+    assert_eq!(parented["matched_node_ids"], json!([wheel_a, wheel_b]));
+    assert_eq!(
+        parented["matched_names"],
+        json!(["Car_Wheel_FL", "Car_Wheel_FR"])
+    );
+    assert_eq!(parented["skipped_parent_node_ids"], json!([grp_id]));
+    assert_eq!(parented["excluded_node_ids"], json!([spare]));
+    assert_eq!(
+        scene.nodes.get(&tessel_core::NodeId(spare)).unwrap().parent,
+        None
+    );
+
+    // Descendant cycle (parenting Car_Group under Car_Wheel_FL) fails with HIERARCHY_CYCLE.
+    let desc_cycle = execute_tool_call(
+        "scene_set_parent",
+        &json!({ "node_id": grp_id, "parent_node_id": wheel_a }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(desc_cycle.structured_code(), "HIERARCHY_CYCLE");
+    assert!(desc_cycle.to_string().contains("descendant"));
+    assert!(!desc_cycle.to_string().contains("out of bounds"));
+
+    // 4. mesh_join honors exclude_pattern and returns matched source IDs, names, and count.
+    let joined = execute_tool_call(
+        "mesh_join",
+        &json!({
+            "target_node_id": wheel_a,
+            "source_node_name": "Car_*",
+            "exclude_pattern": "*_Exclude"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(joined["ok"], true);
+    assert_eq!(joined["matched_count"], 1);
+    assert_eq!(joined["matched_node_ids"], json!([wheel_b]));
+    assert_eq!(joined["matched_names"], json!(["Car_Wheel_FR"]));
+    assert_eq!(joined["excluded_node_ids"], json!([spare]));
+    assert!(scene.nodes.contains_key(&tessel_core::NodeId(spare)));
+
+    // 5. Spatial filter misses on set_face_material and displace_noise include actual local & world ranges.
+    let shifted_id = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "ShiftedBox", "kind": "cube", "size": 1.0, "position": [0.0, 5.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+
+    let mat_miss = execute_tool_call(
+        "mesh_set_face_material",
+        &json!({
+            "node_id": shifted_id,
+            "palette_index": 3,
+            "y_range": [5.0, 6.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(mat_miss.structured_code(), "INVALID_ARGUMENTS");
+    let mat_json = mat_miss.to_structured_json();
+    assert_eq!(mat_json["actual_local_y_range"], json!([0.0, 1.0]));
+    assert_eq!(mat_json["actual_world_y_range"], json!([5.0, 6.0]));
+    assert!(mat_miss.to_string().contains("actual_local_y_range"));
+    assert!(mat_miss.to_string().contains("actual_world_y_range"));
+
+    let disp_miss = execute_tool_call(
+        "mesh_displace_noise",
+        &json!({
+            "node_id": shifted_id,
+            "strength": 0.1,
+            "y_range": [5.0, 6.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(disp_miss.structured_code(), "INVALID_ARGUMENTS");
+    let disp_json = disp_miss.to_structured_json();
+    assert_eq!(disp_json["actual_local_y_range"], json!([0.0, 1.0]));
+    assert_eq!(disp_json["actual_world_y_range"], json!([5.0, 6.0]));
+
+    // 6. mesh_create_curve_tube accepts 0.0005 m across radius, radii, and radius_start/radius_end.
+    let fine_uniform = execute_tool_call(
+        "mesh_create_curve_tube",
+        &json!({
+            "name": "FineWire",
+            "points": [[0.0, 0.0, 0.0], [0.0, 0.05, 0.0]],
+            "radius": 0.0005
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(fine_uniform["ok"], true);
+
+    let fine_taper = execute_tool_call(
+        "mesh_create_curve_tube",
+        &json!({
+            "name": "FineNeedle",
+            "points": [[0.0, 0.0, 0.0], [0.0, 0.02, 0.0], [0.0, 0.05, 0.0]],
+            "radii": [0.002, 0.001, 0.0005]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(fine_taper["ok"], true);
+
+    let fine_start_end = execute_tool_call(
+        "mesh_create_curve_tube",
+        &json!({
+            "name": "FineFilament",
+            "points": [[0.0, 0.0, 0.0], [0.0, 0.05, 0.0]],
+            "radius_start": 0.0005,
+            "radius_end": 0.0015
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(fine_start_end["ok"], true);
+
+    let too_small = execute_tool_call(
+        "mesh_create_curve_tube",
+        &json!({
+            "points": [[0.0, 0.0, 0.0], [0.0, 0.05, 0.0]],
+            "radius": 0.0001
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(too_small.structured_code(), "INVALID_ARGUMENTS");
+
+    let desc =
+        crate::tools::schema_registry::describe_action("mesh_create", "curve_tube", None).unwrap();
+    let props = &desc["parameters"]["properties"];
+    assert_eq!(props["radius"]["minimum"], json!(0.0005));
+    assert_eq!(props["radii"]["items"]["minimum"], json!(0.0005));
+    assert_eq!(props["radius_start"]["minimum"], json!(0.0005));
+    assert_eq!(props["radius_end"]["minimum"], json!(0.0005));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

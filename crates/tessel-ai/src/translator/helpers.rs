@@ -922,6 +922,42 @@ pub(super) fn match_node_ids_by_name_pattern(
     Ok(matched)
 }
 
+/// Filters `ids` against an optional `exclude_pattern` (exact name or `*`/`?` glob),
+/// returning `(kept_ids, excluded_ids)` in deterministic input order.
+pub(super) fn filter_excluded_node_ids(
+    scene: &SceneState,
+    ids: Vec<NodeId>,
+    exclude_pattern: Option<&str>,
+) -> Result<(Vec<NodeId>, Vec<NodeId>), AiError> {
+    let Some(raw) = exclude_pattern else {
+        return Ok((ids, Vec::new()));
+    };
+    let pattern = raw.trim();
+    if pattern.is_empty() {
+        return Err(AiError::InvalidArguments(
+            "'exclude_pattern' must not be empty".into(),
+        ));
+    }
+    let has_glob = pattern_has_glob_wildcard(pattern);
+    let mut kept = Vec::with_capacity(ids.len());
+    let mut excluded = Vec::new();
+    for id in ids {
+        let matches_exclude = scene.nodes.get(&id).is_some_and(|node| {
+            if has_glob {
+                glob_match(pattern, &node.name)
+            } else {
+                node.name == pattern
+            }
+        });
+        if matches_exclude {
+            excluded.push(id);
+        } else {
+            kept.push(id);
+        }
+    }
+    Ok((kept, excluded))
+}
+
 /// Resolves an optional pair `(id_key, name_key)` to a single unique `NodeId`.
 pub(super) fn resolve_optional_single_node_id(
     args: &Value,

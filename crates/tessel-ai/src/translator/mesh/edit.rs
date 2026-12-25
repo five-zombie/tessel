@@ -558,7 +558,8 @@ pub(super) fn execute(
         "mesh_join" => {
             let target_node_id =
                 resolve_single_node_id(args, "target_node_id", "target_node_name", scene, false)?;
-            let mut source_node_ids = Vec::new();
+            let exclude_pattern = parse_opt_str(args, "exclude_pattern")?;
+            let mut raw_source_node_ids = Vec::new();
             if let Some(src_val) = args.get("source_node_ids") {
                 if !src_val.is_null() {
                     let src_arr = src_val.as_array().ok_or_else(|| {
@@ -569,8 +570,8 @@ pub(super) fn execute(
                             AiError::InvalidArguments("'source_node_ids' must be integers".into())
                         })?;
                         let nid = NodeId(id);
-                        if nid != target_node_id && !source_node_ids.contains(&nid) {
-                            source_node_ids.push(nid);
+                        if nid != target_node_id && !raw_source_node_ids.contains(&nid) {
+                            raw_source_node_ids.push(nid);
                         }
                     }
                 }
@@ -580,17 +581,32 @@ pub(super) fn execute(
                 for nid in matched {
                     if nid != target_node_id
                         && scene.lowpoly_meshes.contains_key(&nid)
-                        && !source_node_ids.contains(&nid)
+                        && !raw_source_node_ids.contains(&nid)
                     {
-                        source_node_ids.push(nid);
+                        raw_source_node_ids.push(nid);
                     }
                 }
             }
+            let (source_node_ids, excluded_ids) =
+                filter_excluded_node_ids(scene, raw_source_node_ids, exclude_pattern)?;
             if source_node_ids.is_empty() {
-                return Err(AiError::InvalidArguments(
-                    "missing 'source_node_ids' or matching 'source_node_name'".into(),
-                ));
+                return Err(AiError::InvalidArguments(if exclude_pattern.is_some() {
+                    "no source Poly mesh nodes remained after applying 'exclude_pattern'".into()
+                } else {
+                    "missing 'source_node_ids' or matching 'source_node_name'".into()
+                }));
             }
+            let matched_ids: Vec<u64> = source_node_ids.iter().map(|id| id.0).collect();
+            let matched_names: Vec<String> = source_node_ids
+                .iter()
+                .map(|id| {
+                    scene
+                        .nodes
+                        .get(id)
+                        .map(|n| n.name.clone())
+                        .unwrap_or_default()
+                })
+                .collect();
             let joined_count = source_node_ids.len();
             history.execute(
                 scene,
@@ -603,13 +619,21 @@ pub(super) fn execute(
                 .lowpoly_meshes
                 .get(&target_node_id)
                 .map_or((0, 0), |m| (m.vertices.len(), m.faces.len()));
-            Ok(json!({
+            let mut out = json!({
                 "ok": true,
                 "target_node_id": target_node_id.0,
                 "joined_sources": joined_count,
+                "matched_count": joined_count,
+                "matched_node_ids": matched_ids,
+                "matched_names": matched_names,
                 "vertices": verts,
                 "faces": faces
-            }))
+            });
+            if !excluded_ids.is_empty() {
+                out["excluded_node_ids"] =
+                    json!(excluded_ids.iter().map(|id| id.0).collect::<Vec<_>>());
+            }
+            Ok(out)
         }
         "mesh_mirror" => {
             let node_id = args

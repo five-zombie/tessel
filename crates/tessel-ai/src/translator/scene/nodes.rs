@@ -533,17 +533,83 @@ pub(super) fn execute(
             }))
         }
         "scene_set_parent" => {
-            let target_ids = resolve_multi_node_ids(args, scene, false)?;
+            let raw_node_name = parse_opt_str(args, "node_name")?;
+            let is_glob_expansion = args.get("node_id").is_none_or(Value::is_null)
+                && raw_node_name.is_some_and(pattern_has_glob_wildcard);
+            let exclude_pattern = parse_opt_str(args, "exclude_pattern")?;
+            let raw_target_ids = resolve_multi_node_ids(args, scene, false)?;
             let parent =
                 resolve_optional_single_node_id(args, "parent_node_id", "parent_node_name", scene)?;
+
+            let (mut target_ids, excluded_ids) =
+                filter_excluded_node_ids(scene, raw_target_ids, exclude_pattern)?;
+
+            let mut skipped_parent_ids: Vec<u64> = Vec::new();
+            if is_glob_expansion {
+                if let Some(pid) = parent {
+                    let mut forbidden = std::collections::BTreeSet::new();
+                    let mut cur = Some(pid);
+                    let mut hops = 0usize;
+                    while let Some(anc) = cur {
+                        forbidden.insert(anc);
+                        hops += 1;
+                        if hops > scene.nodes.len() {
+                            break;
+                        }
+                        cur = scene.nodes.get(&anc).and_then(|n| n.parent);
+                    }
+                    let mut filtered = Vec::with_capacity(target_ids.len());
+                    for id in target_ids {
+                        if forbidden.contains(&id) {
+                            skipped_parent_ids.push(id.0);
+                        } else {
+                            filtered.push(id);
+                        }
+                    }
+                    target_ids = filtered;
+                }
+            }
+
+            if target_ids.is_empty() {
+                return Err(AiError::InvalidArguments(
+                    "no target nodes remained to reparent after applying 'exclude_pattern' / skipping parent"
+                        .into(),
+                ));
+            }
+
+            let matched_ids: Vec<u64> = target_ids.iter().map(|id| id.0).collect();
+            let matched_names: Vec<String> = target_ids
+                .iter()
+                .map(|id| {
+                    scene
+                        .nodes
+                        .get(id)
+                        .map(|n| n.name.clone())
+                        .unwrap_or_default()
+                })
+                .collect();
+
             if target_ids.len() == 1 {
                 let node_id = target_ids[0];
                 history.execute(scene, Command::SetNodeParent { node_id, parent })?;
-                Ok(json!({
+                let mut out = json!({
                     "ok": true,
                     "node_id": node_id.0,
+                    "node_ids": matched_ids,
+                    "matched_node_ids": matched_ids,
+                    "matched_names": matched_names,
+                    "matched_count": 1,
+                    "updated_count": 1,
                     "parent_node_id": parent.map(|p| p.0)
-                }))
+                });
+                if !excluded_ids.is_empty() {
+                    out["excluded_node_ids"] =
+                        json!(excluded_ids.iter().map(|id| id.0).collect::<Vec<_>>());
+                }
+                if !skipped_parent_ids.is_empty() {
+                    out["skipped_parent_node_ids"] = json!(skipped_parent_ids);
+                }
+                Ok(out)
             } else {
                 let cmds: Vec<Command> = target_ids
                     .iter()
@@ -551,13 +617,23 @@ pub(super) fn execute(
                     .map(|node_id| Command::SetNodeParent { node_id, parent })
                     .collect();
                 history.execute(scene, Command::Transaction(cmds))?;
-                let ids: Vec<u64> = target_ids.iter().map(|id| id.0).collect();
-                Ok(json!({
+                let mut out = json!({
                     "ok": true,
-                    "node_ids": ids,
-                    "updated_count": ids.len(),
+                    "node_ids": matched_ids,
+                    "matched_node_ids": matched_ids,
+                    "matched_names": matched_names,
+                    "matched_count": matched_ids.len(),
+                    "updated_count": matched_ids.len(),
                     "parent_node_id": parent.map(|p| p.0)
-                }))
+                });
+                if !excluded_ids.is_empty() {
+                    out["excluded_node_ids"] =
+                        json!(excluded_ids.iter().map(|id| id.0).collect::<Vec<_>>());
+                }
+                if !skipped_parent_ids.is_empty() {
+                    out["skipped_parent_node_ids"] = json!(skipped_parent_ids);
+                }
+                Ok(out)
             }
         }
         "scene_duplicate_node" => {

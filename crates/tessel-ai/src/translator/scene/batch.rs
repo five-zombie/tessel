@@ -423,6 +423,7 @@ pub(super) fn execute(
                                 | AiError::Core(tessel_core::CoreError::StudioHierarchyViolation(
                                     _
                                 ),)
+                                | AiError::Core(tessel_core::CoreError::HierarchyCycle { .. })
                                 | AiError::Io(tessel_io::IoError::WorkspaceAccessDenied(_))
                                 | AiError::Io(tessel_io::IoError::ExportPathDenied(_))
                                 | AiError::Io(tessel_io::IoError::UnsupportedNestedStudioImport(_))
