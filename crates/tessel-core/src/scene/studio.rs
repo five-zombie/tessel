@@ -215,8 +215,9 @@ impl GroupTypeFile {
         matches!(self, Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly)
     }
 
-    /// Returns `true` when volumetric SDF remeshing (`MeshBridgeMode::VoxelRemesh`, `sdf_cutout`)
-    /// is permitted in this Poly tier (`PL-06`). Pure `LowPoly` uses topological `EdgeLoop` only.
+    /// Returns `true` when volumetric SDF remeshing (`MeshBridgeMode::VoxelRemesh`)
+    /// is permitted in this Poly tier (`PL-06`, `#17`). Pure `LowPoly` uses topological `EdgeLoop` only
+    /// for `mesh_bridge`, while allowing `mesh_sdf_cutout` within its `10,000`-triangle ceiling.
     pub const fn allows_volumetric_sdf_remesh(self) -> bool {
         matches!(self, Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly)
     }

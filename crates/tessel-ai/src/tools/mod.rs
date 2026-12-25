@@ -372,9 +372,11 @@ pub fn tool_definitions_for_modes(modes: &[ToolMode]) -> Vec<Value> {
 }
 
 /// Applies active [`GroupTypeFile`] polygon-tier filtering and annotations to Layer-1 grouped
-/// domain router schemas (`PL-08`):
+/// domain router schemas (`PL-08`, `#17`):
 /// - Removes prohibited actions from `mesh_edit`'s `action` enum (e.g. `sculpt_stroke`,
-///   `smooth_subdivide`, and morph actions on `low-poly`) and `sdf_cutout` from `voxel`.
+///   `smooth_subdivide`, and morph actions on `low-poly`) and `create_bone_grid` from `character_rig`.
+/// - Keeps `sdf_cutout` available on `mesh_edit` across all poly tiers (subject to each tier's
+///   `max_triangles` ceiling).
 /// - Annotates `mesh_create`, `mesh_edit`, `mesh_material`, and `voxel` descriptions with active
 ///   tier caps. Per-parameter constraints (`max_triangles`, `bridge.mode`, `smooth_subdivide`
 ///   `iterations`/`levels`) are applied on Layer-2 schemas in [`schema_registry::describe_action`].
@@ -386,7 +388,6 @@ pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
     let max_subdiv = tier.max_smooth_subdivide_levels();
     let allow_dense = tier.allows_dense_sculpt_or_smooth_subdivide();
     let allow_morphs = tier.allows_morph_targets();
-    let allow_sdf = tier.allows_volumetric_sdf_remesh();
     let allow_cloth_bone_grid = tier.allows_cloth_bone_grid();
     let tier_label = tier.as_str();
 
@@ -428,11 +429,7 @@ pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
                 }
             }
             "voxel" => {
-                if allow_sdf {
-                    format!(" [Active tier: {tier_label} | max_triangles_per_mesh: {max_tris}]")
-                } else {
-                    format!(" [Active tier: {tier_label} | sdf_cutout: disabled]")
-                }
+                format!(" [Active tier: {tier_label} | max_triangles_per_mesh: {max_tris}]")
             }
             "character_rig" => {
                 if allow_cloth_bone_grid {
@@ -485,15 +482,6 @@ pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
                     }
                     true
                 });
-            }
-        } else if name == "voxel" && !allow_sdf {
-            if let Some(action_enum) = props
-                .get_mut("action")
-                .and_then(Value::as_object_mut)
-                .and_then(|a| a.get_mut("enum"))
-                .and_then(Value::as_array_mut)
-            {
-                action_enum.retain(|v| v.as_str() != Some("sdf_cutout"));
             }
         } else if name == "character_rig" && !allow_cloth_bone_grid {
             if let Some(action_enum) = props
@@ -5073,7 +5061,9 @@ mod tests {
         assert_eq!(curv["ok"], json!(true));
         assert_eq!(curv["uv_texel_density"]["texture_resolution"], json!(256));
 
-        // SP-05: LowPoly tier filters `sdf_cutout` out of `voxel`, while LowMidPoly keeps it.
+        // SP-05 / #17: `sdf_cutout` is canonically routed on `mesh_edit` and permitted across
+        // both `LowPoly` (under its 10k triangle ceiling) and `LowMidPoly`, while `voxel(sdf_cutout)`
+        // remains a backward-compatible hidden alias.
         let lp_tools =
             super::tool_definitions_for_modes_and_tier(&[], Some(GroupTypeFile::LowPoly));
         let lp_voxel = lp_tools
@@ -5088,42 +5078,64 @@ mod tests {
             .collect();
         assert!(
             !lp_voxel_actions.contains(&"sdf_cutout"),
-            "LowPoly tier must filter sdf_cutout from voxel action enum"
+            "voxel action enum must no longer advertise sdf_cutout (moved to mesh_edit)"
         );
-
-        let lmp_tools =
-            super::tool_definitions_for_modes_and_tier(&[], Some(GroupTypeFile::LowMidPoly));
-        let lmp_voxel = lmp_tools
+        let lp_mesh_edit = lp_tools
             .iter()
-            .find(|t| t["name"] == "voxel")
-            .expect("voxel tool in LowMidPoly");
-        let lmp_voxel_actions: Vec<&str> = lmp_voxel["inputSchema"]["properties"]["action"]["enum"]
+            .find(|t| t["name"] == "mesh_edit")
+            .expect("mesh_edit tool in LowPoly");
+        let lp_mesh_edit_actions: Vec<&str> = lp_mesh_edit["inputSchema"]["properties"]["action"]
+            ["enum"]
             .as_array()
-            .expect("voxel action enum")
+            .expect("mesh_edit action enum")
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
         assert!(
-            lmp_voxel_actions.contains(&"sdf_cutout"),
-            "LowMidPoly tier must retain sdf_cutout in voxel action enum"
+            lp_mesh_edit_actions.contains(&"sdf_cutout"),
+            "LowPoly tier must expose sdf_cutout in mesh_edit action enum"
+        );
+        assert!(
+            !lp_mesh_edit_actions.contains(&"smooth_subdivide"),
+            "LowPoly tier must still filter smooth_subdivide from mesh_edit action enum"
+        );
+
+        let lmp_tools =
+            super::tool_definitions_for_modes_and_tier(&[], Some(GroupTypeFile::LowMidPoly));
+        let lmp_mesh_edit = lmp_tools
+            .iter()
+            .find(|t| t["name"] == "mesh_edit")
+            .expect("mesh_edit tool in LowMidPoly");
+        let lmp_mesh_edit_actions: Vec<&str> = lmp_mesh_edit["inputSchema"]["properties"]["action"]
+            ["enum"]
+            .as_array()
+            .expect("mesh_edit action enum")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            lmp_mesh_edit_actions.contains(&"sdf_cutout"),
+            "LowMidPoly tier must retain sdf_cutout in mesh_edit action enum"
+        );
+        let lp_sdf_alias = super::schema_registry::describe_action(
+            "voxel",
+            "sdf_cutout",
+            Some(GroupTypeFile::LowPoly),
+        )
+        .expect("LowPoly tier must allow sdf_cutout via backward-compatible voxel alias");
+        assert_eq!(lp_sdf_alias["group"], json!("mesh_edit"));
+        assert_eq!(
+            lp_sdf_alias["parameters"]["properties"]["max_triangles"]["maximum"],
+            json!(10_000)
         );
         assert!(
             super::schema_registry::describe_action(
-                "voxel",
-                "sdf_cutout",
-                Some(GroupTypeFile::LowPoly)
-            )
-            .is_err(),
-            "LowPoly tier must reject describe_action for voxel.sdf_cutout"
-        );
-        assert!(
-            super::schema_registry::describe_action(
-                "voxel",
+                "mesh_edit",
                 "sdf_cutout",
                 Some(GroupTypeFile::LowMidPoly)
             )
             .is_ok(),
-            "LowMidPoly tier must allow describe_action for voxel.sdf_cutout"
+            "LowMidPoly tier must allow describe_action for mesh_edit.sdf_cutout"
         );
     }
 
@@ -5276,7 +5288,7 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "resources/read",
-                "params": { "uri": "tessel://tools/voxel/sdf_cutout" }
+                "params": { "uri": "tessel://tools/mesh_edit/smooth_subdivide" }
             }),
             &mut scene,
             &mut history,
@@ -5284,6 +5296,20 @@ mod tests {
         )
         .expect("resources/read blocked by tier");
         assert!(blocked_res.get("error").is_some());
+
+        let allowed_sdf_res = dispatch_mcp_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "resources/read",
+                "params": { "uri": "tessel://tools/mesh_edit/sdf_cutout" }
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("resources/read mesh_edit/sdf_cutout allowed on LowPoly");
+        assert!(allowed_sdf_res.get("error").is_none());
 
         // 4. GS4 Self-healing InvalidArguments error includes compact signature + describe hint.
         let err = execute_tool_call(

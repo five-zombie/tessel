@@ -50,6 +50,13 @@ pub(super) fn try_apply(
                             return Err(CoreError::NodeNotFound(nid));
                         }
                     }
+                    if let Some(scope) = validated.skin_scope.as_deref() {
+                        for &nid in &scope.explicit_skinned_nodes {
+                            if !scene.nodes.contains_key(&nid) {
+                                return Err(CoreError::NodeNotFound(nid));
+                            }
+                        }
+                    }
                     Some(validated)
                 }
                 None => None,
@@ -637,31 +644,55 @@ pub(super) fn try_apply(
             if !matches!(node_kind, NodeKind::VoxelVolume | NodeKind::PolyMesh) {
                 return Err(CoreError::OutOfBounds);
             }
+            let prev_rig_for_explicit = scene.character_rig.clone();
             let rig = scene
                 .character_rig
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
             let previous_unrigged = rig.unrigged_nodes.contains(node_id);
             let previous_voxel_smooth = rig.smooth_skinned_voxel_nodes.contains(node_id);
+            let previous_explicit = rig
+                .skin_scope
+                .as_deref()
+                .is_some_and(|s| s.explicit_skinned_nodes.contains(node_id));
             if node_kind == NodeKind::VoxelVolume {
                 if *skinned {
                     rig.unrigged_nodes.remove(node_id);
                     rig.smooth_skinned_voxel_nodes.insert(*node_id);
                 } else {
                     rig.smooth_skinned_voxel_nodes.remove(node_id);
+                    if let Some(scope) = rig.skin_scope.as_mut() {
+                        scope.explicit_skinned_nodes.remove(node_id);
+                    }
                     if !rig.is_node_rigidly_bound(*node_id) {
                         rig.unrigged_nodes.remove(node_id);
                     }
                 }
             } else if *skinned {
                 rig.unrigged_nodes.remove(node_id);
+                if let Some(scope) = rig.skin_scope.as_mut() {
+                    if scope.auto_skin_disabled || !scope.target_group_paths.is_empty() {
+                        scope.explicit_skinned_nodes.insert(*node_id);
+                    }
+                }
             } else {
                 rig.unrigged_nodes.insert(*node_id);
+                if let Some(scope) = rig.skin_scope.as_mut() {
+                    scope.explicit_skinned_nodes.remove(node_id);
+                }
             }
-            UndoDelta::RestoreNodeRigSkinned {
-                node_id: *node_id,
-                previous_unrigged,
-                previous_voxel_smooth,
+            let now_explicit = rig
+                .skin_scope
+                .as_deref()
+                .is_some_and(|s| s.explicit_skinned_nodes.contains(node_id));
+            if now_explicit != previous_explicit {
+                UndoDelta::RestoreCharacterRig(prev_rig_for_explicit)
+            } else {
+                UndoDelta::RestoreNodeRigSkinned {
+                    node_id: *node_id,
+                    previous_unrigged,
+                    previous_voxel_smooth,
+                }
             }
         }
         Command::UpsertBoneGroup { group } => {

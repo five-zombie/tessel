@@ -358,6 +358,28 @@ fn extract_group_export_scene(
             rig.unrigged_nodes.retain(|id| owned_nodes.contains(id));
             rig.smooth_skinned_voxel_nodes
                 .retain(|id| owned_nodes.contains(id));
+            // Materialize scene-aware skinning decisions onto the standalone group scene so
+            // `sub.render_refs` being empty never drops group-scoped skinning (`#17`).
+            for &nid in &owned_nodes {
+                if scene.lowpoly_meshes.contains_key(&nid) {
+                    if orig_rig.should_skin_node_in_scene(scene, nid) {
+                        rig.unrigged_nodes.remove(&nid);
+                    } else {
+                        rig.unrigged_nodes.insert(nid);
+                    }
+                } else if scene.voxel_volumes.contains_key(&nid) {
+                    if orig_rig.should_skin_node_in_scene(scene, nid) {
+                        rig.unrigged_nodes.remove(&nid);
+                        if !orig_rig.is_node_rigidly_bound(nid) {
+                            rig.smooth_skinned_voxel_nodes.insert(nid);
+                        }
+                    } else {
+                        rig.smooth_skinned_voxel_nodes.remove(&nid);
+                        rig.unrigged_nodes.insert(nid);
+                    }
+                }
+            }
+            rig.skin_scope = None;
             rig.node_bone_masks.retain(|id, _| owned_nodes.contains(id));
             rig.node_visibility.retain(|id, _| owned_nodes.contains(id));
             rig.node_transform_overrides
@@ -713,4 +735,89 @@ pub fn export_modular_studio(
         png_cache_hits: png_cache.hits(),
         png_cache_misses: png_cache.misses(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tessel_core::{Command, GroupTypeFile, PaletteIndex, PrimitiveKind, Transform};
+
+    #[test]
+    fn issue17_extract_group_export_scene_preserves_group_scoped_rig_skinning() {
+        let mut scene = SceneState::new();
+        Command::SetStudioWorkspace(true).apply(&mut scene).unwrap();
+
+        for (gp, name) in [
+            ("group-scenes/highway", "Highway"),
+            ("group-scenes/highway/circuit", "Circuit"),
+            ("group-scenes/hero", "Hero"),
+            ("group-scenes/hero/body", "Body"),
+        ] {
+            Command::CreateStudioGroup {
+                group_path: GroupPath::new(gp).unwrap(),
+                name: name.into(),
+                type_file: GroupTypeFile::LowPoly,
+                transform: Transform::default(),
+            }
+            .apply(&mut scene)
+            .unwrap();
+        }
+
+        let circuit_gp = GroupPath::new("group-scenes/highway/circuit").unwrap();
+        scene
+            .render_refs
+            .get_mut(&circuit_gp)
+            .unwrap()
+            .collision_profile = CollisionProfile::StaticTrimesh;
+        Command::CreateInStudioChildGroup {
+            child_group_path: circuit_gp.clone(),
+            parent_node: None,
+            command: Box::new(Command::CreatePrimitiveMesh {
+                name: "StaticRoad".into(),
+                kind: PrimitiveKind::Cube,
+                size: 10.0,
+                material: PaletteIndex::new(1).unwrap(),
+            }),
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        let hero_gp = GroupPath::new("group-scenes/hero/body").unwrap();
+        Command::CreateInStudioChildGroup {
+            child_group_path: hero_gp.clone(),
+            parent_node: None,
+            command: Box::new(Command::CreatePrimitiveMesh {
+                name: "HeroBody".into(),
+                kind: PrimitiveKind::Cube,
+                size: 1.0,
+                material: PaletteIndex::new(2).unwrap(),
+            }),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let hero_id = scene.selected_node.unwrap();
+
+        Command::ApplyHumanoidRig.apply(&mut scene).unwrap();
+
+        let circuit_extracted = extract_group_export_scene(&scene, &circuit_gp, 1.0).unwrap();
+        assert!(
+            !circuit_extracted.has_rig,
+            "StaticTrimesh road group must not claim the character rig"
+        );
+
+        let hero_extracted = extract_group_export_scene(&scene, &hero_gp, 1.0).unwrap();
+        assert!(
+            hero_extracted.has_rig,
+            "scoped character group must retain the character rig"
+        );
+        let exported_rig = hero_extracted
+            .scene
+            .character_rig
+            .as_ref()
+            .expect("extracted hero rig");
+        assert!(
+            exported_rig.should_skin_node_in_scene(&hero_extracted.scene, hero_id),
+            "materialized group export rig must keep HeroBody skinned even when sub.render_refs is empty"
+        );
+    }
 }

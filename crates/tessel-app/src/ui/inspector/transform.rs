@@ -171,9 +171,11 @@ pub(super) fn show_transform_section(
                 if scene.active_mode != AppMode::Character {
                     let kind_opt = scene.nodes.get(&node_id).map(|n| n.kind);
                     if kind_opt == Some(tessel_core::NodeKind::PolyMesh) {
-                        if let Some(mut skinned) = scene.character_rig.as_ref().map(|r| {
-                            r.should_skin_node_with_kind(node_id, tessel_core::NodeKind::PolyMesh)
-                        }) {
+                        if let Some(mut skinned) = scene
+                            .character_rig
+                            .as_ref()
+                            .map(|r| r.should_skin_node_in_scene(scene, node_id))
+                        {
                             if ui
                                 .checkbox(&mut skinned, "Skinned by Rig")
                                 .on_hover_text(

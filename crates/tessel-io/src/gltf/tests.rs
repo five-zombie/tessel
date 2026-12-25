@@ -2431,3 +2431,152 @@ fn d12_01_02_nan_morph_weight_sanitized_to_zero_and_empty_quantize_bounds() {
     let first_mesh = parsed.meshes().next().expect("exported mesh");
     assert_eq!(first_mesh.weights(), Some([0.0f32].as_slice()));
 }
+
+#[test]
+fn issue17_scoped_studio_rig_glb_export_excludes_static_trimesh_and_unrelated_groups() {
+    let mut scene = SceneState::new();
+    Command::SetStudioWorkspace(true).apply(&mut scene).unwrap();
+
+    for (gp, name) in [
+        ("group-scenes/highway", "Highway"),
+        ("group-scenes/highway/circuit", "Circuit"),
+        ("group-scenes/hero", "Hero"),
+        ("group-scenes/hero/body", "Body"),
+    ] {
+        Command::CreateStudioGroup {
+            group_path: tessel_core::GroupPath::new(gp).unwrap(),
+            name: name.into(),
+            type_file: tessel_core::GroupTypeFile::LowPoly,
+            transform: tessel_core::Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+    }
+
+    let circuit_gp = tessel_core::GroupPath::new("group-scenes/highway/circuit").unwrap();
+    scene
+        .render_refs
+        .get_mut(&circuit_gp)
+        .unwrap()
+        .collision_profile = tessel_core::CollisionProfile::StaticTrimesh;
+
+    Command::CreateInStudioChildGroup {
+        child_group_path: circuit_gp.clone(),
+        parent_node: None,
+        command: Box::new(Command::CreatePrimitiveMesh {
+            name: "StaticRoad".into(),
+            kind: PrimitiveKind::Cube,
+            size: 10.0,
+            material: PaletteIndex::new(1).unwrap(),
+        }),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let road_id = scene.selected_node.unwrap();
+
+    let hero_gp = tessel_core::GroupPath::new("group-scenes/hero/body").unwrap();
+    Command::CreateInStudioChildGroup {
+        child_group_path: hero_gp.clone(),
+        parent_node: None,
+        command: Box::new(Command::CreatePrimitiveMesh {
+            name: "HeroBody".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: PaletteIndex::new(2).unwrap(),
+        }),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let hero_id = scene.selected_node.unwrap();
+
+    Command::ApplyHumanoidRig.apply(&mut scene).unwrap();
+    let rig = scene.character_rig.as_ref().unwrap();
+    assert!(rig.should_skin_node_in_scene(&scene, hero_id));
+    assert!(!rig.should_skin_node_in_scene(&scene, road_id));
+
+    // Verify RigSkeletonPayload preserves skin_scope across bundle serialization roundtrip.
+    let payload = crate::bundle::schema::RigSkeletonPayload::from_rig(rig);
+    let json = serde_json::to_string(&payload).unwrap();
+    let restored_payload: crate::bundle::schema::RigSkeletonPayload =
+        serde_json::from_str(&json).unwrap();
+    let restored_rig = restored_payload.into_rig(rig.animations.clone());
+    assert_eq!(restored_rig.skin_scope, rig.skin_scope);
+    assert!(restored_rig.should_skin_node_in_scene(&scene, hero_id));
+    assert!(!restored_rig.should_skin_node_in_scene(&scene, road_id));
+
+    // Verify standalone glTF 2.0 .glb parse-back with RigSkinScope:
+    // 1 skinned primitive (HeroBody with JOINTS_0/WEIGHTS_0) and 1 static unskinned primitive (StaticProp).
+    let mut glb_scene = SceneState::new();
+    Command::CreatePrimitiveMesh {
+        name: "StaticProp".into(),
+        kind: PrimitiveKind::Cube,
+        size: 10.0,
+        material: PaletteIndex::new(1).unwrap(),
+    }
+    .apply(&mut glb_scene)
+    .unwrap();
+    let prop_id = glb_scene.selected_node.unwrap();
+
+    Command::CreatePrimitiveMesh {
+        name: "ScopedHero".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::new(2).unwrap(),
+    }
+    .apply(&mut glb_scene)
+    .unwrap();
+    let scoped_hero_id = glb_scene.selected_node.unwrap();
+
+    let mut scoped_rig = tessel_core::CharacterRig::humanoid_template();
+    scoped_rig.configure_scene_auto_skin_scope(
+        &glb_scene,
+        None,
+        Some(&[scoped_hero_id]),
+        true,
+        false,
+    );
+    Command::SetCharacterRig {
+        rig: Some(scoped_rig),
+    }
+    .apply(&mut glb_scene)
+    .unwrap();
+    assert!(glb_scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .should_skin_node_in_scene(&glb_scene, scoped_hero_id));
+    assert!(!glb_scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .should_skin_node_in_scene(&glb_scene, prop_id));
+
+    let (glb, _) = export_glb_bytes(&glb_scene, ExportPreset::Godot4).unwrap();
+    let parsed = gltf::Gltf::from_slice(&glb).unwrap();
+    assert_eq!(parsed.skins().count(), 1, "scoped rig must export 1 skin");
+    let mut skinned_prims = 0usize;
+    let mut static_prims = 0usize;
+    for node in parsed.nodes() {
+        if let Some(mesh) = node.mesh() {
+            for prim in mesh.primitives() {
+                if node.skin().is_some() {
+                    assert!(prim.get(&gltf::Semantic::Joints(0)).is_some());
+                    assert!(prim.get(&gltf::Semantic::Weights(0)).is_some());
+                    skinned_prims += 1;
+                } else {
+                    assert!(prim.get(&gltf::Semantic::Joints(0)).is_none());
+                    assert!(prim.get(&gltf::Semantic::Weights(0)).is_none());
+                    static_prims += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        skinned_prims, 1,
+        "only ScopedHero primitive should be skinned"
+    );
+    assert_eq!(
+        static_prims, 1,
+        "StaticProp primitive must remain unskinned static geometry"
+    );
+}

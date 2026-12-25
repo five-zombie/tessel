@@ -89,6 +89,9 @@ impl UndoDelta {
                     rig.bindings.retain(|b| b.node_id != *id);
                     rig.unrigged_nodes.remove(id);
                     rig.smooth_skinned_voxel_nodes.remove(id);
+                    if let Some(scope) = rig.skin_scope.as_mut() {
+                        scope.explicit_skinned_nodes.remove(id);
+                    }
                 }
                 remove_node_data(scene, *id);
                 scene.selected_node = *previous_selection;
@@ -699,6 +702,9 @@ impl UndoDelta {
                         rig.bindings.retain(|b| b.node_id != cid);
                         rig.unrigged_nodes.remove(&cid);
                         rig.smooth_skinned_voxel_nodes.remove(&cid);
+                        if let Some(scope) = rig.skin_scope.as_mut() {
+                            scope.explicit_skinned_nodes.remove(&cid);
+                        }
                     }
                     remove_node_data(scene, cid);
                 }

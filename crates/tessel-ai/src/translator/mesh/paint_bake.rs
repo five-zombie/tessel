@@ -907,7 +907,7 @@ pub(super) fn execute(
                         (m.active_paint_layer, face)
                     })
                     .unwrap_or((None, None));
-                return Ok(json!({
+                let mut resp = json!({
                     "ok": true,
                     "node_id": node_id.0,
                     "across_seams": true,
@@ -920,11 +920,18 @@ pub(super) fn execute(
                     "hardness": hardness,
                     "opacity": opacity,
                     "painted_pixels": painted_pixels,
+                    "covered_texels": painted_pixels,
                     "hit": hit,
                     "hit_face_id": hit_face_id,
                     "active_layer_id": active_layer_id,
                     "auto_unwrapped": needs_uv
-                }));
+                });
+                if !hit {
+                    resp["warnings"] = json!([format!(
+                        "stroke painted 0 texels (target point fell outside mesh surface in space='{space_label}'; verify coordinate space 'local' vs 'world' or increase radius_world)"
+                    )]);
+                }
+                return Ok(resp);
             }
 
             let mut mirror_uv: Option<[f32; 2]> = None;
@@ -1026,7 +1033,7 @@ pub(super) fn execute(
                 .lowpoly_meshes
                 .get(&node_id)
                 .and_then(|m| m.active_paint_layer);
-            Ok(json!({
+            let mut resp = json!({
                 "ok": true,
                 "node_id": node_id.0,
                 "space": space_label,
@@ -1036,10 +1043,17 @@ pub(super) fn execute(
                 "hardness": hardness,
                 "opacity": opacity,
                 "painted_pixels": painted_pixels,
+                "covered_texels": painted_pixels,
                 "hit": hit,
                 "active_layer_id": active_layer_id,
                 "auto_unwrapped": needs_uv
-            }))
+            });
+            if !hit {
+                resp["warnings"] = json!([format!(
+                    "stroke painted 0 texels (target uv/point fell outside texture bounds in space='{space_label}'; verify coordinate space 'local' vs 'world' or uv range [0, 1])"
+                )]);
+            }
+            Ok(resp)
         }
         "mesh_paint_line" => {
             let node_id = args

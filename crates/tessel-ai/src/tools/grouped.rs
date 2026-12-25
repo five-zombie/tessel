@@ -189,19 +189,19 @@ pub fn grouped_tool_definitions() -> Vec<Value> {
         ),
         thin_grouped_tool(
             "voxel",
-            "3D Voxel Volume sculpting, primitives, reading, slicing, volume ops, rig split, flipbook frames, SDF cutout, .vox I/O, and Poly mesh conversion.",
+            "3D Voxel Volume sculpting, primitives, reading, slicing, volume ops, rig split, flipbook frames, .vox I/O, and Poly mesh conversion.",
             "Voxel volume operation (or 'describe').",
             true,
         ),
         thin_grouped_tool(
             "mesh_create",
-            "3D mesh generators & import (primitive, terrain, lathe, extruded_polygon, loft, raw, curve_tube, sweep, ribbon, billboard, surface_deform, surface_relief, blade, math_curve, blondel_stairs, import).",
+            "3D mesh generators & import (primitive, terrain, lathe, extruded_polygon, loft, raw, curve_tube, sweep, ribbon, billboard, surface_deform, surface_relief, blade, math_curve, blondel_stairs, import; also accepts sdf_cutout).",
             "Mesh creation operation (or 'describe').",
             true,
         ),
         thin_grouped_tool(
             "mesh_edit",
-            "Mesh geometry, topology, sculpting, CSG booleans, bridge/remesh, modifiers, non-linear deformers, arrays, morphs, knife cut, solidify, foliage sway, Voronoi fracture, and vertex/face edits.",
+            "Mesh geometry, topology, sculpting, CSG booleans, bridge/remesh, sdf_cutout, modifiers, non-linear deformers, arrays, morphs, knife cut, solidify, foliage sway, Voronoi fracture, and vertex/face edits.",
             "Mesh edit operation (or 'describe').",
             true,
         ),

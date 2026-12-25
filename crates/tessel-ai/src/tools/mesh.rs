@@ -419,7 +419,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_paint_spot",
-            "description": "Paint a circular spot onto a Poly mesh's RGBA texture at a 3D surface point+normal (in 'local' mesh space by default, or 'world' scene space via space='world') or direct UV, with optional soft radial falloff ('falloff', 'hardness', 'opacity'), X mirror symmetry, seam-crossing 3D brush ('across_seams'/'radius_world'), and camera-ray visibility culling ('camera_pos'). Persists auto-UVs on UV-less meshes and returns painted_pixels, hit, hit_face_id, active_layer_id, and space diagnostics.",
+            "description": "Paint a circular spot onto a Poly mesh's RGBA texture at a 3D surface point+normal (in 'local' mesh space by default, or 'world' scene space via space='world') or direct UV, with optional soft radial falloff ('falloff', 'hardness', 'opacity'), X mirror symmetry, seam-crossing 3D brush ('across_seams'/'radius_world'), and camera-ray visibility culling ('camera_pos'). Persists auto-UVs on UV-less meshes and returns painted_pixels, covered_texels, hit, hit_face_id, active_layer_id, space, and zero-hit warnings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

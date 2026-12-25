@@ -31,6 +31,7 @@ pub(super) fn execute(
         history,
         allowed_export_dir,
         active_workspace,
+        target_group: _,
     } = ctx;
     let scene = &mut **scene;
     let history = &mut **history;

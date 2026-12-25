@@ -388,6 +388,8 @@ pub struct RigSkeletonPayload {
     pub unrigged_nodes: BTreeSet<NodeId>,
     #[serde(default)]
     pub smooth_skinned_voxel_nodes: BTreeSet<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin_scope: Option<Box<tessel_core::character::RigSkinScope>>,
 }
 
 impl RigSkeletonPayload {
@@ -411,6 +413,7 @@ impl RigSkeletonPayload {
             root_motion_bone: rig.root_motion_bone,
             unrigged_nodes: rig.unrigged_nodes.clone(),
             smooth_skinned_voxel_nodes: rig.smooth_skinned_voxel_nodes.clone(),
+            skin_scope: rig.skin_scope.clone(),
         }
     }
 
@@ -436,6 +439,7 @@ impl RigSkeletonPayload {
             root_motion_bone: self.root_motion_bone,
             unrigged_nodes: self.unrigged_nodes,
             smooth_skinned_voxel_nodes: self.smooth_skinned_voxel_nodes,
+            skin_scope: self.skin_scope,
         }
     }
 }

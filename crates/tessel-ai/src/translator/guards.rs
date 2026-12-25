@@ -495,9 +495,9 @@ fn validate_poly_tier_tool_limits(
             }
         }
         "mesh_sdf_cutout" => {
-            if !entry.type_file.allows_volumetric_sdf_remesh() {
-                return Err(tier_err());
-            }
+            // Allowed across all polygonal tiers including `low-poly`; the actual triangle ceiling
+            // (`10_000` for `low-poly`, `30_000` for `low-mid-poly`, etc.) is enforced accurately
+            // via `effective_creation_max_triangles` / `PolycountGuardExceeded` inside `execute_sdf_cutout` (`#17`).
         }
         "mesh_morph_delta"
         | "mesh_morph_clear"

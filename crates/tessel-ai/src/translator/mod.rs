@@ -317,7 +317,15 @@ pub(crate) fn execute_tool_call_with_runtime(
     } else if scene_anim::is_scene_anim_tool(name) {
         scene_anim::execute(name, args, scene, history)
     } else if name.starts_with("character_") {
-        character::execute(name, args, scene, history, effective_dir, active_workspace)
+        character::execute(
+            name,
+            args,
+            scene,
+            history,
+            effective_dir,
+            active_workspace,
+            target_group.as_ref(),
+        )
     } else if name.starts_with("project_") {
         project::execute(
             name,
@@ -738,7 +746,7 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                     n.kind,
                     tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::PolyMesh
                 )
-                .then(|| rig.should_skin_node_with_kind(n.id, n.kind))
+                .then(|| rig.should_skin_node_in_scene(scene, n.id))
             });
             let node_tf = scene.resolve_node_type_file(n.id);
             let mut obj = json!({

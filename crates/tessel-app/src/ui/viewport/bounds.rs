@@ -51,9 +51,7 @@ pub(super) fn selected_node_geometry_bounds(
                 scene
                     .character_rig
                     .as_ref()
-                    .filter(|r| {
-                        r.should_skin_node_with_kind(node_id, tessel_core::NodeKind::PolyMesh)
-                    })
+                    .filter(|r| r.should_skin_node_in_scene(scene, node_id))
                     .and_then(|rig| {
                         let solver = tessel_core::AutoSkinSolver::from_rig(rig, 1.0)?;
                         let mats = solver.skin_matrices(rig);
@@ -110,9 +108,11 @@ pub(super) fn selected_node_geometry_bounds(
         if !vol.is_empty() {
             let s = scene.unit_scale;
             if parent_override.is_none() {
-                if let Some(rig) = scene.character_rig.as_ref().filter(|r| {
-                    r.should_skin_node_with_kind(node_id, tessel_core::NodeKind::VoxelVolume)
-                }) {
+                if let Some(rig) = scene
+                    .character_rig
+                    .as_ref()
+                    .filter(|r| r.should_skin_node_in_scene(scene, node_id))
+                {
                     if let Some(solver) = tessel_core::AutoSkinSolver::from_rig(rig, 1.0) {
                         let skin_mats = solver.skin_matrices(rig);
                         let is_identity = skin_mats

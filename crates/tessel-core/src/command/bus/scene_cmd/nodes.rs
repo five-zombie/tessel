@@ -160,6 +160,10 @@ pub(super) fn try_apply(
                 let has_refs = rig.bindings.iter().any(|b| b.node_id == *id)
                     || rig.unrigged_nodes.contains(id)
                     || rig.smooth_skinned_voxel_nodes.contains(id)
+                    || rig
+                        .skin_scope
+                        .as_deref()
+                        .is_some_and(|s| s.explicit_skinned_nodes.contains(id))
                     || rig.node_bone_masks.contains_key(id)
                     || rig.node_visibility.contains_key(id)
                     || rig.node_transform_overrides.contains_key(id)
@@ -176,6 +180,9 @@ pub(super) fn try_apply(
                     rig.bindings.retain(|b| b.node_id != *id);
                     rig.unrigged_nodes.remove(id);
                     rig.smooth_skinned_voxel_nodes.remove(id);
+                    if let Some(scope) = rig.skin_scope.as_mut() {
+                        scope.explicit_skinned_nodes.remove(id);
+                    }
                     rig.node_bone_masks.remove(id);
                     rig.node_visibility.remove(id);
                     rig.node_transform_overrides.remove(id);
@@ -454,6 +461,11 @@ pub(super) fn try_apply(
                 }
                 if rig.smooth_skinned_voxel_nodes.contains(node_id) {
                     rig.smooth_skinned_voxel_nodes.insert(id);
+                }
+                if let Some(scope) = rig.skin_scope.as_mut() {
+                    if scope.explicit_skinned_nodes.contains(node_id) {
+                        scope.explicit_skinned_nodes.insert(id);
+                    }
                 }
             }
             scene.selected_node = Some(id);

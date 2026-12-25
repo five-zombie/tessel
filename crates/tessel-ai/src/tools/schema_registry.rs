@@ -131,16 +131,10 @@ pub fn group_has_node_id(group: &str) -> bool {
     registry().group_has_node_id.contains(group)
 }
 
-/// Returns `true` when `(group, action)` is permitted under `tier` (`PL-08`, `SP-05`).
+/// Returns `true` when `(group, action)` is permitted under `tier` (`PL-08`, `SP-05`, `#17`).
 pub fn is_action_allowed_for_tier(group: &str, action: &str, tier: GroupTypeFile) -> bool {
     if !tier.is_poly() {
         return true;
-    }
-    if !tier.allows_volumetric_sdf_remesh()
-        && action == "sdf_cutout"
-        && matches!(group, "voxel" | "mesh_edit")
-    {
-        return false;
     }
     if !tier.allows_cloth_bone_grid() && group == "character_rig" && action == "create_bone_grid" {
         return false;
@@ -229,7 +223,7 @@ fn lookup_record(group: &str, action: &str) -> Result<&'static ActionSchemaRecor
     }
     let reg = registry();
     let canonical = match (group, action) {
-        ("mesh_edit", "sdf_cutout") => ("voxel", "sdf_cutout"),
+        ("voxel", "sdf_cutout") | ("mesh_create", "sdf_cutout") => ("mesh_edit", "sdf_cutout"),
         ("mesh_create", "simulate_rope_whip") => ("character_rig", "simulate_rope_whip"),
         ("character_anim", "scene_create_clip") => ("scene_anim", "create_clip"),
         ("character_anim", "set_node_keyframe") => ("scene_anim", "set_node_keyframe"),
@@ -775,7 +769,12 @@ mod tests {
         )
         .is_err());
         assert!(describe_action("mesh_edit", "morph_delta", Some(GroupTypeFile::LowPoly)).is_err());
-        assert!(describe_action("voxel", "sdf_cutout", Some(GroupTypeFile::LowPoly)).is_err());
+        let lp_sdf = describe_action("mesh_edit", "sdf_cutout", Some(GroupTypeFile::LowPoly))
+            .expect("sdf_cutout allowed on LowPoly under 10k ceiling");
+        assert_eq!(
+            lp_sdf["parameters"]["properties"]["max_triangles"]["maximum"],
+            json!(10_000)
+        );
 
         let lp_bridge = describe_action("mesh_edit", "bridge", Some(GroupTypeFile::LowPoly))
             .expect("bridge allowed on LowPoly");
@@ -883,8 +882,8 @@ mod tests {
         assert_eq!(mc["properties"]["points"]["items"]["minItems"], json!(2));
         assert_eq!(mc["properties"]["points"]["items"]["maxItems"], json!(3));
 
-        // D19-02: hidden alias mesh_edit(sdf_cutout) obeys LowPoly tier restriction.
-        assert!(!is_action_allowed_for_tier(
+        // D19-02 / #17: sdf_cutout is allowed on LowPoly (capped at 10,000 triangles) and LowMidPoly.
+        assert!(is_action_allowed_for_tier(
             "mesh_edit",
             "sdf_cutout",
             GroupTypeFile::LowPoly
@@ -957,9 +956,10 @@ mod tests {
 
     #[test]
     fn wave2_mg10_and_dp12_rehomed_aliases_and_cloth_bone_grid_tier_filter() {
-        // MG-10: all 5 hidden rehomed aliases resolve in describe_action while enforcing tier rules.
+        // MG-10 / #17: all rehomed aliases resolve in describe_action while enforcing tier rules.
         let alias_cases = [
-            ("mesh_edit", "sdf_cutout", "voxel", "sdf_cutout"),
+            ("voxel", "sdf_cutout", "mesh_edit", "sdf_cutout"),
+            ("mesh_create", "sdf_cutout", "mesh_edit", "sdf_cutout"),
             (
                 "mesh_create",
                 "simulate_rope_whip",
@@ -991,13 +991,15 @@ mod tests {
             assert_eq!(desc["group"], json!(canon_group));
             assert_eq!(desc["action"], json!(canon_action));
         }
-        assert!(
-            describe_action("mesh_edit", "sdf_cutout", Some(GroupTypeFile::LowPoly)).is_err(),
-            "rehomed sdf_cutout must still be blocked on low-poly"
+        let lp_sdf_desc = describe_action("mesh_edit", "sdf_cutout", Some(GroupTypeFile::LowPoly))
+            .expect("sdf_cutout allowed on low-poly with 10k triangle ceiling");
+        assert_eq!(
+            lp_sdf_desc["parameters"]["properties"]["max_triangles"]["maximum"],
+            json!(10_000)
         );
         assert!(
             describe_action("mesh_edit", "sdf_cutout", Some(GroupTypeFile::LowMidPoly)).is_ok(),
-            "rehomed sdf_cutout must be allowed on low-mid-poly"
+            "sdf_cutout must be allowed on low-mid-poly"
         );
 
         // DP-12: character_rig(create_bone_grid) filtered on low-poly in both Layer-1 and Layer-2.

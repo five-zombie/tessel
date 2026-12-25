@@ -49,6 +49,11 @@ pub const GROUPED_PARAM_ALIASES: &[GroupedParamAlias] = &[
         grouped_key: "transform_scale",
         legacy_key: "scale",
     },
+    GroupedParamAlias {
+        legacy_name: "mesh_sdf_cutout",
+        grouped_key: "transform_scale",
+        legacy_key: "scale",
+    },
     // SP-04 backward-compat alias (`mesh_material.texture_size` -> `texture_resolution`).
     GroupedParamAlias {
         legacy_name: "mesh_analyze_curvature_uv",
@@ -932,12 +937,6 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "voxel",
-        action: "sdf_cutout",
-        legacy_name: "mesh_sdf_cutout",
-        inner_action_key: None,
-    },
-    GroupedActionEntry {
-        group: "voxel",
         action: "convert_to_lowpoly",
         legacy_name: "voxel_convert_to_lowpoly",
         inner_action_key: None,
@@ -1276,6 +1275,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "mesh_edit",
         action: "bridge",
         legacy_name: "mesh_bridge",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "mesh_edit",
+        action: "sdf_cutout",
+        legacy_name: "mesh_sdf_cutout",
         inner_action_key: None,
     },
     GroupedActionEntry {
@@ -2141,12 +2146,12 @@ pub fn resolve_grouped_tool_call(
         )));
     }
 
-    // Backward-compatible hidden aliases for domain-rehomed actions (`PL-06`, `CH-01`).
+    // Backward-compatible hidden aliases for domain-rehomed actions (`PL-06`, `CH-01`, `#17`).
     let entry_opt = GROUPED_TOOL_DISPATCH
         .iter()
         .find(|e| e.group == name && e.action == action)
         .or_else(|| match (name, action) {
-            ("mesh_edit", "sdf_cutout") => GROUPED_TOOL_DISPATCH
+            ("voxel", "sdf_cutout") | ("mesh_create", "sdf_cutout") => GROUPED_TOOL_DISPATCH
                 .iter()
                 .find(|e| e.legacy_name == "mesh_sdf_cutout"),
             ("mesh_create", "simulate_rope_whip") => GROUPED_TOOL_DISPATCH
@@ -2261,7 +2266,7 @@ fn find_grouped_dispatch_legacy_name(group: &str, action: &str) -> Option<&'stat
         .iter()
         .find(|e| e.group == group && e.action == action)
         .or_else(|| match (group, action) {
-            ("mesh_edit", "sdf_cutout") => GROUPED_TOOL_DISPATCH
+            ("voxel", "sdf_cutout") | ("mesh_create", "sdf_cutout") => GROUPED_TOOL_DISPATCH
                 .iter()
                 .find(|e| e.legacy_name == "mesh_sdf_cutout"),
             ("mesh_create", "simulate_rope_whip") => GROUPED_TOOL_DISPATCH

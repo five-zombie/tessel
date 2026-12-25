@@ -19,12 +19,27 @@ use crate::voxel::{ops as voxel_ops, VoxelCoord, VoxelEdit, VoxelVolume};
 
 use super::{insert_validated_scene_node, Command, PropertyPatch, UndoDelta};
 
-/// Replaces the scene's character rig with a template while preserving unrigged nodes
+/// Replaces the scene's character rig with a template while preserving existing scoping/unrigged
+/// exclusions (or applying default `.tesselstudio` ChildGroup & `static_trimesh` scoping on fresh rigs)
 /// and clearing any stale bone selection (recording it for undo).
 pub(super) fn apply_rig_template(scene: &mut SceneState, mut next: CharacterRig) -> UndoDelta {
     if let Some(existing) = scene.character_rig.as_ref() {
         next.unrigged_nodes = existing.unrigged_nodes.clone();
         next.smooth_skinned_voxel_nodes = existing.smooth_skinned_voxel_nodes.clone();
+        next.skin_scope = existing.skin_scope.clone();
+        // Always ensure any `static_trimesh` meshes remain excluded from auto-skinning.
+        for &nid in scene.lowpoly_meshes.keys() {
+            if scene.render_ref_for_node(nid).is_some_and(|e| {
+                e.collision_profile == crate::scene::CollisionProfile::StaticTrimesh
+            }) {
+                next.unrigged_nodes.insert(nid);
+                if let Some(scope) = next.skin_scope.as_mut() {
+                    scope.explicit_skinned_nodes.remove(&nid);
+                }
+            }
+        }
+    } else {
+        next.configure_scene_auto_skin_scope(scene, None, None, true, false);
     }
     let prev_selected_bone = scene.selected_bone.take();
     let prev = scene.character_rig.replace(next);

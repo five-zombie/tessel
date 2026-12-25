@@ -1206,30 +1206,124 @@ pub fn create_loft_mesh(
     Ok(build_lowpoly_mesh(vertices, faces, false))
 }
 
-/// Converts a `VoxelVolume` into an optimized welded `PolyMesh` via Greedy Meshing.
+/// Labels 6-connected components of set bits (`1`) in a `2x2x2` voxel neighborhood mask
+/// (`bit = dx | (dy << 1) | (dz << 2)`), returning `(component_count, label_per_bit)`.
+fn label_2x2x2_six_components(mask: u8) -> (u8, [u8; 8]) {
+    let mut labels = [u8::MAX; 8];
+    let mut comp = 0u8;
+    for start in 0..8usize {
+        if (mask & (1u8 << start)) == 0 || labels[start] != u8::MAX {
+            continue;
+        }
+        let mut stack = [0usize; 8];
+        let mut sp = 1usize;
+        stack[0] = start;
+        labels[start] = comp;
+        while sp > 0 {
+            sp -= 1;
+            let cur = stack[sp];
+            for axis_bit in [1usize, 2usize, 4usize] {
+                let nb = cur ^ axis_bit;
+                if (mask & (1u8 << nb)) != 0 && labels[nb] == u8::MAX {
+                    labels[nb] = comp;
+                    stack[sp] = nb;
+                    sp += 1;
+                }
+            }
+        }
+        comp += 1;
+    }
+    (comp, labels)
+}
+
+/// Classifies a primal grid vertex's `2x2x2` voxel neighborhood so diagonally touching solid voxels
+/// or diagonal empty tunnels never weld across a non-manifold edge (`#17`).
+/// Returns `(use_solid_voxel, component_id_per_octant)`.
+fn classify_2x2x2_manifold_weld(occ_mask: u8) -> (bool, [u8; 8]) {
+    let (solid_comps, solid_labels) = label_2x2x2_six_components(occ_mask);
+    if solid_comps > 1 {
+        return (true, solid_labels);
+    }
+    let (empty_comps, empty_labels) = label_2x2x2_six_components(!occ_mask);
+    if empty_comps > 1 {
+        return (false, empty_labels);
+    }
+    (true, [0u8; 8])
+}
+
+/// Converts a `VoxelVolume` into an optimized manifold-welded `PolyMesh` via Greedy Meshing.
+/// Splits vertices across diagonally pinched solid voxels and diagonal empty tunnels (`2x2x2`
+/// 6-component classification) so hollowed and diagonal voxel shells maintain `non_manifold_edges == 0` (`#17`).
 pub fn voxel_to_lowpoly(volume: &VoxelVolume, unit_scale: f32) -> PolyMesh {
+    if !unit_scale.is_finite() || unit_scale <= 0.0 {
+        return PolyMesh::new();
+    }
     let greedy = greedy_mesh_volume(volume, unit_scale);
-    let mut weld_map: BTreeMap<[i64; 3], usize> = BTreeMap::new();
+    if greedy.indices.is_empty() {
+        return PolyMesh::new();
+    }
+    let inv_scale = 1.0 / unit_scale;
+    let mut grid_class_cache: BTreeMap<[i32; 3], (bool, [u8; 8])> = BTreeMap::new();
+    let mut weld_map: BTreeMap<([i32; 3], u8), usize> = BTreeMap::new();
     let mut vertices = Vec::new();
     let mut faces = Vec::new();
 
-    let quantize = |p: [f32; 3]| -> [i64; 3] {
-        [
-            (p[0] * 10_000.0).round() as i64,
-            (p[1] * 10_000.0).round() as i64,
-            (p[2] * 10_000.0).round() as i64,
-        ]
-    };
-
     for tri in greedy.indices.as_chunks::<3>().0 {
+        let v0 = greedy.vertices[tri[0] as usize];
+        let v1 = greedy.vertices[tri[1] as usize];
+        let v2 = greedy.vertices[tri[2] as usize];
+        let mat = v0.palette_index;
+        let normal = Vec3::from_array(v0.normal);
+        let p0 = Vec3::from_array(v0.position);
+        let p1 = Vec3::from_array(v1.position);
+        let p2 = Vec3::from_array(v2.position);
+        let tri_center = (p0 + p1 + p2) * (1.0 / 3.0);
+
         let mut face_verts = Vec::with_capacity(3);
-        let mat = greedy.vertices[tri[0] as usize].palette_index;
-        for &idx in tri {
-            let pos = greedy.vertices[idx as usize].position;
-            let key = quantize(pos);
-            let vi = *weld_map.entry(key).or_insert_with(|| {
+        for pk in [p0, p1, p2] {
+            let g = [
+                (pk.x * inv_scale).round() as i32,
+                (pk.y * inv_scale).round() as i32,
+                (pk.z * inv_scale).round() as i32,
+            ];
+            let (use_solid, labels) = *grid_class_cache.entry(g).or_insert_with(|| {
+                let mut occ_mask = 0u8;
+                for dz in 0..2i32 {
+                    for dy in 0..2i32 {
+                        for dx in 0..2i32 {
+                            let coord = crate::voxel::VoxelCoord::new(
+                                g[0].saturating_sub(1).saturating_add(dx),
+                                g[1].saturating_sub(1).saturating_add(dy),
+                                g[2].saturating_sub(1).saturating_add(dz),
+                            );
+                            if volume.get(coord).is_some() {
+                                let bit = (dx as u8) | ((dy as u8) << 1) | ((dz as u8) << 2);
+                                occ_mask |= 1u8 << bit;
+                            }
+                        }
+                    }
+                }
+                classify_2x2x2_manifold_weld(occ_mask)
+            });
+
+            let diff = tri_center - pk;
+            let bit_for_axis = |n_comp: f32, d_comp: f32| -> usize {
+                if n_comp > 0.5 {
+                    usize::from(!use_solid)
+                } else if n_comp < -0.5 {
+                    usize::from(use_solid)
+                } else {
+                    usize::from(d_comp >= 0.0)
+                }
+            };
+            let octant = bit_for_axis(normal.x, diff.x)
+                | (bit_for_axis(normal.y, diff.y) << 1)
+                | (bit_for_axis(normal.z, diff.z) << 2);
+            let comp_id = labels[octant];
+
+            let vi = *weld_map.entry((g, comp_id)).or_insert_with(|| {
                 let id = vertices.len();
-                vertices.push(Vec3::from_array(pos));
+                vertices.push(pk);
                 id
             });
             face_verts.push(vi);

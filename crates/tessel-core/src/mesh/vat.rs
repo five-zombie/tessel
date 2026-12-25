@@ -108,7 +108,7 @@ pub fn bake_vertex_animation_texture(
     let rig_targets_node = eval_scene
         .character_rig
         .as_ref()
-        .is_some_and(|r| r.should_skin_node(params.node_id));
+        .is_some_and(|r| r.should_skin_node_in_scene(&eval_scene, params.node_id));
     let precomputed_weights: Option<Vec<crate::character::VertexSkinWeights>> = if rig_targets_node
     {
         skin_solver.as_ref().map(|solver| {

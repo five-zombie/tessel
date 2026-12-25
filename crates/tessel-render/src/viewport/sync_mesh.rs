@@ -452,9 +452,10 @@ impl ViewportRenderer {
             }
             let (node_mat, has_parent_override) = frame.effective_node_world(*node_id);
             let skip_skin = has_parent_override
-                || !scene.character_rig.as_ref().is_some_and(|r| {
-                    r.should_skin_node_with_kind(*node_id, tessel_core::NodeKind::PolyMesh)
-                });
+                || !scene
+                    .character_rig
+                    .as_ref()
+                    .is_some_and(|r| r.should_skin_node_in_scene(scene, *node_id));
             let is_skinned = !skip_skin && frame.skin_solver.is_some();
             let rest_node_mat = if is_skinned {
                 scene.node_rest_world_matrix(*node_id)

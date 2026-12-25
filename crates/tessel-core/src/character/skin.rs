@@ -464,6 +464,9 @@ impl SkinnedBoundsCache {
             if !rig.should_skin_node_in_scene(scene, node_id) {
                 return false;
             }
+            if !solver.node_has_skin_influence(node_id) {
+                return false;
+            }
             if rig.node_parent_overrides.contains_key(&node_id) {
                 return false;
             }

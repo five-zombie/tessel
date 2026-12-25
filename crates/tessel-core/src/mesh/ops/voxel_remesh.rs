@@ -279,215 +279,55 @@ fn dual_contouring_voxel_remesh(
         }
     }
 
-    const CORNER_OFFSETS: [[usize; 3]; 8] = [
-        [0, 0, 0],
-        [1, 0, 0],
-        [0, 1, 0],
-        [1, 1, 0],
-        [0, 0, 1],
-        [1, 0, 1],
-        [0, 1, 1],
-        [1, 1, 1],
-    ];
-    const CUBE_EDGES: [[usize; 2]; 12] = [
-        [0, 1],
-        [2, 3],
-        [4, 5],
-        [6, 7],
-        [0, 2],
-        [1, 3],
-        [4, 6],
-        [5, 7],
-        [0, 4],
-        [1, 5],
-        [2, 6],
-        [3, 7],
-    ];
-
-    let cx_len = nx - 1;
-    let cy_len = ny - 1;
-    let cz_len = nz - 1;
-    let cell_idx = |x: usize, y: usize, z: usize| -> usize { (z * cy_len + y) * cx_len + x };
-    let mut cell_vert: Vec<u32> = vec![u32::MAX; cx_len * cy_len * cz_len];
-    let mut vertices: Vec<Vec3> = Vec::new();
-
-    for cz in 0..cz_len {
-        for cy in 0..cy_len {
-            for cx in 0..cx_len {
-                let mut vals = [0.0_f32; 8];
-                let mut mask = 0u8;
-                for (k, off) in CORNER_OFFSETS.iter().enumerate() {
-                    let v = phi[idx3(cx + off[0], cy + off[1], cz + off[2])];
-                    vals[k] = v;
-                    if v < 0.0 {
-                        mask |= 1 << k;
-                    }
-                }
-                if mask == 0 || mask == 0xFF {
-                    continue;
-                }
-
-                let mut sum = Vec3::ZERO;
-                let mut count = 0u32;
-                let mut hermite_samples: [(Vec3, Vec3); 12] = [(Vec3::ZERO, Vec3::ZERO); 12];
-                for [ea, eb] in CUBE_EDGES {
-                    let va = vals[ea];
-                    let vb = vals[eb];
-                    if (va < 0.0) == (vb < 0.0) {
-                        continue;
-                    }
-                    let denom = vb - va;
-                    let t = if denom.abs() > 1e-6 {
-                        (-va / denom).clamp(0.05, 0.95)
-                    } else {
-                        0.5
-                    };
-                    let pa = Vec3::new(
-                        CORNER_OFFSETS[ea][0] as f32,
-                        CORNER_OFFSETS[ea][1] as f32,
-                        CORNER_OFFSETS[ea][2] as f32,
-                    );
-                    let pb = Vec3::new(
-                        CORNER_OFFSETS[eb][0] as f32,
-                        CORNER_OFFSETS[eb][1] as f32,
-                        CORNER_OFFSETS[eb][2] as f32,
-                    );
-                    let p_cross = pa.lerp(pb, t);
-                    if params.sharp_features {
-                        // Exact outward Hermite edge normal pointing from inside (< 0) to outside (> 0).
-                        let edge_dir = pb - pa;
-                        let n_raw = if va < 0.0 { edge_dir } else { -edge_dir };
-                        let n = n_raw.normalize_or_zero();
-                        if (count as usize) < hermite_samples.len() {
-                            hermite_samples[count as usize] = (p_cross, n);
-                        }
-                    }
-                    sum += p_cross;
-                    count += 1;
-                }
-                if count == 0 {
-                    continue;
-                }
-                let mass_point = sum / (count as f32);
-                let local = if params.sharp_features {
-                    solve_qef_sharp_feature(
-                        &hermite_samples[..(count as usize).min(12)],
-                        mass_point,
-                        params.qef_threshold,
-                    )
-                } else {
-                    mass_point
-                };
-                // Primal node `(x, y, z)` sits at voxel center `(origin + x + 0.5) * unit_scale`.
-                let world = Vec3::new(
-                    ((ox + cx as i32) as f32 + 0.5 + local.x) * unit_scale,
-                    ((oy + cy as i32) as f32 + 0.5 + local.y) * unit_scale,
-                    ((oz + cz as i32) as f32 + 0.5 + local.z) * unit_scale,
-                );
-                let vid = vertices.len() as u32;
-                vertices.push(world);
-                cell_vert[cell_idx(cx, cy, cz)] = vid;
-            }
-        }
-    }
-
-    let mut faces: Vec<Face> = Vec::new();
-    let push_quad = |faces: &mut Vec<Face>, q: [u32; 4], mat: PaletteIndex| {
-        if q.iter().all(|&v| v != u32::MAX) {
-            faces.push(Face::new(
-                vec![q[0] as usize, q[1] as usize, q[2] as usize, q[3] as usize],
-                mat,
-            ));
-        }
+    let mat_grid: Vec<PaletteIndex> = mats
+        .into_iter()
+        .map(|m| m.unwrap_or(PaletteIndex::DEFAULT_ACTIVE))
+        .collect();
+    let grid = super::surface_nets::SurfaceNetsGrid {
+        nx,
+        ny,
+        nz,
+        phi: &phi,
+        mat_grid: &mat_grid,
+        // Primal node `(x, y, z)` sits at voxel center `(origin + x + 0.5) * unit_scale`.
+        origin: Vec3::new(
+            (ox as f32 + 0.5) * unit_scale,
+            (oy as f32 + 0.5) * unit_scale,
+            (oz as f32 + 0.5) * unit_scale,
+        ),
+        step: Vec3::splat(unit_scale),
     };
 
-    // X-edges: `(x, y, z) -> (x + 1, y, z)`
-    for z in 1..cz_len {
-        for y in 1..cy_len {
-            for x in 0..cx_len {
-                let ia = idx3(x, y, z);
-                let ib = idx3(x + 1, y, z);
-                let sa = phi[ia] < 0.0;
-                let sb = phi[ib] < 0.0;
-                if sa == sb {
-                    continue;
-                }
-                let mat =
-                    if sa { mats[ia] } else { mats[ib] }.unwrap_or(PaletteIndex::DEFAULT_ACTIVE);
-                let v00 = cell_vert[cell_idx(x, y - 1, z - 1)];
-                let v10 = cell_vert[cell_idx(x, y, z - 1)];
-                let v11 = cell_vert[cell_idx(x, y, z)];
-                let v01 = cell_vert[cell_idx(x, y - 1, z)];
-                if sa {
-                    push_quad(&mut faces, [v00, v10, v11, v01], mat);
-                } else {
-                    push_quad(&mut faces, [v00, v01, v11, v10], mat);
-                }
+    let (vertices, faces) =
+        super::surface_nets::extract_manifold_surface_nets(&grid, |_cx, _cy, _cz, crossings| {
+            let mut sum = Vec3::ZERO;
+            for &(p, _) in crossings {
+                sum += p;
             }
-        }
-    }
-
-    // Y-edges: `(x, y, z) -> (x, y + 1, z)`
-    for z in 1..cz_len {
-        for y in 0..cy_len {
-            for x in 1..cx_len {
-                let ia = idx3(x, y, z);
-                let ib = idx3(x, y + 1, z);
-                let sa = phi[ia] < 0.0;
-                let sb = phi[ib] < 0.0;
-                if sa == sb {
-                    continue;
-                }
-                let mat =
-                    if sa { mats[ia] } else { mats[ib] }.unwrap_or(PaletteIndex::DEFAULT_ACTIVE);
-                let v00 = cell_vert[cell_idx(x - 1, y, z - 1)];
-                let v01 = cell_vert[cell_idx(x - 1, y, z)];
-                let v11 = cell_vert[cell_idx(x, y, z)];
-                let v10 = cell_vert[cell_idx(x, y, z - 1)];
-                if sa {
-                    push_quad(&mut faces, [v00, v01, v11, v10], mat);
-                } else {
-                    push_quad(&mut faces, [v00, v10, v11, v01], mat);
-                }
+            let mass_point = if crossings.is_empty() {
+                Vec3::splat(0.5)
+            } else {
+                sum / (crossings.len() as f32)
+            };
+            if params.sharp_features {
+                solve_qef_sharp_feature(crossings, mass_point, params.qef_threshold)
+            } else {
+                mass_point
             }
-        }
-    }
-
-    // Z-edges: `(x, y, z) -> (x, y, z + 1)`
-    for z in 0..cz_len {
-        for y in 1..cy_len {
-            for x in 1..cx_len {
-                let ia = idx3(x, y, z);
-                let ib = idx3(x, y, z + 1);
-                let sa = phi[ia] < 0.0;
-                let sb = phi[ib] < 0.0;
-                if sa == sb {
-                    continue;
-                }
-                let mat =
-                    if sa { mats[ia] } else { mats[ib] }.unwrap_or(PaletteIndex::DEFAULT_ACTIVE);
-                let v00 = cell_vert[cell_idx(x - 1, y - 1, z)];
-                let v10 = cell_vert[cell_idx(x, y - 1, z)];
-                let v11 = cell_vert[cell_idx(x, y, z)];
-                let v01 = cell_vert[cell_idx(x - 1, y, z)];
-                if sa {
-                    push_quad(&mut faces, [v00, v10, v11, v01], mat);
-                } else {
-                    push_quad(&mut faces, [v00, v01, v11, v10], mat);
-                }
-            }
-        }
-    }
+        });
 
     let mut mesh = PolyMesh::from_geometry(vertices, faces);
     let iters = params.effective_smooth_iterations();
     if iters > 0 {
-        smooth_mesh_vertices(
+        super::surface_nets::apply_sliver_safe_taubin_smoothing(
             &mut mesh,
+            None,
             iters,
             params.smooth_strength,
             params.preserve_volume,
         );
+    } else {
+        super::surface_nets::optimize_quad_diagonals(&mut mesh);
     }
     Ok(mesh)
 }
@@ -996,5 +836,142 @@ mod tests {
             max_r_sharp > max_r_organic + 0.05,
             "QEF sharp-feature DC must keep cube corners crisper than organic DC (organic={max_r_organic}, sharp={max_r_sharp})"
         );
+    }
+
+    #[test]
+    fn issue17_hollowed_ellipsoid_greedy_and_dual_contouring_are_manifold_and_clean() {
+        let m1 = PaletteIndex::new(3).unwrap();
+        let mut vol = VoxelVolume::new();
+        for e in crate::voxel::ops::ellipsoid_fill_edits(
+            VoxelCoord::new(0, 5, 0),
+            [4.5, 4.5, 4.5],
+            Some(m1),
+        ) {
+            vol.set(e.coord, e.color);
+        }
+        let hollow_edits = crate::voxel::ops::hollow_volume_edits(&vol, 1, 100_000);
+        assert!(
+            !hollow_edits.is_empty(),
+            "hollow_volume_edits must carve interior of radii=[4.5,4.5,4.5] ellipsoid"
+        );
+        for e in hollow_edits {
+            vol.set(e.coord, e.color);
+        }
+
+        // 1. Dual Contouring mode (exact #17 repro)
+        let dc_mesh = voxel_to_lowpoly_with_params(
+            &vol,
+            0.1,
+            &VoxelRemeshParams {
+                mode: VoxelRemeshMode::DualContouring,
+                ..VoxelRemeshParams::default()
+            },
+        )
+        .unwrap();
+        let dc_rep = validate_mesh_topology(&dc_mesh);
+        assert_eq!(
+            dc_rep.non_manifold_edges, 0,
+            "dual_contouring on hollowed ellipsoid must have 0 non-manifold edges: {dc_rep:?}"
+        );
+        assert_eq!(
+            dc_rep.inconsistent_winding_edges, 0,
+            "dual_contouring winding: {dc_rep:?}"
+        );
+        assert_eq!(
+            dc_rep.inverted_shell_count, 0,
+            "dual_contouring inner cavity must not be misclassified as inverted shell: {dc_rep:?}"
+        );
+        assert_eq!(dc_rep.sliver_triangles, 0, "dc slivers: {dc_rep:?}");
+        assert_eq!(dc_rep.degenerate_normals, 0, "dc deg normals: {dc_rep:?}");
+        assert!(
+            dc_rep.is_clean,
+            "dual_contouring hollowed ellipsoid must be clean: {dc_rep:?}"
+        );
+        assert_eq!(
+            count_boundary_edges(&dc_mesh),
+            0,
+            "dual_contouring hollowed ellipsoid must be watertight"
+        );
+
+        // 2. Greedy mode (exact #17 repro)
+        let greedy_mesh = voxel_to_lowpoly_with_params(
+            &vol,
+            0.1,
+            &VoxelRemeshParams {
+                mode: VoxelRemeshMode::Greedy,
+                ..VoxelRemeshParams::default()
+            },
+        )
+        .unwrap();
+        let greedy_rep = validate_mesh_topology(&greedy_mesh);
+        assert_eq!(
+            greedy_rep.non_manifold_edges, 0,
+            "greedy on hollowed ellipsoid must have 0 non-manifold edges: {greedy_rep:?}"
+        );
+        assert_eq!(
+            greedy_rep.inconsistent_winding_edges, 0,
+            "greedy winding: {greedy_rep:?}"
+        );
+        assert_eq!(
+            greedy_rep.inverted_shell_count, 0,
+            "greedy inner cavity must not be misclassified as inverted shell: {greedy_rep:?}"
+        );
+        assert_eq!(
+            greedy_rep.sliver_triangles, 0,
+            "greedy slivers: {greedy_rep:?}"
+        );
+        assert_eq!(
+            greedy_rep.degenerate_normals, 0,
+            "greedy deg normals: {greedy_rep:?}"
+        );
+        assert!(
+            greedy_rep.is_clean,
+            "greedy hollowed ellipsoid must be clean: {greedy_rep:?}"
+        );
+    }
+
+    #[test]
+    fn issue17_greedy_and_dual_contouring_handle_checkerboard_and_diagonal_tunnels() {
+        let m1 = PaletteIndex::new(4).unwrap();
+        // Diagonal solid touching + 6-solid/2-empty diagonal tunnel sandwich.
+        let mut vol = VoxelVolume::new();
+        // Case A: diagonally touching cubes at z=0
+        vol.set(VoxelCoord::new(0, 0, 0), Some(m1));
+        vol.set(VoxelCoord::new(1, 1, 0), Some(m1));
+        // Case B: 3D checkerboard 2x2x2
+        vol.set(VoxelCoord::new(4, 0, 0), Some(m1));
+        vol.set(VoxelCoord::new(5, 1, 0), Some(m1));
+        vol.set(VoxelCoord::new(5, 0, 1), Some(m1));
+        vol.set(VoxelCoord::new(4, 1, 1), Some(m1));
+        // Case C: 6-solid / 2-empty diagonal tunnel sandwiched between z=0 and z=2 slabs
+        for y in 0..2 {
+            for x in 8..10 {
+                vol.set(VoxelCoord::new(x, y, 0), Some(m1));
+                vol.set(VoxelCoord::new(x, y, 2), Some(m1));
+            }
+        }
+        vol.set(VoxelCoord::new(8, 0, 1), Some(m1));
+        vol.set(VoxelCoord::new(9, 1, 1), Some(m1));
+
+        for mode in [VoxelRemeshMode::Greedy, VoxelRemeshMode::DualContouring] {
+            let mesh = voxel_to_lowpoly_with_params(
+                &vol,
+                0.2,
+                &VoxelRemeshParams {
+                    mode,
+                    ..VoxelRemeshParams::default()
+                },
+            )
+            .unwrap();
+            let rep = validate_mesh_topology(&mesh);
+            assert_eq!(
+                rep.non_manifold_edges, 0,
+                "{mode:?} must have 0 non-manifold edges on diagonal/tunnel configs: {rep:?}"
+            );
+            assert!(
+                rep.is_clean,
+                "{mode:?} must be clean on diagonal/tunnel configs: {rep:?}"
+            );
+        }
     }
 }

@@ -31,6 +31,7 @@ pub(super) fn execute(
         history,
         allowed_export_dir,
         active_workspace,
+        target_group: _,
     } = ctx;
     let scene = &mut **scene;
     let history = &mut **history;
@@ -557,6 +558,10 @@ pub(super) fn execute(
             }))
         }
         "character_bake_spring_bones" => {
+            let rig = scene
+                .character_rig
+                .as_ref()
+                .ok_or_else(|| AiError::InvalidArguments("no character rig applied".into()))?;
             let clip_index = resolve_clip_index_readonly(args, scene)?;
             let fps = parse_opt_f32_finite(args, "fps", 24.0)?;
             if !(1.0..=120.0).contains(&fps) {
@@ -564,14 +569,33 @@ pub(super) fn execute(
                     "'fps' must be in 1.0..=120.0".into(),
                 ));
             }
-            let rig = scene
-                .character_rig
-                .as_ref()
-                .ok_or_else(|| AiError::InvalidArguments("no character rig applied".into()))?;
+            let Some(base_clip) = rig.animations.get(clip_index) else {
+                return Err(AiError::InvalidArguments(format!(
+                    "animation clip index {clip_index} not found (rig has {} clip(s))",
+                    rig.animations.len()
+                )));
+            };
+            if !base_clip.duration_secs.is_finite() || base_clip.duration_secs <= 0.0 {
+                return Err(AiError::InvalidArguments(format!(
+                    "animation clip '{}' (index {clip_index}) has invalid duration_secs",
+                    base_clip.name
+                )));
+            }
+            let spring_bone_count = rig
+                .bones
+                .iter()
+                .filter(|b| b.spring_stiffness > 0.0 && b.spring_stiffness.is_finite())
+                .count();
+            if spring_bone_count == 0 {
+                return Err(AiError::InvalidArguments(
+                    "no bones with spring_stiffness > 0 configured on the active rig (set spring_stiffness > 0 via character_rig action='set_bone_properties' first)".into(),
+                ));
+            }
             let baked = tessel_core::bake_spring_bones(rig, clip_index, fps).ok_or_else(|| {
-                AiError::InvalidArguments(
-                    "no bones with spring_stiffness > 0 or invalid clip_index".into(),
-                )
+                AiError::InvalidArguments(format!(
+                    "failed to bake spring bones for clip '{}' (index {clip_index})",
+                    base_clip.name
+                ))
             })?;
             let clip_name = baked.name.clone();
             history.execute(
@@ -582,7 +606,12 @@ pub(super) fn execute(
                     activate: false,
                 },
             )?;
-            Ok(json!({ "ok": true, "clip_index": clip_index, "clip_name": clip_name }))
+            Ok(json!({
+                "ok": true,
+                "clip_index": clip_index,
+                "clip_name": clip_name,
+                "spring_bones_baked": spring_bone_count
+            }))
         }
         "character_apply_foot_roll" => {
             let heel_id = parse_bone_id(args, "heel_id")?;

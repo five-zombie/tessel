@@ -227,8 +227,19 @@ pub fn validate_mesh_topology(mesh: &PolyMesh) -> TopologyReport {
         }
     }
 
-    // Detect closed, consistently-oriented connected components with negative signed volume.
-    let mut inverted_shell_count = 0usize;
+    // Detect closed, consistently-oriented connected components with negative signed volume,
+    // distinguishing genuinely inverted shells from valid sealed interior cavities nested inside
+    // positive-volume outer shells (e.g. hollowed voxel shells / solidified closed hulls, `#17`).
+    struct ClosedShellInfo {
+        faces: Vec<usize>,
+        min: DVec3,
+        max: DVec3,
+        sample_point: DVec3,
+        signed_vol: f64,
+        is_negative: bool,
+    }
+
+    let mut closed_shells: Vec<ClosedShellInfo> = Vec::new();
     let mut visited = vec![false; mesh.faces.len()];
     let mut queue = VecDeque::new();
     for seed in 0..mesh.faces.len() {
@@ -290,6 +301,7 @@ pub fn validate_mesh_topology(mesh: &PolyMesh) -> TopologyReport {
         let diag = (comp_max - comp_min).length();
         let vol_eps = (diag * diag * diag * 1e-6).max(1e-24);
         let mut signed_vol6 = 0.0_f64;
+        let mut sample_point: Option<DVec3> = None;
         for &fi in &comp {
             let face = &mesh.faces[fi];
             let len = face.vertices.len();
@@ -299,7 +311,8 @@ pub fn validate_mesh_topology(mesh: &PolyMesh) -> TopologyReport {
             let Some(&p0) = mesh.vertices.get(face.vertices[0]) else {
                 continue;
             };
-            let q0 = p0.as_dvec3() - center;
+            let d0 = p0.as_dvec3();
+            let q0 = d0 - center;
             for fan in 1..(len - 1) {
                 let (Some(&p1), Some(&p2)) = (
                     mesh.vertices.get(face.vertices[fan]),
@@ -307,13 +320,119 @@ pub fn validate_mesh_topology(mesh: &PolyMesh) -> TopologyReport {
                 ) else {
                     continue;
                 };
-                let q1 = p1.as_dvec3() - center;
-                let q2 = p2.as_dvec3() - center;
+                let d1 = p1.as_dvec3();
+                let d2 = p2.as_dvec3();
+                if sample_point.is_none() && (d1 - d0).cross(d2 - d0).length_squared() > 1e-20 {
+                    sample_point = Some((d0 + d1 + d2) / 3.0);
+                }
+                let q1 = d1 - center;
+                let q2 = d2 - center;
                 signed_vol6 += q0.dot(q1.cross(q2));
             }
         }
         let signed_vol = signed_vol6 / 6.0;
-        if signed_vol.is_finite() && signed_vol < -vol_eps {
+        if signed_vol.is_finite() {
+            closed_shells.push(ClosedShellInfo {
+                faces: comp,
+                min: comp_min,
+                max: comp_max,
+                sample_point: sample_point.unwrap_or(center),
+                signed_vol,
+                is_negative: signed_vol < -vol_eps,
+            });
+        }
+    }
+
+    let point_strictly_inside_shell = |pt: DVec3, shell: &ClosedShellInfo| -> bool {
+        let pad = ((shell.max - shell.min).length() * 1e-5).max(1e-7);
+        if pt.x < shell.min.x - pad
+            || pt.x > shell.max.x + pad
+            || pt.y < shell.min.y - pad
+            || pt.y > shell.max.y + pad
+            || pt.z < shell.min.z - pad
+            || pt.z > shell.max.z + pad
+        {
+            return false;
+        }
+        // Cast 3 non-axis-aligned rays and take majority odd-parity vote so edge/vertex grazes never flip parity.
+        let ray_dirs = [
+            DVec3::new(0.731_042, 0.517_813, 0.444_349).normalize(),
+            DVec3::new(-0.412_917, 0.809_341, 0.417_692).normalize(),
+            DVec3::new(0.389_541, -0.461_209, 0.797_210).normalize(),
+        ];
+        let mut inside_votes = 0usize;
+        for dir in ray_dirs {
+            let mut hits = 0usize;
+            for &fi in &shell.faces {
+                let face = &mesh.faces[fi];
+                let len = face.vertices.len();
+                if len < 3 {
+                    continue;
+                }
+                let Some(&v0) = mesh.vertices.get(face.vertices[0]) else {
+                    continue;
+                };
+                let a = v0.as_dvec3();
+                for fan in 1..(len - 1) {
+                    let (Some(&v1), Some(&v2)) = (
+                        mesh.vertices.get(face.vertices[fan]),
+                        mesh.vertices.get(face.vertices[fan + 1]),
+                    ) else {
+                        continue;
+                    };
+                    let b = v1.as_dvec3();
+                    let c = v2.as_dvec3();
+                    let e1 = b - a;
+                    let e2 = c - a;
+                    let h = dir.cross(e2);
+                    let det = e1.dot(h);
+                    if det.abs() < 1e-12 {
+                        continue;
+                    }
+                    let inv_det = 1.0 / det;
+                    let s = pt - a;
+                    let u = inv_det * s.dot(h);
+                    if !(0.0..=1.0).contains(&u) {
+                        continue;
+                    }
+                    let q = s.cross(e1);
+                    let v = inv_det * dir.dot(q);
+                    if v < 0.0 || u + v > 1.0 {
+                        continue;
+                    }
+                    let t = inv_det * e2.dot(q);
+                    if t > 1e-8 {
+                        hits += 1;
+                    }
+                }
+            }
+            if hits % 2 == 1 {
+                inside_votes += 1;
+            }
+        }
+        inside_votes >= 2
+    };
+
+    let mut inverted_shell_count = 0usize;
+    for (idx, shell) in closed_shells.iter().enumerate() {
+        if !shell.is_negative {
+            continue;
+        }
+        let mut pos_enclosing = 0usize;
+        let mut neg_enclosing = 0usize;
+        for (other_idx, other) in closed_shells.iter().enumerate() {
+            if other_idx == idx || other.signed_vol.abs() <= shell.signed_vol.abs() {
+                continue;
+            }
+            if point_strictly_inside_shell(shell.sample_point, other) {
+                if other.is_negative {
+                    neg_enclosing += 1;
+                } else {
+                    pos_enclosing += 1;
+                }
+            }
+        }
+        if pos_enclosing <= neg_enclosing {
             inverted_shell_count += 1;
         }
     }

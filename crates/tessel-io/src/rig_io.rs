@@ -30,6 +30,7 @@ fn strip_scene_specific_data(rig: &CharacterRig) -> CharacterRig {
     cleaned.node_bone_masks.clear();
     cleaned.unrigged_nodes.clear();
     cleaned.smooth_skinned_voxel_nodes.clear();
+    cleaned.skin_scope = None;
     cleaned.node_visibility.clear();
     cleaned.node_parent_overrides.clear();
     cleaned.node_transform_overrides.clear();

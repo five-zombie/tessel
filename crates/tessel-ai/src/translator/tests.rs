@@ -9971,30 +9971,35 @@ fn dp3_voxel_grouped_actions_and_direct_vox_export_roundtrip() {
 fn dp4_pl06_sdf_and_rope_rehoming_aliases_and_lowpoly_guards() {
     use crate::translator::dispatch::{legacy_to_grouped, resolve_grouped_tool_call};
 
-    // 1. Canonical grouped re-homing (`PL-06`):
-    //    - `mesh_sdf_cutout` -> `voxel` (`sdf_cutout`)
+    // 1. Canonical grouped re-homing (`PL-06`, `#17`):
+    //    - `mesh_sdf_cutout` -> `mesh_edit` (`sdf_cutout`)
     //    - `mesh_simulate_rope_whip` -> `character_rig` (`simulate_rope_whip`)
     assert_eq!(
         legacy_to_grouped("mesh_sdf_cutout"),
-        Some(("voxel", "sdf_cutout"))
+        Some(("mesh_edit", "sdf_cutout"))
     );
     assert_eq!(
         legacy_to_grouped("mesh_simulate_rope_whip"),
         Some(("character_rig", "simulate_rope_whip"))
     );
     // Backward-compatible hidden aliases remain operational:
-    let (alias_sdf, _) = resolve_grouped_tool_call("mesh_edit", &json!({ "action": "sdf_cutout" }))
+    let (alias_sdf_vox, _) = resolve_grouped_tool_call("voxel", &json!({ "action": "sdf_cutout" }))
         .unwrap()
         .unwrap();
-    assert_eq!(alias_sdf, "mesh_sdf_cutout");
+    assert_eq!(alias_sdf_vox, "mesh_sdf_cutout");
+    let (alias_sdf_create, _) =
+        resolve_grouped_tool_call("mesh_create", &json!({ "action": "sdf_cutout" }))
+            .unwrap()
+            .unwrap();
+    assert_eq!(alias_sdf_create, "mesh_sdf_cutout");
     let (alias_rope, _) =
         resolve_grouped_tool_call("mesh_create", &json!({ "action": "simulate_rope_whip" }))
             .unwrap()
             .unwrap();
     assert_eq!(alias_rope, "mesh_simulate_rope_whip");
 
-    // 2. Pure `LowPoly` tier rejects volumetric `mesh_bridge` (`voxel_remesh`) and `mesh_sdf_cutout`,
-    //    while allowing topological `edge_loop`.
+    // 2. Pure `LowPoly` tier rejects volumetric `mesh_bridge` (`voxel_remesh`), while allowing
+    //    `mesh_sdf_cutout` when within the `low-poly` 10,000-triangle ceiling (`#17`).
     let dir = std::env::temp_dir().join("tessel_dp4_pl06_guards_test");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -10042,23 +10047,24 @@ fn dp4_pl06_sdf_and_rope_rehoming_aliases_and_lowpoly_guards() {
         "mesh_bridge voxel_remesh must be rejected on pure LowPoly tier"
     );
 
-    // Volumetric SDF cutout is rejected in pure LowPoly tier.
-    let err_sdf = execute_tool_call(
-        "voxel",
+    // SDF cutout works cleanly inside pure LowPoly tier when under the 10,000-triangle ceiling (`#17`).
+    let ok_sdf = execute_tool_call(
+        "mesh_edit",
         &json!({
             "action": "sdf_cutout",
-            "kind": "box",
-            "host_size": [1.0, 1.0, 1.0],
-            "cutout_size": [0.4, 0.4, 0.4]
+            "cutout_kind": "box",
+            "host_half_extents": [1.0, 1.0, 1.0],
+            "cutout_center": [0.0, 0.0, 0.9],
+            "cutout_half_extents": [0.25, 0.25, 0.25],
+            "resolution": 8
         }),
         &mut scene,
         &mut history,
         &dir,
-    );
-    assert!(
-        err_sdf.is_err(),
-        "sdf_cutout must be rejected on pure LowPoly tier"
-    );
+    )
+    .expect("sdf_cutout under 10k triangles must succeed on LowPoly tier");
+    assert_eq!(ok_sdf["ok"], json!(true));
+    assert!(ok_sdf["triangles"].as_u64().unwrap() <= 10_000);
 
     // 3. RV-02 MCP voxel actions (`split_by_rig`, `flipbook_add_frame`, `flipbook_set_frame`, `flipbook_set_fps`).
     let mut vscene = SceneState::new();
@@ -13958,6 +13964,736 @@ fn issue12_live_http_mcp_defects_regression_suite() {
     assert!(
         turns_after["active_turns"].as_u64().unwrap() >= turns_before + 2,
         "saturated undo stack continue_on_error batch must still record history turns: {turns_after}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue17_live_qa_defects_regression_suite() {
+    let dir = std::env::temp_dir().join("tessel_issue17_qa_regression_suite");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // -------------------------------------------------------------------------
+    // 1. #17.1: TesselStudio multi-MainGroup rig auto-skinning isolation & floor clamping
+    // -------------------------------------------------------------------------
+    history
+        .execute(&mut scene, tessel_core::Command::SetStudioWorkspace(true))
+        .unwrap();
+
+    // Create unrelated highway MainGroup with static_trimesh circuit + street_props (exact #17 repro)
+    for (main_name, child_name, tf, collision) in [
+        (
+            "highway",
+            "assembled_circuit",
+            "low-poly",
+            Some("static_trimesh"),
+        ),
+        ("highway", "street_props", "low-poly", None),
+        ("qa_lab", "mesh_tests", "low-poly", None),
+        ("qa_lab", "voxel_tests", "voxel", None),
+    ] {
+        let mut req = json!({
+            "action": "create_studio_group",
+            "main_group_name": main_name,
+            "child_group_name": child_name,
+            "type_file": tf
+        });
+        if let Some(cp) = collision {
+            req["collision_profile"] = json!(cp);
+        }
+        execute_tool_call("scene_node", &req, &mut scene, &mut history, &dir).unwrap();
+    }
+
+    let circuit_gp = tessel_core::GroupPath::new("group-scenes/highway/assembled_circuit").unwrap();
+    assert_eq!(
+        scene.render_refs[&circuit_gp].collision_profile,
+        tessel_core::CollisionProfile::StaticTrimesh
+    );
+
+    let circuit_root = scene.render_refs[&circuit_gp].root_node_id.unwrap();
+    scene.selected_node = Some(circuit_root);
+    let road = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "primitive",
+            "name": "Road_N1",
+            "kind": "cube",
+            "size": [10.0, 0.2, 20.0],
+            "position": [0.0, -0.2, 10.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let road_id = road["node_id"].as_u64().unwrap();
+    let terrain = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "primitive",
+            "name": "Terrain_Slab",
+            "kind": "cube",
+            "size": [34.0, 0.2, 34.0],
+            "position": [0.0, -0.2, 0.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let terrain_id = terrain["node_id"].as_u64().unwrap();
+
+    // Street prop in unrelated MainGroup (collision_profile = None)
+    let props_gp = tessel_core::GroupPath::new("group-scenes/highway/street_props").unwrap();
+    scene.selected_node = scene.render_refs[&props_gp].root_node_id;
+    let lamp = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "primitive",
+            "name": "Lamp_Post",
+            "kind": "cylinder",
+            "size": [0.2, 4.0, 0.2],
+            "position": [5.0, 0.0, 5.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let lamp_id = lamp["node_id"].as_u64().unwrap();
+
+    // Character capsule in separate MainGroup (`group-scenes/qa_lab/mesh_tests`)
+    let qa_gp = tessel_core::GroupPath::new("group-scenes/qa_lab/mesh_tests").unwrap();
+    scene.selected_node = scene.render_refs[&qa_gp].root_node_id;
+    let body = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "primitive",
+            "name": "QA_RigBody",
+            "kind": "capsule",
+            "size": [0.4, 1.8, 0.4],
+            "position": [0.0, 0.0, 0.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let body_id = body["node_id"].as_u64().unwrap();
+
+    // Apply humanoid rig WITHOUT explicit scoping args -> defaults to active ChildGroup (`qa_lab/mesh_tests`)
+    let rig_res = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "apply_biped_rig", "preset": "humanoid" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("apply humanoid rig in studio workspace");
+    assert_eq!(rig_res["ok"], json!(true));
+    assert_eq!(
+        rig_res["scoped_groups"],
+        json!(["group-scenes/qa_lab/mesh_tests"])
+    );
+    assert_eq!(rig_res["skinned_node_ids"], json!([body_id]));
+
+    let road_w = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "inspect_weights", "node_name": "Road_N1" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(
+        road_w["skinned"],
+        json!(false),
+        "static_trimesh road must NEVER be auto-skinned: {road_w}"
+    );
+    assert_eq!(road_w["influences"], json!([]));
+
+    let lamp_w = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "inspect_weights", "node_name": "Lamp_Post" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(
+        lamp_w["skinned"],
+        json!(false),
+        "unrelated MainGroup prop must NEVER be auto-skinned: {lamp_w}"
+    );
+
+    let body_w = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "inspect_weights", "node_name": "QA_RigBody" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(body_w["skinned"], json!(true));
+    assert!(!body_w["influences"].as_array().unwrap().is_empty());
+
+    // Generate gait clip, play mid-stride, and clamp to floor -> must NOT launch +7m into sky!
+    execute_tool_call(
+        "character_anim",
+        &json!({
+            "action": "generate_gait_clip",
+            "name": "QA_Walk",
+            "species": "humanoid",
+            "speed_mps": 1.4
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("generate walk clip");
+    execute_tool_call(
+        "character_anim",
+        &json!({ "action": "set_playback_time", "clip_name": "QA_Walk", "time_secs": 0.25 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let clamped = execute_tool_call(
+        "character_anim",
+        &json!({
+            "action": "clamp_to_floor",
+            "floor_y": 0.0,
+            "surface_node_id": terrain_id,
+            "solve_foot_ik": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("clamp_to_floor");
+    let min_y_before = clamped["min_y_before"].as_f64().unwrap();
+    let delta_y = clamped["delta_y"].as_f64().unwrap();
+    assert!(
+        min_y_before > -1.0 && delta_y.abs() < 1.0,
+        "character_clamp_to_floor must only inspect character nodes (not swung 34m road/terrain): {clamped}"
+    );
+
+    // Explicit auto_skin=false, target_node_ids, and group_path scoping + Undo roundtrip
+    let no_skin = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "apply_biped_rig", "preset": "humanoid", "auto_skin": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(no_skin["skinned_node_ids"], json!([]));
+    assert_eq!(
+        execute_tool_call(
+            "character_rig",
+            &json!({ "action": "inspect_weights", "node_id": body_id }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap()["skinned"],
+        json!(false)
+    );
+    let explicit_ids = execute_tool_call(
+        "character_rig",
+        &json!({
+            "action": "apply_biped_rig",
+            "preset": "humanoid",
+            "target_node_ids": [body_id, road_id]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    // StaticTrimesh road_id is still excluded even if passed; body_id is skinned.
+    assert_eq!(explicit_ids["skinned_node_ids"], json!([body_id]));
+    assert_eq!(
+        execute_tool_call(
+            "character_rig",
+            &json!({ "action": "inspect_weights", "node_id": lamp_id }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap()["skinned"],
+        json!(false)
+    );
+    let explicit_gp = execute_tool_call(
+        "character_rig",
+        &json!({
+            "action": "apply_biped_rig",
+            "preset": "humanoid",
+            "group_path": "group-scenes/qa_lab/mesh_tests"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(explicit_gp["skinned_node_ids"], json!([body_id]));
+
+    // Undo / Redo roundtrip on apply_biped_rig preserves exact skin_scope & unrigged_nodes.
+    let scope_after_gp = scene
+        .character_rig
+        .as_ref()
+        .and_then(|r| r.skin_scope.clone());
+    history.undo(&mut scene).unwrap();
+    assert_eq!(
+        scene
+            .character_rig
+            .as_ref()
+            .and_then(|r| r.skin_scope.as_deref())
+            .map(|s| s.auto_skin_disabled),
+        Some(true),
+        "undo must restore prior target_node_ids scope"
+    );
+    history.redo(&mut scene).unwrap();
+    assert_eq!(
+        scene
+            .character_rig
+            .as_ref()
+            .and_then(|r| r.skin_scope.clone()),
+        scope_after_gp,
+        "redo must restore explicit group_path scope verbatim"
+    );
+
+    // Append a second sub-skeleton after auto_skin=false with explicit group_path -> skins appended group only!
+    execute_tool_call(
+        "character_rig",
+        &json!({ "action": "apply_biped_rig", "preset": "humanoid", "auto_skin": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let appended_gp = execute_tool_call(
+        "character_rig",
+        &json!({
+            "action": "apply_biped_rig",
+            "preset": "starter",
+            "append": true,
+            "prefix": "P2_",
+            "offset": [2.0, 0.0, 0.0],
+            "group_path": "group-scenes/qa_lab"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(appended_gp["skinned_node_ids"], json!([body_id]));
+    // Restore clean single humanoid rig scoped to qa_lab/mesh_tests for subsequent assertions.
+    execute_tool_call(
+        "character_rig",
+        &json!({
+            "action": "apply_biped_rig",
+            "preset": "humanoid",
+            "group_path": "group-scenes/qa_lab/mesh_tests"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // -------------------------------------------------------------------------
+    // 2. #17.2: voxel_convert_to_lowpoly (dual_contouring & greedy) on hollowed ellipsoid
+    // -------------------------------------------------------------------------
+    let vox_gp = tessel_core::GroupPath::new("group-scenes/qa_lab/voxel_tests").unwrap();
+    scene.selected_node = scene.render_refs[&vox_gp].root_node_id;
+    let vox_res = execute_tool_call(
+        "voxel",
+        &json!({ "action": "create_volume", "name": "HollowEllipsoid" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let vox_id = vox_res["node_id"].as_u64().unwrap();
+    execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "fill_ellipsoid",
+            "node_id": vox_id,
+            "center": [0, 5, 0],
+            "radii": [4.5, 4.5, 4.5],
+            "palette_index": 3
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "voxel",
+        &json!({ "action": "hollow", "node_id": vox_id, "thickness": 1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    for mode in ["dual_contouring", "greedy"] {
+        let conv = execute_tool_call(
+            "voxel",
+            &json!({
+                "action": "convert_to_lowpoly",
+                "node_id": vox_id,
+                "name": format!("Hollow_{mode}"),
+                "mode": mode
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        let mesh_id = conv["new_node_id"].as_u64().unwrap();
+        assert_eq!(conv["is_clean"], json!(true), "conv {mode}: {conv}");
+        assert_eq!(conv["non_manifold_edges"], json!(0), "conv {mode}: {conv}");
+        let topo = execute_tool_call(
+            "mesh_material",
+            &json!({ "action": "validate_topology", "node_id": mesh_id }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(
+            topo["report"]["non_manifold_edges"],
+            json!(0),
+            "{mode} hollowed ellipsoid must have 0 non-manifold edges: {topo}"
+        );
+        assert_eq!(
+            topo["report"]["inverted_shell_count"],
+            json!(0),
+            "{mode} hollowed ellipsoid cavity must not count as inverted shell: {topo}"
+        );
+        assert_eq!(
+            topo["report"]["is_clean"],
+            json!(true),
+            "{mode} hollowed ellipsoid must be clean: {topo}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. #17.3: mesh_sdf_cutout works in low-poly groups & exposed on mesh_edit
+    // -------------------------------------------------------------------------
+    // Note: scene.selected_node is currently inside the auto-created `low-poly` ChildGroup
+    // from voxel_convert_to_lowpoly above!
+    let grouped_tools = crate::tools::tool_definitions();
+    let mesh_edit_tool = grouped_tools
+        .iter()
+        .find(|t| t["name"] == "mesh_edit")
+        .expect("mesh_edit tool definition");
+    let mesh_edit_actions = mesh_edit_tool["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(
+        mesh_edit_actions.contains(&json!("sdf_cutout")),
+        "mesh_edit must publicly expose sdf_cutout"
+    );
+
+    let cut_res = execute_tool_call(
+        "mesh_edit",
+        &json!({
+            "action": "sdf_cutout",
+            "name": "LowPolyCylCutout",
+            "cutout_kind": "cylinder_fraction",
+            "fraction": 0.5,
+            "radius": 0.25
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("mesh_sdf_cutout must succeed inside low-poly ChildGroup under 10k triangles");
+    assert_eq!(cut_res["ok"], json!(true));
+    assert!(cut_res["triangles"].as_u64().unwrap() <= 10_000);
+    let cut_id = cut_res["node_id"].as_u64().unwrap();
+    let cut_topo = execute_tool_call(
+        "mesh_material",
+        &json!({ "action": "validate_topology", "node_id": cut_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(cut_topo["report"]["is_clean"], json!(true));
+
+    // Also callable via mesh_create(action="sdf_cutout") alias
+    let cut_alias = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "sdf_cutout",
+            "name": "AliasCutout",
+            "cutout_kind": "box",
+            "resolution": 8
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("mesh_create(sdf_cutout) alias");
+    assert_eq!(cut_alias["ok"], json!(true));
+
+    // Exceeding the 10,000-triangle low-poly ceiling gives accurate triangle error (never "cannot host PolyMesh").
+    let over_err = execute_tool_call(
+        "mesh_edit",
+        &json!({
+            "action": "sdf_cutout",
+            "cutout_kind": "cylinder_fraction",
+            "fraction": 0.5,
+            "radius": 0.25,
+            "resolution": 48
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    if let Err(err) = over_err {
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("cannot host PolyMesh"),
+            "tier rejection must not emit bogus 'cannot host PolyMesh' error: {msg}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. #17.4: scene_anim(set_node_keyframe) persists rotation_deg in scene_inspect_clip
+    // -------------------------------------------------------------------------
+    scene.selected_node = scene.render_refs[&qa_gp].root_node_id;
+    let sphere = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "QA_Sphere", "kind": "sphere", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let sphere_id = sphere["node_id"].as_u64().unwrap();
+    let set_kf = execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "set_node_keyframe",
+            "clip_name": "QA_SceneAnim",
+            "node_name": "QA_Sphere",
+            "time_secs": 2.0,
+            "translation": [0.0, 1.0, 0.0],
+            "rotation_deg": [0.0, 180.0, 0.0],
+            "interpolation": "ease_in_out"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let set_rot = set_kf["rotation_deg"].as_array().unwrap();
+    assert!((set_rot[1].as_f64().unwrap() - 180.0).abs() < 1e-2);
+
+    let inspected_clip = execute_tool_call(
+        "scene_anim",
+        &json!({ "action": "inspect_clip", "clip_name": "QA_SceneAnim" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let kf0 = &inspected_clip["node_transform_tracks"][0]["keyframes"][0];
+    let rot = kf0["rotation_deg"]
+        .as_array()
+        .expect("scene_inspect_clip must include rotation_deg");
+    assert!(rot[0].as_f64().unwrap().abs() < 1e-2);
+    assert!(
+        (rot[1].as_f64().unwrap() - 180.0).abs() < 1e-2,
+        "expected rotation_deg=[0, 180, 0], got {rot:?}"
+    );
+    assert!(rot[2].as_f64().unwrap().abs() < 1e-2);
+
+    // -------------------------------------------------------------------------
+    // 5. #17.5: project(undo) <-> tessel_change(history) lockstep sync
+    // -------------------------------------------------------------------------
+    let hist_before = execute_tool_call(
+        "tessel_change",
+        &json!({ "action": "history", "history_action": "inspect" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(hist_before["can_undo"], json!(true));
+    let turns_before = hist_before["active_turns"].as_u64().unwrap();
+    assert!(turns_before > 0);
+
+    let undo_res = execute_tool_call(
+        "project",
+        &json!({ "action": "undo" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(undo_res["ok"], json!(true));
+    let hist_after = execute_tool_call(
+        "tessel_change",
+        &json!({ "action": "history", "history_action": "inspect" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(
+        hist_after["active_turns"].as_u64().unwrap(),
+        turns_before - 1,
+        "project(undo) and tessel_change(history) must stay in lockstep"
+    );
+    assert_eq!(hist_after["can_redo"], json!(true));
+
+    // -------------------------------------------------------------------------
+    // 6. #17.6: mesh_paint_spot telemetry & bake_spring_bones distinct errors
+    // -------------------------------------------------------------------------
+    let paint_hit = execute_tool_call(
+        "mesh_material",
+        &json!({
+            "action": "paint_spot",
+            "node_id": sphere_id,
+            "space": "local",
+            "point": [0.0, 0.5, 0.5],
+            "normal": [0.0, 0.0, 1.0],
+            "radius_world": 0.25,
+            "palette_index": 3
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(paint_hit["space"], json!("local"));
+    assert!(paint_hit["painted_pixels"].as_u64().unwrap() > 0);
+    assert_eq!(paint_hit["covered_texels"], paint_hit["painted_pixels"]);
+    assert_eq!(paint_hit["hit"], json!(true));
+
+    let paint_miss = execute_tool_call(
+        "mesh_material",
+        &json!({
+            "action": "paint_spot",
+            "node_id": sphere_id,
+            "space": "world",
+            "point": [99.0, 99.0, 99.0],
+            "normal": [0.0, 1.0, 0.0],
+            "radius_world": 0.1,
+            "palette_index": 3
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(paint_miss["space"], json!("world"));
+    assert_eq!(paint_miss["painted_pixels"], json!(0));
+    assert_eq!(paint_miss["covered_texels"], json!(0));
+    assert_eq!(paint_miss["hit"], json!(false));
+    assert!(
+        !paint_miss["warnings"].as_array().unwrap().is_empty(),
+        "zero-pixel paint stroke must include a diagnostic warning"
+    );
+
+    // bake_spring_bones: distinct errors for invalid clip vs missing spring_stiffness
+    let err_bad_clip = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "bake_spring_bones", "clip_name": "NonexistentClip" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_bad_clip.contains("unknown animation clip"),
+        "expected invalid clip error, got: {err_bad_clip}"
+    );
+
+    let err_bad_idx = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "bake_spring_bones", "clip_index": 99 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_bad_idx.contains("clip index 99 not found")
+            && !err_bad_idx.contains("spring_stiffness"),
+        "expected distinct invalid clip_index error, got: {err_bad_idx}"
+    );
+
+    let err_no_springs = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "bake_spring_bones", "clip_index": 0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_no_springs.contains("spring_stiffness > 0")
+            && !err_no_springs.contains("or invalid clip_index"),
+        "expected distinct missing spring bones error, got: {err_no_springs}"
+    );
+
+    // Configure spring_stiffness > 0 on Head bone (4) -> bake succeeds cleanly
+    execute_tool_call(
+        "character_rig",
+        &json!({
+            "action": "set_bone_properties",
+            "bone_id": 4,
+            "spring_stiffness": 20.0,
+            "spring_damping": 3.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let baked_spring = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "bake_spring_bones", "clip_index": 0, "fps": 12.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("bake_spring_bones succeeds once spring_stiffness > 0");
+    assert_eq!(baked_spring["ok"], json!(true));
+    assert_eq!(baked_spring["spring_bones_baked"], json!(1));
+
+    // When no character rig exists at all, bake_spring_bones reports 'no character rig applied' even with clip_name.
+    let mut empty_scene = SceneState::new();
+    let mut empty_history = HistoryStack::new();
+    let err_no_rig = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "bake_spring_bones", "clip_name": "Walk" }),
+        &mut empty_scene,
+        &mut empty_history,
+        &dir,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_no_rig.contains("no character rig applied"),
+        "expected missing rig error before clip lookup, got: {err_no_rig}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

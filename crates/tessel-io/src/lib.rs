@@ -382,6 +382,11 @@ pub(crate) fn prepare_scene_for_export<'a>(
             rig.unrigged_nodes.retain(|id| subtree.contains(id));
             rig.smooth_skinned_voxel_nodes
                 .retain(|id| subtree.contains(id));
+            if let Some(scope) = rig.skin_scope.as_mut() {
+                scope
+                    .explicit_skinned_nodes
+                    .retain(|id| subtree.contains(id));
+            }
             rig.node_bone_masks.retain(|id, _| subtree.contains(id));
             rig.node_visibility.retain(|id, _| keep_nodes.contains(id));
             rig.node_transform_overrides
@@ -398,19 +403,15 @@ pub(crate) fn prepare_scene_for_export<'a>(
                     .retain(|t| keep_nodes.contains(&t.node));
                 clip.morph_tracks.retain(|t| subtree.contains(&t.node));
             }
-            // Strip unused skeleton & bone clips when exporting an unrigged prop with selected_only,
-            // unless retained parent-switch tracks/overrides reference skeleton bones.
+        }
+        // Strip unused skeleton & bone clips when exporting an unrigged prop with selected_only,
+        // unless retained parent-switch tracks/overrides reference skeleton bones.
+        let strip_unused_rig = cloned.character_rig.as_ref().map(|rig| {
             let any_skinned_geom = cloned
                 .voxel_volumes
                 .keys()
-                .map(|&id| (id, tessel_core::NodeKind::VoxelVolume))
-                .chain(
-                    cloned
-                        .lowpoly_meshes
-                        .keys()
-                        .map(|&id| (id, tessel_core::NodeKind::PolyMesh)),
-                )
-                .any(|(id, kind)| rig.should_skin_node_with_kind(id, kind));
+                .chain(cloned.lowpoly_meshes.keys())
+                .any(|&id| rig.should_skin_node_in_scene(&cloned, id));
             let any_bone_parent_switch = rig
                 .node_parent_overrides
                 .values()
@@ -426,15 +427,19 @@ pub(crate) fn prepare_scene_for_export<'a>(
                     || !c.node_transform_tracks.is_empty()
                     || !c.morph_tracks.is_empty()
             });
-            if !any_skinned_geom && rig.bindings.is_empty() && !any_bone_parent_switch {
-                if !any_node_anim && rig.morph_weights.is_empty() {
-                    cloned.character_rig = None;
-                } else {
-                    // Keep node-level/morph tracks only, without leaking unused skeleton bones or bone clips.
-                    rig.bones.clear();
-                    for clip in &mut rig.animations {
-                        clip.channels.clear();
-                    }
+            (
+                !any_skinned_geom && rig.bindings.is_empty() && !any_bone_parent_switch,
+                !any_node_anim && rig.morph_weights.is_empty(),
+            )
+        });
+        if let Some((true, drop_all)) = strip_unused_rig {
+            if drop_all {
+                cloned.character_rig = None;
+            } else if let Some(rig) = cloned.character_rig.as_mut() {
+                // Keep node-level/morph tracks only, without leaking unused skeleton bones or bone clips.
+                rig.bones.clear();
+                for clip in &mut rig.animations {
+                    clip.channels.clear();
                 }
             }
         }

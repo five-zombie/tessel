@@ -237,7 +237,7 @@ pub(super) fn show_character_rig_section(
                             id: n.id,
                             name: n.name.clone(),
                             kind: n.kind,
-                            active_in_rig: rig.should_skin_node_with_kind(n.id, n.kind),
+                            active_in_rig: rig.should_skin_node_in_scene(scene, n.id),
                             bound_bone,
                             voxel_smooth: rig.is_voxel_smooth_skinned(n.id),
                         }
@@ -698,7 +698,7 @@ pub(super) fn show_character_rig_section(
                 let selected_skinned = scene
                     .character_rig
                     .as_ref()
-                    .is_some_and(|r| r.should_skin_node_with_kind(selected_id, node_kind));
+                    .is_some_and(|r| r.should_skin_node_in_scene(scene, selected_id));
                 let node_tier = scene
                     .render_ref_for_node(selected_id)
                     .map(|r| r.type_file)

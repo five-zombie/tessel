@@ -2416,7 +2416,6 @@ pub fn show_mesh_deformers_and_pipeline_section(
         .map(|e| e.type_file)
         .unwrap_or_else(|| scene.single_asset_type_file());
     let tier_max_tris = Some(node_tier.max_triangles_per_mesh()).filter(|&c| c > 0);
-    let allow_sdf_cutout = !node_tier.is_poly() || node_tier.allows_volumetric_sdf_remesh();
     let allow_morph_bake = !node_tier.is_poly() || node_tier.allows_morph_targets();
 
     ui.add_space(4.0);
@@ -2537,160 +2536,149 @@ pub fn show_mesh_deformers_and_pipeline_section(
     });
 
     ui.add_space(4.0);
-    // 2f. SDF Cutout (`PL-07`, strictly gated by `tier.allows_volumetric_sdf_remesh()`)
+    // 2f. SDF Cutout (`PL-07`, `#17` — enabled on all Poly tiers within `tier_max_tris`)
     ui.label(
         RichText::new("SDF Cutout")
             .strong()
             .size(11.0)
             .color(tokens::ON_SURFACE),
     );
-    if !allow_sdf_cutout {
-        ui.label(
-            RichText::new(
-                "SDF Cutout requires Low-Mid-Poly or higher tier (volumetric SDF remesh is disabled on Low-Poly).",
-            )
-            .size(9.5)
-            .color(tokens::ON_SURFACE_VARIANT),
+    ui.horizontal_wrapped(|ui| {
+        for (kind_id, lbl) in [
+            (0u8, "Box"),
+            (1, "Cyl"),
+            (2, "Sphere"),
+            (3, "Organic"),
+            (4, "Slit"),
+        ] {
+            if ui
+                .selectable_label(st.sdf_cut_kind == kind_id, lbl)
+                .clicked()
+            {
+                st.sdf_cut_kind = kind_id;
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for face in ALL_CUTOUT_FACES {
+            if ui
+                .selectable_label(st.sdf_face == face, face.as_str())
+                .clicked()
+            {
+                st.sdf_face = face;
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.sdf_radius)
+                .speed(0.01)
+                .range(0.02..=5.0)
+                .prefix("Rad "),
         );
-    }
-    ui.add_enabled_ui(allow_sdf_cutout, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for (kind_id, lbl) in [
-                (0u8, "Box"),
-                (1, "Cyl"),
-                (2, "Sphere"),
-                (3, "Organic"),
-                (4, "Slit"),
-            ] {
-                if ui
-                    .selectable_label(st.sdf_cut_kind == kind_id, lbl)
-                    .clicked()
-                {
-                    st.sdf_cut_kind = kind_id;
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            for face in ALL_CUTOUT_FACES {
-                if ui
-                    .selectable_label(st.sdf_face == face, face.as_str())
-                    .clicked()
-                {
-                    st.sdf_face = face;
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
+        if st.sdf_cut_kind == 1 || st.sdf_cut_kind == 2 {
             ui.add(
-                egui::DragValue::new(&mut st.sdf_radius)
-                    .speed(0.01)
-                    .range(0.02..=5.0)
-                    .prefix("Rad "),
+                egui::DragValue::new(&mut st.sdf_fraction)
+                    .speed(0.02)
+                    .range(0.05..=0.95)
+                    .prefix("Frac "),
             );
-            if st.sdf_cut_kind == 1 || st.sdf_cut_kind == 2 {
-                ui.add(
-                    egui::DragValue::new(&mut st.sdf_fraction)
-                        .speed(0.02)
-                        .range(0.05..=0.95)
-                        .prefix("Frac "),
-                );
-            }
-            ui.add(
-                egui::DragValue::new(&mut st.sdf_smooth_k)
-                    .speed(0.005)
-                    .range(0.0..=1.0)
-                    .prefix("Smooth "),
-            );
-            ui.add(
-                egui::DragValue::new(&mut st.sdf_resolution)
-                    .range(8..=tessel_core::math::MAX_SDF_LOCAL_AXIS_RES)
-                    .prefix("Res "),
-            );
-            ui.checkbox(&mut st.sdf_replace, "Replace")
-                .on_hover_text("Replace selected mesh instead of creating a new cutout block");
-            if ui.small_button("Apply").clicked() {
-                if let Some(mesh) = scene.lowpoly_meshes.get(&node_id).cloned() {
-                    let (lo, hi) = mesh.bounds();
-                    let host_center = (lo + hi) * 0.5;
-                    let host_half_extents = ((hi - lo) * 0.5).max(Vec3::splat(0.05));
-                    let (u_ax, v_ax, n_ax) = st.sdf_face.basis();
-                    let u_ext = u_ax.abs().dot(host_half_extents).max(0.05);
-                    let v_ext = v_ax.abs().dot(host_half_extents).max(0.05);
-                    let face_dist = st.sdf_face.face_coord(host_half_extents);
-                    let face_pos = n_ax * (face_dist * 0.75);
-                    let rad = st.sdf_radius.max(0.02);
-                    let cutout = match st.sdf_cut_kind {
-                        1 => tessel_core::math::SdfCutoutKind::CylinderFraction {
-                            face_axis: st.sdf_face,
-                            center_uv: [0.0, 0.0],
-                            radius: rad,
-                            fraction: st.sdf_fraction.clamp(0.05, 0.95),
-                            axis_length: (v_ext * 1.4).max(0.1),
-                        },
-                        2 => tessel_core::math::SdfCutoutKind::SphereFraction {
-                            face_axis: st.sdf_face,
-                            center_uv: [0.0, 0.0],
-                            radius: rad,
-                            fraction: st.sdf_fraction.clamp(0.05, 0.95),
-                        },
-                        3 => tessel_core::math::SdfCutoutKind::Organic {
-                            base: Box::new(tessel_core::math::OrganicCutoutBase::Sphere {
-                                center: face_pos,
-                                radius: rad,
-                            }),
-                            noise_amplitude: (rad * 0.25).max(0.02),
-                            noise_frequency: 3.0,
-                            octaves: 3,
-                            seed: 42,
-                        },
-                        4 => tessel_core::math::SdfCutoutKind::ThinSlit {
-                            curve_points: vec![
-                                face_pos - u_ax * (u_ext * 0.55),
-                                face_pos + u_ax * (u_ext * 0.55),
-                            ],
-                            slit_width: (rad * 0.25).clamp(0.02, 0.5),
-                            depth: (rad * 0.8).max(0.04),
-                        },
-                        _ => tessel_core::math::SdfCutoutKind::Box {
+        }
+        ui.add(
+            egui::DragValue::new(&mut st.sdf_smooth_k)
+                .speed(0.005)
+                .range(0.0..=1.0)
+                .prefix("Smooth "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.sdf_resolution)
+                .range(8..=tessel_core::math::MAX_SDF_LOCAL_AXIS_RES)
+                .prefix("Res "),
+        );
+        ui.checkbox(&mut st.sdf_replace, "Replace")
+            .on_hover_text("Replace selected mesh instead of creating a new cutout block");
+        if ui.small_button("Apply").clicked() {
+            if let Some(mesh) = scene.lowpoly_meshes.get(&node_id).cloned() {
+                let (lo, hi) = mesh.bounds();
+                let host_center = (lo + hi) * 0.5;
+                let host_half_extents = ((hi - lo) * 0.5).max(Vec3::splat(0.05));
+                let (u_ax, v_ax, n_ax) = st.sdf_face.basis();
+                let u_ext = u_ax.abs().dot(host_half_extents).max(0.05);
+                let v_ext = v_ax.abs().dot(host_half_extents).max(0.05);
+                let face_dist = st.sdf_face.face_coord(host_half_extents);
+                let face_pos = n_ax * (face_dist * 0.75);
+                let rad = st.sdf_radius.max(0.02);
+                let cutout = match st.sdf_cut_kind {
+                    1 => tessel_core::math::SdfCutoutKind::CylinderFraction {
+                        face_axis: st.sdf_face,
+                        center_uv: [0.0, 0.0],
+                        radius: rad,
+                        fraction: st.sdf_fraction.clamp(0.05, 0.95),
+                        axis_length: (v_ext * 1.4).max(0.1),
+                    },
+                    2 => tessel_core::math::SdfCutoutKind::SphereFraction {
+                        face_axis: st.sdf_face,
+                        center_uv: [0.0, 0.0],
+                        radius: rad,
+                        fraction: st.sdf_fraction.clamp(0.05, 0.95),
+                    },
+                    3 => tessel_core::math::SdfCutoutKind::Organic {
+                        base: Box::new(tessel_core::math::OrganicCutoutBase::Sphere {
                             center: face_pos,
-                            half_extents: Vec3::splat(rad),
-                            corner_radius: st.sdf_smooth_k.min(rad * 0.4),
-                        },
-                    };
-                    match tessel_core::math::generate_sdf_cutout_mesh(
-                        &tessel_core::math::SdfCutoutParams {
-                            host_center,
-                            host_half_extents,
-                            cutout,
-                            smooth_k: st.sdf_smooth_k,
-                            local_resolution: st.sdf_resolution,
-                            material: scene.active_color,
-                            max_triangles: tier_max_tris,
-                        },
-                    ) {
-                        Ok(res) => {
-                            let base_name = scene
-                                .nodes
-                                .get(&node_id)
-                                .map(|n| format!("{}_SdfCutout", n.name))
-                                .unwrap_or_else(|| "SdfCutoutBox".to_string());
-                            commit_generated_mesh_for_node(
-                                ui.ctx(),
-                                history,
-                                scene,
-                                node_id,
-                                base_name,
-                                res.mesh,
-                                st.sdf_replace,
-                            );
-                        }
-                        Err(err) => {
-                            super::push_ui_error(ui.ctx(), format!("SDF Cutout failed: {err}"));
-                        }
+                            radius: rad,
+                        }),
+                        noise_amplitude: (rad * 0.25).max(0.02),
+                        noise_frequency: 3.0,
+                        octaves: 3,
+                        seed: 42,
+                    },
+                    4 => tessel_core::math::SdfCutoutKind::ThinSlit {
+                        curve_points: vec![
+                            face_pos - u_ax * (u_ext * 0.55),
+                            face_pos + u_ax * (u_ext * 0.55),
+                        ],
+                        slit_width: (rad * 0.25).clamp(0.02, 0.5),
+                        depth: (rad * 0.8).max(0.04),
+                    },
+                    _ => tessel_core::math::SdfCutoutKind::Box {
+                        center: face_pos,
+                        half_extents: Vec3::splat(rad),
+                        corner_radius: st.sdf_smooth_k.min(rad * 0.4),
+                    },
+                };
+                match tessel_core::math::generate_sdf_cutout_mesh(
+                    &tessel_core::math::SdfCutoutParams {
+                        host_center,
+                        host_half_extents,
+                        cutout,
+                        smooth_k: st.sdf_smooth_k,
+                        local_resolution: st.sdf_resolution,
+                        material: scene.active_color,
+                        max_triangles: tier_max_tris,
+                    },
+                ) {
+                    Ok(res) => {
+                        let base_name = scene
+                            .nodes
+                            .get(&node_id)
+                            .map(|n| format!("{}_SdfCutout", n.name))
+                            .unwrap_or_else(|| "SdfCutoutBox".to_string());
+                        commit_generated_mesh_for_node(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            node_id,
+                            base_name,
+                            res.mesh,
+                            st.sdf_replace,
+                        );
+                    }
+                    Err(err) => {
+                        super::push_ui_error(ui.ctx(), format!("SDF Cutout failed: {err}"));
                     }
                 }
             }
-        });
+        }
     });
 
     ui.add_space(4.0);

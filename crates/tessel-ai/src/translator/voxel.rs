@@ -830,17 +830,39 @@ pub(super) fn execute(
                 tessel_core::GroupTypeFile::LowPoly,
             )?;
             let new_id = scene.selected_node;
-            let (vertices, faces, triangles, out_smooth) = new_id
+            let (vertices, faces, triangles, out_smooth, topo) = new_id
                 .and_then(|nid| scene.lowpoly_meshes.get(&nid))
                 .map(|m| {
+                    let rep = tessel_core::validate_mesh_topology(m);
                     (
                         m.vertices.len(),
                         m.faces.len(),
                         m.triangle_count(),
                         m.smooth_shading,
+                        Some(rep),
                     )
                 })
-                .unwrap_or((0, 0, 0, false));
+                .unwrap_or((0, 0, 0, false, None));
+            let mut warnings: Vec<Value> = guard_report
+                .warnings
+                .iter()
+                .filter_map(|w| serde_json::to_value(w).ok())
+                .collect();
+            if let Some(ref rep) = topo {
+                if !rep.is_clean {
+                    warnings.push(json!({
+                        "code": "TOPOLOGY_WARNING",
+                        "message": format!(
+                            "converted mesh topology is not clean (non_manifold_edges={}, inconsistent_winding_edges={}, inverted_shell_count={}, sliver_triangles={}, degenerate_normals={})",
+                            rep.non_manifold_edges,
+                            rep.inconsistent_winding_edges,
+                            rep.inverted_shell_count,
+                            rep.sliver_triangles,
+                            rep.degenerate_normals
+                        )
+                    }));
+                }
+            }
             let mut resp = json!({
                 "ok": true,
                 "new_node_id": new_id.map(|n| n.0),
@@ -850,10 +872,12 @@ pub(super) fn execute(
                 "vertices": vertices,
                 "faces": faces,
                 "triangles": triangles,
+                "is_clean": topo.as_ref().is_none_or(|r| r.is_clean),
+                "non_manifold_edges": topo.as_ref().map_or(0, |r| r.non_manifold_edges),
                 "polyguard": super::mesh_csg_uv::polyguard_summary_json(&guard_report)
             });
-            if !guard_report.warnings.is_empty() {
-                resp["warnings"] = json!(guard_report.warnings);
+            if !warnings.is_empty() {
+                resp["warnings"] = json!(warnings);
             }
             Ok(resp)
         }

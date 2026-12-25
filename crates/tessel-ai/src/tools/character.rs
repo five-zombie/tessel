@@ -31,7 +31,7 @@ pub(super) fn character_tools() -> Vec<Value> {
         }),
         json!({
             "name": "character_apply_biped_rig",
-            "description": "Apply a humanoid skeleton rig (Right-Handed +Y Up, +Z Front: Left=+X, Right=-X). Pass preset='starter' (default, 7 bones) or preset='humanoid' (19-bone 1:1 humanoid). For multi-character scenes, pass append=true with prefix (e.g. 'P2_'), offset [x,y,z], and yaw_deg (e.g. 180) to spawn an additional prefixed skeleton into the active rig in 1 call and receive its bone_ids map.",
+            "description": "Apply a humanoid skeleton rig (Right-Handed +Y Up, +Z Front: Left=+X, Right=-X). Pass preset='starter' (default, 7 bones) or preset='humanoid' (19-bone 1:1 humanoid). Supports explicit skinning scoping via 'group_path', 'target_node_ids', and 'auto_skin' (default true). In .tesselstudio scenes, defaults to scoping auto-skinning to the active character's ChildGroup while automatically excluding static_trimesh and unrelated MainGroups. For multi-character scenes, pass append=true with prefix (e.g. 'P2_'), offset [x,y,z], and yaw_deg (e.g. 180) to spawn an additional prefixed skeleton into the active rig in 1 call and receive its bone_ids map.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -40,7 +40,10 @@ pub(super) fn character_tools() -> Vec<Value> {
                     "prefix": { "type": "string", "description": "Bone name prefix when append=true (e.g. 'P2_')" },
                     "offset": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World-space root translation [x, y, z] for appended sub-skeleton" },
                     "yaw_deg": { "type": "number", "description": "Yaw rotation in degrees around +Y applied to the appended sub-skeleton's Root rest orientation (so child rotations remain character-local)" },
-                    "include_default_clips": { "type": "boolean", "description": "Include default Idle & Walk animation clips (default true). Pass false to start with 0 default clips (or skip remapping Idle & Walk when append=true)." }
+                    "include_default_clips": { "type": "boolean", "description": "Include default Idle & Walk animation clips (default true). Pass false to start with 0 default clips (or skip remapping Idle & Walk when append=true)." },
+                    "group_path": { "type": "string", "description": "Optional .tesselstudio ChildGroup or MainGroup path (e.g. 'group-scenes/qa_lab/mesh_tests') scoping auto-skinning strictly to meshes inside that group (excluding static_trimesh)." },
+                    "target_node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1, "description": "Optional explicit allowlist of scene node IDs to be skinned by this rig (marks all other PolyMesh nodes unrigged; excludes static_trimesh)." },
+                    "auto_skin": { "type": "boolean", "description": "Enable automatic skinning for scoped character meshes (default true). Pass false to attach the skeleton without auto-skinning any meshes." }
                 }
             }
         }),

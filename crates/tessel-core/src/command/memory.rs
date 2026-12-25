@@ -129,6 +129,16 @@ pub fn estimate_character_rig_bytes(rig: &CharacterRig) -> usize {
         .saturating_add(rig.sockets.len().saturating_mul(96))
         .saturating_add(rig.bone_groups.len().saturating_mul(64))
         .saturating_add(rig.pose_library.len().saturating_mul(128));
+    if let Some(scope) = rig.skin_scope.as_deref() {
+        bytes = bytes
+            .saturating_add(size_of::<crate::character::RigSkinScope>())
+            .saturating_add(scope.explicit_skinned_nodes.len().saturating_mul(16));
+        for gp in &scope.target_group_paths {
+            bytes = bytes
+                .saturating_add(size_of::<crate::scene::GroupPath>())
+                .saturating_add(gp.as_str().len());
+        }
+    }
     for clip in &rig.animations {
         bytes = bytes.saturating_add(estimate_animation_clip_bytes(clip));
     }

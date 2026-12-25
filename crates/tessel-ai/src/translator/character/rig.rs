@@ -31,11 +31,13 @@ pub(super) fn execute(
         history,
         allowed_export_dir,
         active_workspace,
+        target_group,
     } = ctx;
     let scene = &mut **scene;
     let history = &mut **history;
     let allowed_export_dir: &Path = allowed_export_dir;
     let active_workspace = *active_workspace;
+    let target_group = *target_group;
     let is_ws = active_workspace.is_some();
     match name {
         "character_create_bone_grid" => {
@@ -125,6 +127,102 @@ pub(super) fn execute(
             let append = parse_opt_bool_default(args, "append", false)?;
             let include_default_clips =
                 parse_opt_bool_default(args, "include_default_clips", true)?;
+            let auto_skin_explicit = args.get("auto_skin").is_some_and(|v| !v.is_null());
+            let auto_skin = parse_opt_bool_default(args, "auto_skin", true)?;
+            let explicit_group_path = match parse_opt_str(args, "group_path")? {
+                None => None,
+                Some(raw) => {
+                    let gp = tessel_core::GroupPath::new(raw.trim())?;
+                    let exists = scene.render_refs.contains_key(&gp)
+                        || (gp.is_studio_main_group()
+                            && scene
+                                .render_refs
+                                .keys()
+                                .any(|k| k.studio_main_group().as_ref() == Some(&gp)));
+                    if !exists {
+                        return Err(AiError::InvalidArguments(format!(
+                            "group_path '{}' not found in scene render_refs",
+                            gp.as_str()
+                        )));
+                    }
+                    Some(gp)
+                }
+            };
+            let target_node_ids: Option<Vec<NodeId>> = match args.get("target_node_ids") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'target_node_ids' must be an array of positive integers".into(),
+                        )
+                    })?;
+                    if arr.is_empty() {
+                        return Err(AiError::InvalidArguments(
+                            "'target_node_ids' must not be empty (pass auto_skin=false for zero skinned nodes)"
+                                .into(),
+                        ));
+                    }
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let raw = item.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+                            AiError::InvalidArguments(
+                                "'target_node_ids' entries must be integers >= 1".into(),
+                            )
+                        })?;
+                        let nid = NodeId(raw);
+                        if !scene.nodes.contains_key(&nid) {
+                            return Err(AiError::InvalidArguments(format!(
+                                "target_node_ids entry {} not found in scene",
+                                nid.0
+                            )));
+                        }
+                        if !out.contains(&nid) {
+                            out.push(nid);
+                        }
+                    }
+                    Some(out)
+                }
+            };
+            if !auto_skin && (target_node_ids.is_some() || explicit_group_path.is_some()) {
+                return Err(AiError::InvalidArguments(
+                    "cannot combine auto_skin=false with 'target_node_ids' or 'group_path'".into(),
+                ));
+            }
+            let effective_group = explicit_group_path.as_ref().or(target_group);
+            let has_explicit_scope =
+                explicit_group_path.is_some() || target_node_ids.is_some() || auto_skin_explicit;
+
+            let collect_scope_telemetry = |scene: &SceneState| -> (Vec<String>, Vec<u64>, usize) {
+                let Some(rig) = scene.character_rig.as_ref() else {
+                    return (Vec::new(), Vec::new(), scene.lowpoly_meshes.len());
+                };
+                let scoped_groups: Vec<String> = rig
+                    .skin_scope
+                    .as_deref()
+                    .map(|s| {
+                        s.target_group_paths
+                            .iter()
+                            .map(|g| g.as_str().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut skinned_ids = Vec::new();
+                let mut excluded_meshes = 0usize;
+                for &nid in scene.lowpoly_meshes.keys() {
+                    if rig.should_skin_node_in_scene(scene, nid) {
+                        skinned_ids.push(nid.0);
+                    } else {
+                        excluded_meshes += 1;
+                    }
+                }
+                for &nid in scene.voxel_volumes.keys() {
+                    if rig.should_skin_node_in_scene(scene, nid) {
+                        skinned_ids.push(nid.0);
+                    }
+                }
+                (scoped_groups, skinned_ids, excluded_meshes)
+            };
+
             if append {
                 let template = match preset {
                     "starter" => tessel_core::CharacterRig::biped_template(),
@@ -144,6 +242,17 @@ pub(super) fn execute(
                 let base_rig_clips: Vec<String>;
                 let base_id = if let Some(rig) = scene.character_rig.as_ref() {
                     base_rig_clips = rig.animations.iter().map(|c| c.name.clone()).collect();
+                    if has_explicit_scope || scene.is_studio_workspace() {
+                        let mut scoped = rig.clone();
+                        scoped.configure_scene_auto_skin_scope(
+                            scene,
+                            effective_group,
+                            target_node_ids.as_deref(),
+                            auto_skin,
+                            true,
+                        );
+                        cmds.push(Command::SetCharacterRig { rig: Some(scoped) });
+                    }
                     match rig.bones.iter().map(|b| b.id.0).max() {
                         Some(m) => m.checked_add(1).ok_or_else(|| {
                             AiError::InvalidArguments("bone id space exhausted".into())
@@ -151,21 +260,12 @@ pub(super) fn execute(
                         None => 0,
                     }
                 } else {
-                    let (base_tmpl, base_cmd) = match preset {
-                        "starter" => (
-                            tessel_core::CharacterRig::biped_template(),
-                            Command::ApplyBipedRig,
-                        ),
-                        _ => (
-                            tessel_core::CharacterRig::humanoid_template(),
-                            Command::ApplyHumanoidRig,
-                        ),
+                    let mut base_tmpl = match preset {
+                        "starter" => tessel_core::CharacterRig::biped_template(),
+                        _ => tessel_core::CharacterRig::humanoid_template(),
                     };
-                    cmds.push(base_cmd);
                     if !include_default_clips {
-                        for _ in 0..base_tmpl.animations.len() {
-                            cmds.push(Command::RemoveAnimationClip { clip_index: 0 });
-                        }
+                        base_tmpl.animations.clear();
                         base_rig_clips = Vec::new();
                     } else {
                         base_rig_clips = base_tmpl
@@ -174,12 +274,23 @@ pub(super) fn execute(
                             .map(|c| c.name.clone())
                             .collect();
                     }
-                    match base_tmpl.bones.iter().map(|b| b.id.0).max() {
+                    base_tmpl.configure_scene_auto_skin_scope(
+                        scene,
+                        effective_group,
+                        target_node_ids.as_deref(),
+                        auto_skin,
+                        false,
+                    );
+                    let next_base_id = match base_tmpl.bones.iter().map(|b| b.id.0).max() {
                         Some(m) => m.checked_add(1).ok_or_else(|| {
                             AiError::InvalidArguments("bone id space exhausted".into())
                         })?,
                         None => 0,
-                    }
+                    };
+                    cmds.push(Command::SetCharacterRig {
+                        rig: Some(base_tmpl),
+                    });
+                    next_base_id
                 };
                 let mut id_map = std::collections::BTreeMap::new();
                 let mut bone_ids_json = serde_json::Map::new();
@@ -237,49 +348,73 @@ pub(super) fn execute(
                     }
                 }
                 history.execute(scene, Command::Transaction(cmds))?;
+                let (scoped_groups, skinned_node_ids, excluded_node_count) =
+                    collect_scope_telemetry(scene);
                 return Ok(json!({
                     "ok": true,
                     "preset": preset,
                     "appended": true,
                     "bones_added": count,
-                    "bone_ids": bone_ids_json
+                    "bone_ids": bone_ids_json,
+                    "auto_skin": auto_skin,
+                    "scoped_groups": scoped_groups,
+                    "skinned_node_ids": skinned_node_ids,
+                    "excluded_node_count": excluded_node_count
                 }));
             }
-            let (apply_cmd, bones, default_clips) = match preset {
-                "starter" => (
-                    Command::ApplyBipedRig,
-                    7usize,
-                    tessel_core::CharacterRig::biped_template().animations.len(),
-                ),
-                "humanoid" => (
-                    Command::ApplyHumanoidRig,
-                    19usize,
-                    tessel_core::CharacterRig::humanoid_template()
-                        .animations
-                        .len(),
-                ),
+            let mut next_rig = match preset {
+                "starter" => tessel_core::CharacterRig::biped_template(),
+                "humanoid" => tessel_core::CharacterRig::humanoid_template(),
                 other => {
                     return Err(AiError::InvalidArguments(format!(
                         "unknown rig preset '{other}'; use 'starter' or 'humanoid'"
                     )));
                 }
             };
-            if include_default_clips || default_clips == 0 {
-                history.execute(scene, apply_cmd)?;
-            } else {
-                let mut cmds = Vec::with_capacity(1 + default_clips);
-                cmds.push(apply_cmd);
-                for _ in 0..default_clips {
-                    cmds.push(Command::RemoveAnimationClip { clip_index: 0 });
-                }
-                history.execute(scene, Command::Transaction(cmds))?;
+            let bones = next_rig.bones.len();
+            if !include_default_clips {
+                next_rig.animations.clear();
             }
+            if !has_explicit_scope && !scene.is_studio_workspace() {
+                if let Some(existing) = scene.character_rig.as_ref() {
+                    next_rig.unrigged_nodes = existing.unrigged_nodes.clone();
+                    next_rig.smooth_skinned_voxel_nodes =
+                        existing.smooth_skinned_voxel_nodes.clone();
+                    next_rig.skin_scope = existing.skin_scope.clone();
+                }
+                next_rig.configure_scene_auto_skin_scope(scene, None, None, true, false);
+            } else {
+                next_rig.configure_scene_auto_skin_scope(
+                    scene,
+                    effective_group,
+                    target_node_ids.as_deref(),
+                    auto_skin,
+                    false,
+                );
+            }
+            history.execute(
+                scene,
+                Command::SetCharacterRig {
+                    rig: Some(next_rig),
+                },
+            )?;
             let clips = scene
                 .character_rig
                 .as_ref()
                 .map(|r| r.animations.len())
                 .unwrap_or(0);
-            Ok(json!({ "ok": true, "preset": preset, "bones": bones, "clips": clips }))
+            let (scoped_groups, skinned_node_ids, excluded_node_count) =
+                collect_scope_telemetry(scene);
+            Ok(json!({
+                "ok": true,
+                "preset": preset,
+                "bones": bones,
+                "clips": clips,
+                "auto_skin": auto_skin,
+                "scoped_groups": scoped_groups,
+                "skinned_node_ids": skinned_node_ids,
+                "excluded_node_count": excluded_node_count
+            }))
         }
         "character_set_bone_rest_position" => {
             let bone_id = parse_bone_id(args, "bone_id")?;
@@ -1270,6 +1405,12 @@ pub(super) fn execute(
                         .copied()
                         .filter(|nid| scene.nodes.contains_key(nid))
                         .collect();
+                    imported.skin_scope = existing.skin_scope.clone().map(|mut scope| {
+                        scope
+                            .explicit_skinned_nodes
+                            .retain(|nid| scene.nodes.contains_key(nid));
+                        scope
+                    });
                 }
             }
             let bone_count = imported.bones.len();

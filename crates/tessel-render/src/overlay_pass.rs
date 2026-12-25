@@ -1283,7 +1283,7 @@ fn append_lowpoly_wireframe_lines(
             || !scene
                 .character_rig
                 .as_ref()
-                .is_some_and(|r| r.should_skin_node(node_id));
+                .is_some_and(|r| r.should_skin_node_in_scene(scene, node_id));
         let rest_node_mat = scene.node_rest_world_matrix(node_id);
 
         let mut world_verts: Vec<Vec3> = Vec::with_capacity(mesh.vertices.len());

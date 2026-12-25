@@ -31,8 +31,9 @@ pub use ik::{solve_chain_ik, solve_chain_ik_with_pole, solve_for_rig, solve_two_
 pub use nano::{BoneId, Keyframe, KeyframeInterpolation};
 pub use rig::{
     CharacterRig, ClipGroundingRequest, ClipLayer, ClipLayerBlendMode, ContactChain,
-    GroundingOptions, SampledBonePose, SkinBinding, SurfaceHit, SurfaceSource, SurfaceTarget,
-    MAX_BONE_GROUPS, MAX_CLIP_LAYERS, MAX_CONSTRAINTS, MAX_EVENTS_PER_CLIP, MAX_EVENT_PAYLOAD_LEN,
-    MAX_KEYFRAMES_PER_CHANNEL, MAX_RIG_BONES, MAX_RIG_CLIPS, MAX_SOCKETS, MAX_TRACKS_PER_CLIP,
+    GroundingOptions, RigSkinScope, SampledBonePose, SkinBinding, SurfaceHit, SurfaceSource,
+    SurfaceTarget, MAX_BONE_GROUPS, MAX_CLIP_LAYERS, MAX_CONSTRAINTS, MAX_EVENTS_PER_CLIP,
+    MAX_EVENT_PAYLOAD_LEN, MAX_KEYFRAMES_PER_CHANNEL, MAX_RIG_BONES, MAX_RIG_CLIPS, MAX_SOCKETS,
+    MAX_TRACKS_PER_CLIP,
 };
 pub use skin::{AutoSkinSolver, SkinnedBoundsCache, VertexSkinWeights};

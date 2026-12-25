@@ -347,6 +347,22 @@ pub struct ClipLayer {
     pub weight: f32,
 }
 
+/// Sub-Unit: Explicit skinning scope policy restricting `CharacterRig` auto-skinning
+/// to specific `.tesselstudio` groups or explicit nodes (`#17`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RigSkinScope {
+    /// When `true`, disables automatic skinning of unlisted `PolyMesh` nodes.
+    #[serde(default)]
+    pub auto_skin_disabled: bool,
+    /// Optional `.tesselstudio` group-path allowlist (`ChildGroup` or `MainGroup`).
+    #[serde(default)]
+    pub target_group_paths: BTreeSet<crate::scene::GroupPath>,
+    /// Scene nodes explicitly opted into rig skinning (e.g. via `target_node_ids` or
+    /// `SetNodeRigSkinned { skinned: true }` when scoped or `auto_skin=false`).
+    #[serde(default)]
+    pub explicit_skinned_nodes: BTreeSet<NodeId>,
+}
+
 /// Unit Anchor: Hierarchical humanoid/custom character rig with starter animations.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct CharacterRig {
@@ -407,6 +423,10 @@ pub struct CharacterRig {
     /// smooth GPU vertex skinning that distorts blocky cubes.
     #[serde(default)]
     pub smooth_skinned_voxel_nodes: BTreeSet<NodeId>,
+    /// Optional skinning scope restricting auto-skinning to specific `.tesselstudio` groups
+    /// or explicit nodes (`#17`). Boxed to keep `CharacterRig` compact inside `Command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin_scope: Option<Box<RigSkinScope>>,
 }
 
 impl CharacterRig {
@@ -450,6 +470,12 @@ impl CharacterRig {
             .into_iter()
             .filter_map(|id| id_map.get(&id.0).copied())
             .collect();
+        if let Some(scope) = self.skin_scope.as_mut() {
+            scope.explicit_skinned_nodes = std::mem::take(&mut scope.explicit_skinned_nodes)
+                .into_iter()
+                .filter_map(|id| id_map.get(&id.0).copied())
+                .collect();
+        }
         for clip in &mut self.animations {
             clip.morph_tracks.retain_mut(|t| {
                 if let Some(&mapped) = id_map.get(&t.node.0) {
@@ -617,7 +643,7 @@ impl CharacterRig {
     }
 
     /// Domain-aware single source of truth for whether `node_id` participates in rig deformation (`RV-01`).
-    /// - `PolyMesh`: skinned by default unless listed in `unrigged_nodes`.
+    /// - `PolyMesh`: skinned by default unless listed in `unrigged_nodes` or excluded by `skin_scope`.
     /// - `VoxelVolume`: defaults to Rigid Segment Binding (`bindings`) so blocky cubes are not
     ///   distorted by smooth auto-skinning; participates only when rigidly bound to a bone OR
     ///   explicitly opted in via `smooth_skinned_voxel_nodes` (and not in `unrigged_nodes`).
@@ -625,22 +651,252 @@ impl CharacterRig {
         if self.unrigged_nodes.contains(&node_id) {
             return false;
         }
+        if self.is_node_rigidly_bound(node_id) {
+            return matches!(kind, NodeKind::PolyMesh | NodeKind::VoxelVolume);
+        }
+        if let Some(scope) = self.skin_scope.as_deref() {
+            if scope.explicit_skinned_nodes.contains(&node_id) {
+                return matches!(kind, NodeKind::PolyMesh | NodeKind::VoxelVolume);
+            }
+            if kind == NodeKind::PolyMesh && scope.auto_skin_disabled {
+                return false;
+            }
+        }
         match kind {
             NodeKind::PolyMesh => true,
-            NodeKind::VoxelVolume => {
-                self.is_node_rigidly_bound(node_id)
-                    || self.smooth_skinned_voxel_nodes.contains(&node_id)
-            }
+            NodeKind::VoxelVolume => self.smooth_skinned_voxel_nodes.contains(&node_id),
             _ => false,
         }
     }
 
-    /// Scene-aware wrapper around [`Self::should_skin_node_with_kind`].
+    /// Scene-aware single source of truth for whether `node_id` participates in rig deformation (`RV-01`, `#17`).
+    /// Automatically excludes `CollisionProfile::StaticTrimesh` environment geometry and enforces
+    /// `.tesselstudio` `skin_scope` group and node scoping rules.
     pub fn should_skin_node_in_scene(&self, scene: &SceneState, node_id: NodeId) -> bool {
-        scene
-            .nodes
-            .get(&node_id)
-            .is_some_and(|n| self.should_skin_node_with_kind(node_id, n.kind))
+        let Some(node) = scene.nodes.get(&node_id) else {
+            return false;
+        };
+        if self.unrigged_nodes.contains(&node_id) {
+            return false;
+        }
+        if self.is_node_rigidly_bound(node_id) {
+            return matches!(node.kind, NodeKind::PolyMesh | NodeKind::VoxelVolume);
+        }
+        if scene.render_ref_for_node(node_id).is_some_and(|entry| {
+            entry.collision_profile == crate::scene::CollisionProfile::StaticTrimesh
+        }) {
+            return false;
+        }
+        if let Some(scope) = self.skin_scope.as_deref() {
+            if scope.explicit_skinned_nodes.contains(&node_id) {
+                return matches!(node.kind, NodeKind::PolyMesh | NodeKind::VoxelVolume);
+            }
+            if node.kind == NodeKind::PolyMesh {
+                if !scope.target_group_paths.is_empty() {
+                    let Some(node_gp) = scene.group_path_for_node(node_id) else {
+                        return false;
+                    };
+                    return scope.target_group_paths.iter().any(|allowed| {
+                        allowed == node_gp
+                            || (allowed.is_studio_main_group()
+                                && node_gp.studio_main_group().as_ref() == Some(allowed))
+                    });
+                }
+                if scope.auto_skin_disabled {
+                    return false;
+                }
+            }
+        }
+        match node.kind {
+            NodeKind::PolyMesh => true,
+            NodeKind::VoxelVolume => self.smooth_skinned_voxel_nodes.contains(&node_id),
+            _ => false,
+        }
+    }
+
+    /// Configures rig auto-skinning scope for `scene` (`#17`):
+    /// - Never auto-skins `CollisionProfile::StaticTrimesh` meshes.
+    /// - Honors explicit `auto_skin = false`, `target_node_ids`, or `explicit_group`.
+    /// - In `.tesselstudio` scenes without explicit overrides, defaults to scoping auto-skinning
+    ///   to the active character's non-static `ChildGroup` and marks unrelated `MainGroup` / static
+    ///   environment meshes unrigged.
+    pub fn configure_scene_auto_skin_scope(
+        &mut self,
+        scene: &SceneState,
+        explicit_group: Option<&crate::scene::GroupPath>,
+        target_node_ids: Option<&[NodeId]>,
+        auto_skin: bool,
+        append: bool,
+    ) {
+        let is_static_trimesh = |nid: NodeId| -> bool {
+            scene.render_ref_for_node(nid).is_some_and(|e| {
+                e.collision_profile == crate::scene::CollisionProfile::StaticTrimesh
+            })
+        };
+        let node_matches_group = |nid: NodeId, gp: &crate::scene::GroupPath| -> bool {
+            scene.group_path_for_node(nid).is_some_and(|ngp| {
+                ngp == gp
+                    || (gp.is_studio_main_group() && ngp.studio_main_group().as_ref() == Some(gp))
+            })
+        };
+
+        if !auto_skin {
+            if !append {
+                self.skin_scope = Some(Box::new(RigSkinScope {
+                    auto_skin_disabled: true,
+                    target_group_paths: BTreeSet::new(),
+                    explicit_skinned_nodes: BTreeSet::new(),
+                }));
+                for &nid in scene.lowpoly_meshes.keys() {
+                    self.unrigged_nodes.insert(nid);
+                }
+            } else {
+                for &nid in scene.lowpoly_meshes.keys() {
+                    if is_static_trimesh(nid) {
+                        self.unrigged_nodes.insert(nid);
+                        if let Some(scope) = self.skin_scope.as_mut() {
+                            scope.explicit_skinned_nodes.remove(&nid);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if let Some(targets) = target_node_ids {
+            if !append {
+                let mut explicit_skinned_nodes = BTreeSet::new();
+                self.unrigged_nodes.clear();
+                for &nid in scene.lowpoly_meshes.keys() {
+                    if targets.contains(&nid) && !is_static_trimesh(nid) {
+                        explicit_skinned_nodes.insert(nid);
+                    } else {
+                        self.unrigged_nodes.insert(nid);
+                    }
+                }
+                for &nid in targets {
+                    if scene.voxel_volumes.contains_key(&nid) && !is_static_trimesh(nid) {
+                        self.unrigged_nodes.remove(&nid);
+                        explicit_skinned_nodes.insert(nid);
+                    }
+                }
+                self.skin_scope = Some(Box::new(RigSkinScope {
+                    auto_skin_disabled: true,
+                    target_group_paths: BTreeSet::new(),
+                    explicit_skinned_nodes,
+                }));
+            } else {
+                let scope = self
+                    .skin_scope
+                    .get_or_insert_with(|| Box::new(RigSkinScope::default()));
+                for &nid in targets {
+                    if !is_static_trimesh(nid)
+                        && (scene.lowpoly_meshes.contains_key(&nid)
+                            || scene.voxel_volumes.contains_key(&nid))
+                    {
+                        self.unrigged_nodes.remove(&nid);
+                        scope.explicit_skinned_nodes.insert(nid);
+                    }
+                }
+                for &nid in scene.lowpoly_meshes.keys() {
+                    if is_static_trimesh(nid) {
+                        self.unrigged_nodes.insert(nid);
+                        scope.explicit_skinned_nodes.remove(&nid);
+                    }
+                }
+            }
+            return;
+        }
+
+        let resolved_group = explicit_group.cloned().or_else(|| {
+            if !scene.is_studio_workspace() {
+                return None;
+            }
+            scene
+                .selected_node
+                .and_then(|nid| crate::scene::resolve_studio_child_group_for_node(scene, nid))
+                .filter(|gp| {
+                    scene.render_refs.get(gp).is_none_or(|e| {
+                        e.collision_profile != crate::scene::CollisionProfile::StaticTrimesh
+                    })
+                })
+        });
+
+        if let Some(gp) = resolved_group {
+            if !append {
+                let mut target_group_paths = BTreeSet::new();
+                target_group_paths.insert(gp.clone());
+                self.skin_scope = Some(Box::new(RigSkinScope {
+                    auto_skin_disabled: false,
+                    target_group_paths,
+                    explicit_skinned_nodes: BTreeSet::new(),
+                }));
+                self.unrigged_nodes.clear();
+                for &nid in scene.lowpoly_meshes.keys() {
+                    if !node_matches_group(nid, &gp) || is_static_trimesh(nid) {
+                        self.unrigged_nodes.insert(nid);
+                    }
+                }
+            } else {
+                let had_scope = self.skin_scope.is_some();
+                let scope = self
+                    .skin_scope
+                    .get_or_insert_with(|| Box::new(RigSkinScope::default()));
+                if !had_scope {
+                    for &nid in scene.lowpoly_meshes.keys() {
+                        if !self.unrigged_nodes.contains(&nid) && !is_static_trimesh(nid) {
+                            scope.explicit_skinned_nodes.insert(nid);
+                        }
+                    }
+                    scope.auto_skin_disabled = true;
+                }
+                scope.target_group_paths.insert(gp.clone());
+                for &nid in scene.lowpoly_meshes.keys() {
+                    if node_matches_group(nid, &gp) && !is_static_trimesh(nid) {
+                        self.unrigged_nodes.remove(&nid);
+                    } else if is_static_trimesh(nid) {
+                        self.unrigged_nodes.insert(nid);
+                        scope.explicit_skinned_nodes.remove(&nid);
+                    }
+                }
+            }
+            return;
+        }
+
+        if scene.is_studio_workspace() {
+            // In `.tesselstudio` without an active non-static ChildGroup or explicit scope,
+            // refuse to blindly auto-skin static environment / unrelated MainGroups.
+            if !append {
+                self.skin_scope = Some(Box::new(RigSkinScope {
+                    auto_skin_disabled: true,
+                    target_group_paths: BTreeSet::new(),
+                    explicit_skinned_nodes: BTreeSet::new(),
+                }));
+                for &nid in scene.lowpoly_meshes.keys() {
+                    self.unrigged_nodes.insert(nid);
+                }
+            } else {
+                for &nid in scene.lowpoly_meshes.keys() {
+                    if is_static_trimesh(nid) {
+                        self.unrigged_nodes.insert(nid);
+                        if let Some(scope) = self.skin_scope.as_mut() {
+                            scope.explicit_skinned_nodes.remove(&nid);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Standalone `.tessel` asset: preserve existing exclusions while always excluding `StaticTrimesh`.
+        for &nid in scene.lowpoly_meshes.keys() {
+            if is_static_trimesh(nid) {
+                self.unrigged_nodes.insert(nid);
+                if let Some(scope) = self.skin_scope.as_mut() {
+                    scope.explicit_skinned_nodes.remove(&nid);
+                }
+            }
+        }
     }
 
     /// Validates bone ID uniqueness, valid names, finite strictly-positive transforms, valid parent

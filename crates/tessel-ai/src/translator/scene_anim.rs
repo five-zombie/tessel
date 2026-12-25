@@ -10,7 +10,7 @@ use tessel_core::{
 
 use super::helpers::{
     execute_commands, parse_interpolation_strict, parse_opt_bool_default, parse_opt_bool_opt,
-    parse_opt_f32_finite, parse_opt_str, parse_opt_vec3, parse_rotation_deg,
+    parse_opt_f32_finite, parse_opt_str, parse_opt_vec3, parse_rotation_deg, quat_to_degrees,
     resolve_single_node_id,
 };
 use crate::error::AiError;
@@ -333,6 +333,8 @@ pub(super) fn execute(
                         "keyframes": tr.keyframes.iter().map(|k| json!({
                             "time_secs": k.time_secs,
                             "translation": k.translation.to_array(),
+                            "rotation_deg": quat_to_degrees(k.rotation),
+                            "rotation_quat": k.rotation.to_array(),
                             "scale": k.scale.to_array(),
                             "interpolation": k.interpolation
                         })).collect::<Vec<_>>()
@@ -535,6 +537,7 @@ pub(super) fn execute(
             };
             let time_secs = keyframe.time_secs;
             let translation = keyframe.translation;
+            let rotation = keyframe.rotation;
             let scale = keyframe.scale;
             let mut cmds = Vec::with_capacity(2);
             if let Some(cmd) = create_cmd {
@@ -553,6 +556,7 @@ pub(super) fn execute(
                 "node_id": node_id.0,
                 "time_secs": time_secs,
                 "translation": translation.to_array(),
+                "rotation_deg": quat_to_degrees(rotation),
                 "scale": scale.to_array()
             }))
         }

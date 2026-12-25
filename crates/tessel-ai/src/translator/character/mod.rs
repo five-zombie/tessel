@@ -15,6 +15,7 @@ pub(super) struct CharacterTranslateCtx<'a> {
     pub history: &'a mut HistoryStack,
     pub allowed_export_dir: &'a Path,
     pub active_workspace: Option<&'a tessel_io::WorkspaceEntry>,
+    pub target_group: Option<&'a tessel_core::GroupPath>,
 }
 
 pub(super) fn execute(
@@ -24,12 +25,14 @@ pub(super) fn execute(
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    target_group: Option<&tessel_core::GroupPath>,
 ) -> Result<Value, AiError> {
     let mut ctx = CharacterTranslateCtx {
         scene,
         history,
         allowed_export_dir,
         active_workspace,
+        target_group,
     };
     match name {
         "character_create_bone_grid"

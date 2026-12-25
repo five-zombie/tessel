@@ -528,9 +528,26 @@ pub(super) fn parse_bone_id(args: &Value, key: &str) -> Result<BoneId, AiError> 
 }
 
 /// Converts a quaternion to XYZ euler degrees (matches `rotation_deg` input order).
+/// Preserves clean pure-Y rotations (e.g. `[0, 180, 0]`) without XYZ gimbal flip and strips `-0.0`.
 pub(super) fn quat_to_degrees(q: glam::Quat) -> [f32; 3] {
-    let (x, y, z) = q.to_euler(glam::EulerRot::XYZ);
-    [x.to_degrees(), y.to_degrees(), z.to_degrees()]
+    let qn = tessel_core::safe_quat_normalize(q);
+    let clean = |v: f32| if v.abs() < 1e-5 { 0.0 } else { v };
+    if qn.x.abs() <= 1e-6 && qn.z.abs() <= 1e-6 && qn.y.abs() > 1e-6 {
+        let mut deg = (2.0 * qn.y.atan2(qn.w)).to_degrees();
+        while deg > 180.0 {
+            deg -= 360.0;
+        }
+        while deg <= -180.0 {
+            deg += 360.0;
+        }
+        return [0.0, clean(deg), 0.0];
+    }
+    let (x, y, z) = qn.to_euler(glam::EulerRot::XYZ);
+    [
+        clean(x.to_degrees()),
+        clean(y.to_degrees()),
+        clean(z.to_degrees()),
+    ]
 }
 
 pub(super) fn parse_palette_index(val: &Value, default: u8) -> Result<PaletteIndex, AiError> {
