@@ -178,11 +178,7 @@ pub fn show_settings_dialog(ctx: &egui::Context, d: SettingsDialogContext<'_>) -
                                 egui::TextEdit::singleline(key_buf)
                                     .password(true)
                                     .desired_width(305.0)
-                                    .hint_text(if kind == AiProviderKind::Ollama {
-                                        "Optional for local Ollama"
-                                    } else {
-                                        "Stored securely in OS Keyring"
-                                    }),
+                                    .hint_text("Stored securely in OS Keyring"),
                             );
                             ui.end_row();
                         });

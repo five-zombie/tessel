@@ -377,9 +377,9 @@ impl Default for AppSettings {
             provider_profiles.insert(kind, ProviderProfile::default_for(kind));
         }
         Self {
-            ai_provider: AiProviderKind::Ollama,
-            ai_model: AiProviderKind::Ollama.default_model().into(),
-            ai_base_url: AiProviderKind::Ollama.default_base_url().into(),
+            ai_provider: AiProviderKind::OpenAi,
+            ai_model: AiProviderKind::OpenAi.default_model().into(),
+            ai_base_url: AiProviderKind::OpenAi.default_base_url().into(),
             provider_profiles,
             allowed_export_dir,
             recent_projects: Vec::new(),
@@ -460,7 +460,30 @@ impl AppSettings {
         ) else {
             return Self::default();
         };
-        match serde_json::from_str::<Self>(&raw) {
+        let parsed_val = serde_json::from_str::<serde_json::Value>(&raw).map(|mut val| {
+            if let Some(obj) = val.as_object_mut() {
+                if obj.get("ai_provider").and_then(serde_json::Value::as_str) == Some("Ollama") {
+                    tracing::warn!("Migrating legacy Ollama provider in settings.json to OpenAi");
+                    obj.insert("ai_provider".into(), serde_json::json!("OpenAi"));
+                    obj.insert(
+                        "ai_model".into(),
+                        serde_json::json!(AiProviderKind::OpenAi.default_model()),
+                    );
+                    obj.insert(
+                        "ai_base_url".into(),
+                        serde_json::json!(AiProviderKind::OpenAi.default_base_url()),
+                    );
+                }
+                if let Some(profiles) = obj
+                    .get_mut("provider_profiles")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    profiles.remove("Ollama");
+                }
+            }
+            val
+        });
+        match parsed_val.and_then(serde_json::from_value::<Self>) {
             Ok(mut loaded) => {
                 let trimmed = loaded.ai_base_url.trim();
                 if !trimmed.is_empty()
@@ -666,7 +689,6 @@ fn sanitize_loaded_workspaces(raw: Vec<WorkspaceEntry>) -> Vec<WorkspaceEntry> {
 fn keyring_account(provider: AiProviderKind) -> &'static str {
     match provider {
         AiProviderKind::OpenAi => "direct_ai_openai",
-        AiProviderKind::Ollama => "direct_ai_ollama",
         AiProviderKind::Gemini => "direct_ai_gemini",
         AiProviderKind::Anthropic => "direct_ai_anthropic",
     }
@@ -1024,9 +1046,9 @@ mod tests {
     #[test]
     fn workspaces_enforce_max_limit_and_serde_default() {
         let legacy_json = r#"{
-            "ai_provider": "Ollama",
-            "ai_model": "qwen2.5-coder:7b",
-            "ai_base_url": "http://127.0.0.1:11434",
+            "ai_provider": "OpenAi",
+            "ai_model": "gpt-4o-mini",
+            "ai_base_url": "https://api.openai.com/v1/chat/completions",
             "allowed_export_dir": "/tmp/exports",
             "recent_projects": []
         }"#;
@@ -1070,9 +1092,9 @@ mod tests {
         let ws2 = base.join("ws_2");
         let ws3 = base.join("ws_3");
         let crafted = serde_json::json!({
-            "ai_provider": "Ollama",
-            "ai_model": "qwen2.5-coder:7b",
-            "ai_base_url": "http://127.0.0.1:11434",
+            "ai_provider": "OpenAi",
+            "ai_model": "gpt-4o-mini",
+            "ai_base_url": "https://api.openai.com/v1/chat/completions",
             "allowed_export_dir": "/tmp/exports",
             "recent_projects": [],
             "workspaces": [
@@ -1137,9 +1159,9 @@ mod tests {
 
         // Backward compatibility: older settings.json without default_viewport_background
         let legacy_json = serde_json::json!({
-            "ai_provider": "Ollama",
-            "ai_model": "qwen2.5-coder:7b",
-            "ai_base_url": "http://127.0.0.1:11434",
+            "ai_provider": "OpenAi",
+            "ai_model": "gpt-4o-mini",
+            "ai_base_url": "https://api.openai.com/v1/chat/completions",
             "allowed_export_dir": "/tmp/exports",
             "recent_projects": []
         });
@@ -1158,9 +1180,9 @@ mod tests {
     #[test]
     fn ul1_ui_visibility_settings_roundtrip_legacy_and_presets() {
         let legacy_json = serde_json::json!({
-            "ai_provider": "Ollama",
-            "ai_model": "qwen2.5-coder:7b",
-            "ai_base_url": "http://127.0.0.1:11434",
+            "ai_provider": "OpenAi",
+            "ai_model": "gpt-4o-mini",
+            "ai_base_url": "https://api.openai.com/v1/chat/completions",
             "allowed_export_dir": "/tmp/exports",
             "recent_projects": []
         });
@@ -1226,6 +1248,46 @@ mod tests {
                 None
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_ollama_settings_migrates_safely_to_openai() {
+        let dir = std::env::temp_dir().join(format!("tessel_ollama_mig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = AppPaths {
+            config_dir: dir.clone(),
+            settings_file: dir.join("settings.json"),
+            recovery_file: dir.join("recovery.tessel"),
+            log_file: dir.join("tessel.log"),
+        };
+        let legacy = serde_json::json!({
+            "ai_provider": "Ollama",
+            "ai_model": "llama3.2",
+            "ai_base_url": "http://127.0.0.1:11434/v1/chat/completions",
+            "provider_profiles": {
+                "Ollama": { "model": "llama3.2", "base_url": "http://127.0.0.1:11434/v1/chat/completions" },
+                "Gemini": { "model": "gemini-2.5-flash", "base_url": "https://generativelanguage.googleapis.com/v1beta" }
+            },
+            "allowed_export_dir": "/tmp/exports",
+            "recent_projects": ["/tmp/demo.tessel"]
+        });
+        fs::write(&paths.settings_file, legacy.to_string()).unwrap();
+
+        let loaded = AppSettings::load(&paths);
+        assert_eq!(loaded.ai_provider, AiProviderKind::OpenAi);
+        assert_eq!(loaded.ai_model, AiProviderKind::OpenAi.default_model());
+        assert_eq!(
+            loaded.ai_base_url,
+            AiProviderKind::OpenAi.default_base_url()
+        );
+        assert_eq!(
+            loaded.recent_projects,
+            vec![PathBuf::from("/tmp/demo.tessel")]
+        );
+        assert!(!paths.settings_file.with_extension("json.corrupt").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

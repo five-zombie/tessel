@@ -174,28 +174,14 @@ fn direct_ai_e2e_openai_tool_calls_execute_and_undo_on_scene() {
 }
 
 #[test]
-fn direct_ai_e2e_ollama_local_and_error_redaction() {
-    let ok_json = json!({
-        "choices": [{
-            "message": { "content": "Local Ollama ready." }
-        }]
-    })
-    .to_string();
-    let (ok_url, ok_rx) = spawn_single_response_server("200 OK", ok_json);
-    let ollama_cfg = DirectAiConfig {
-        provider: AiProviderKind::Ollama,
-        model: "llama3.2".into(),
-        base_url: format!("{ok_url}/v1/chat/completions"),
-        api_key: String::new(),
-    };
+fn direct_ai_e2e_missing_api_key_and_error_redaction() {
     let scene = SceneState::new();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let resp = rt
-        .block_on(send_prompt(&ollama_cfg, &scene, "hello"))
-        .expect("Ollama without API key must succeed");
-    assert_eq!(resp.reply, "Local Ollama ready.");
-    let req = ok_rx.recv().unwrap();
-    assert!(!req.headers.to_ascii_lowercase().contains("authorization:"));
+    let empty_key_cfg = DirectAiConfig::default();
+    let missing_err = rt
+        .block_on(send_prompt(&empty_key_cfg, &scene, "hello"))
+        .unwrap_err();
+    assert!(matches!(missing_err, AiError::MissingApiKey));
 
     // Provider 401 error echoing secrets must be redacted before surfacing.
     let err_json = json!({
