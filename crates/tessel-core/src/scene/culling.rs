@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{Mat4, Vec3, Vec4};
 
-use crate::scene::{GroupPath, OccluderRole, RenderRefEntry, StudioRenderConfig};
+use crate::scene::{GroupLoadState, GroupPath, OccluderRole, RenderRefEntry, StudioRenderConfig};
 
 /// Maximum number of nearest/largest visible `Occluder` volumes evaluated per frame to guarantee
 /// bounded CPU cost on very dense architectural scenes.
@@ -388,6 +388,8 @@ pub enum ViewRangeRing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CullReason {
     Visible,
+    ProxyBbox,
+    Unloaded,
     ZonePortalIsolated,
     FrustumOutside,
     ViewRangeCulled,
@@ -470,6 +472,7 @@ pub struct CullingStats {
     pub total_groups: usize,
     pub visible_groups: usize,
     pub shadow_casting_groups: usize,
+    pub culled_by_load_state: usize,
     pub culled_by_zone: usize,
     pub culled_by_frustum: usize,
     pub culled_by_view_range: usize,
@@ -756,6 +759,36 @@ where
             .copied()
             .unwrap_or((Vec3::ZERO, Vec3::ZERO));
         let distance_m = point_to_aabb_distance(camera.position, bmin, bmax);
+
+        // Stage 0 (TS6): Streaming & Proxy Load State culling (`Unloaded` / `ProxyBbox`).
+        let parent_load_state = gp
+            .studio_main_group()
+            .filter(|main_gp| main_gp != gp)
+            .and_then(|main_gp| render_refs.get(&main_gp))
+            .map(|e| e.load_state)
+            .unwrap_or_default();
+        let effective_load_state =
+            GroupLoadState::combine_effective(parent_load_state, entry.load_state);
+        if effective_load_state != GroupLoadState::Loaded {
+            let reason = match effective_load_state {
+                GroupLoadState::ProxyBbox => CullReason::ProxyBbox,
+                GroupLoadState::Unloaded => CullReason::Unloaded,
+                GroupLoadState::Loaded => unreachable!(),
+            };
+            result.decisions.insert(
+                gp.clone(),
+                GroupCullDecision {
+                    visible: false,
+                    cast_shadow: false,
+                    ring: ViewRangeRing::Culled,
+                    reason,
+                    distance_m,
+                },
+            );
+            result.stats.culled_by_load_state += 1;
+            continue;
+        }
+
         let [near_max, mid_max, far_max] = entry.effective_view_ranges(studio_cfg);
         let hard_cull = if entry.view_range_override.is_some() {
             far_max

@@ -129,7 +129,88 @@ pub struct PreflightHeavyNode {
     pub texture_memory_bytes: usize,
 }
 
-/// Scene budget and runtime performance summary returned by `mesh_preflight` (`D3b`).
+/// Per-tier resource budget bucket inside [`PreflightTierBudgets`] (`DT3`, `#21`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PreflightTierBudget {
+    pub triangles: usize,
+    pub vertices: usize,
+    pub visible_nodes: usize,
+    pub instances: usize,
+    pub texture_memory_bytes: usize,
+    pub max_triangles_per_mesh: usize,
+    #[serde(default)]
+    pub canvas_pixels: usize,
+}
+
+/// Authoritative 6-tier budget breakdown inside [`SceneBudgetReport`] (`DT3`, `#21`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightTierBudgets {
+    pub low_poly: PreflightTierBudget,
+    pub low_mid_poly: PreflightTierBudget,
+    pub mid_poly: PreflightTierBudget,
+    pub mid_high_poly: PreflightTierBudget,
+    pub voxel: PreflightTierBudget,
+    pub pixel: PreflightTierBudget,
+}
+
+impl Default for PreflightTierBudgets {
+    fn default() -> Self {
+        use crate::scene::GroupTypeFile;
+        Self {
+            low_poly: PreflightTierBudget {
+                max_triangles_per_mesh: GroupTypeFile::LowPoly.max_triangles_per_mesh(),
+                ..Default::default()
+            },
+            low_mid_poly: PreflightTierBudget {
+                max_triangles_per_mesh: GroupTypeFile::LowMidPoly.max_triangles_per_mesh(),
+                ..Default::default()
+            },
+            mid_poly: PreflightTierBudget {
+                max_triangles_per_mesh: GroupTypeFile::MidPoly.max_triangles_per_mesh(),
+                ..Default::default()
+            },
+            mid_high_poly: PreflightTierBudget {
+                max_triangles_per_mesh: GroupTypeFile::MidHighPoly.max_triangles_per_mesh(),
+                ..Default::default()
+            },
+            voxel: PreflightTierBudget::default(),
+            pixel: PreflightTierBudget::default(),
+        }
+    }
+}
+
+impl PreflightTierBudgets {
+    fn bucket_mut(&mut self, tf: crate::scene::GroupTypeFile) -> &mut PreflightTierBudget {
+        use crate::scene::GroupTypeFile;
+        match tf {
+            GroupTypeFile::LowPoly => &mut self.low_poly,
+            GroupTypeFile::LowMidPoly => &mut self.low_mid_poly,
+            GroupTypeFile::MidPoly => &mut self.mid_poly,
+            GroupTypeFile::MidHighPoly => &mut self.mid_high_poly,
+            GroupTypeFile::Voxel => &mut self.voxel,
+            GroupTypeFile::Pixel => &mut self.pixel,
+        }
+    }
+}
+
+/// Per-ChildGroup (or standalone `group-scene`) resource budget entry (`DT3`, `#21`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightGroupBudget {
+    pub group_path: String,
+    pub type_file: crate::scene::GroupTypeFile,
+    pub max_triangles_per_mesh: usize,
+    pub triangles: usize,
+    pub max_single_mesh_triangles: usize,
+    pub vertices: usize,
+    pub visible_nodes: usize,
+    pub instances: usize,
+    pub texture_memory_bytes: usize,
+    #[serde(default)]
+    pub canvas_pixels: usize,
+    pub exceeds_tier_cap: bool,
+}
+
+/// Scene budget and runtime performance summary returned by `mesh_preflight` (`D3b`, `DT3`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SceneBudgetReport {
     pub total_triangles: usize,
@@ -148,6 +229,13 @@ pub struct SceneBudgetReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_budget_bytes: Option<usize>,
     pub top_heavy_nodes: Vec<PreflightHeavyNode>,
+    /// Per-tier breakdown separating `low_poly`, `low_mid_poly`, `mid_poly`, `mid_high_poly`,
+    /// `voxel`, and `pixel` (`DT3`, `#21`).
+    #[serde(default)]
+    pub tier_budgets: PreflightTierBudgets,
+    /// Per-ChildGroup (or standalone `group-scene`) breakdown sorted deterministically (`DT3`, `#21`).
+    #[serde(default)]
+    pub group_budgets: Vec<PreflightGroupBudget>,
 }
 
 /// Unified pre-export QA report (`v5.9`, enriched with [`SceneBudgetReport`] in `D3b` and tier identity in `TE2`).
@@ -386,6 +474,28 @@ pub fn preflight_check_scene_with_options(
     let mut unique_custom_material_keys: BTreeSet<u64> = BTreeSet::new();
     let mut uses_palette_lut = false;
     let mut heavy_nodes: Vec<PreflightHeavyNode> = Vec::new();
+    let mut tier_budgets = PreflightTierBudgets::default();
+    let mut group_budget_map: BTreeMap<String, PreflightGroupBudget> = BTreeMap::new();
+    for (gp, entry) in &scene.render_refs {
+        if gp.is_studio_direct_child_group() || gp.is_single_asset_root() {
+            group_budget_map.insert(
+                gp.as_str().to_string(),
+                PreflightGroupBudget {
+                    group_path: gp.as_str().to_string(),
+                    type_file: entry.type_file,
+                    max_triangles_per_mesh: entry.type_file.max_triangles_per_mesh(),
+                    triangles: 0,
+                    max_single_mesh_triangles: 0,
+                    vertices: 0,
+                    visible_nodes: 0,
+                    instances: 0,
+                    texture_memory_bytes: 0,
+                    canvas_pixels: 0,
+                    exceeds_tier_cap: false,
+                },
+            );
+        }
+    }
 
     for (&nid, node) in &scene.nodes {
         if node.kind == crate::scene::NodeKind::Group {
@@ -535,6 +645,27 @@ pub fn preflight_check_scene_with_options(
                 .map(|n| n.name.clone())
                 .unwrap_or_else(|| format!("Node_{}", nid.0));
             let node_tier = scene.resolve_node_type_file(nid);
+            let node_verts = mesh.vertices.len().saturating_mul(inst_count);
+            {
+                let bucket = tier_budgets.bucket_mut(node_tier);
+                bucket.triangles = bucket.triangles.saturating_add(tris);
+                bucket.vertices = bucket.vertices.saturating_add(node_verts);
+                bucket.visible_nodes = bucket.visible_nodes.saturating_add(1);
+                bucket.instances = bucket.instances.saturating_add(inst_count);
+                bucket.texture_memory_bytes =
+                    bucket.texture_memory_bytes.saturating_add(node_tex_bytes);
+            }
+            if let Some(gp) = scene.group_path_for_node(nid) {
+                if let Some(gb) = group_budget_map.get_mut(gp.as_str()) {
+                    gb.triangles = gb.triangles.saturating_add(tris);
+                    gb.max_single_mesh_triangles = gb.max_single_mesh_triangles.max(base_tris);
+                    gb.vertices = gb.vertices.saturating_add(node_verts);
+                    gb.visible_nodes = gb.visible_nodes.saturating_add(1);
+                    gb.instances = gb.instances.saturating_add(inst_count);
+                    gb.texture_memory_bytes =
+                        gb.texture_memory_bytes.saturating_add(node_tex_bytes);
+                }
+            }
             heavy_nodes.push(PreflightHeavyNode {
                 node_id: nid.0,
                 name,
@@ -672,6 +803,67 @@ pub fn preflight_check_scene_with_options(
             instance_count: 1,
             texture_memory_bytes: 0,
         });
+        {
+            let bucket = &mut tier_budgets.voxel;
+            bucket.triangles = bucket.triangles.saturating_add(v_tris);
+            bucket.vertices = bucket.vertices.saturating_add(meshed.vertices.len());
+            bucket.visible_nodes = bucket.visible_nodes.saturating_add(1);
+            bucket.instances = bucket.instances.saturating_add(1);
+        }
+        if let Some(gp) = scene.group_path_for_node(nid) {
+            if let Some(gb) = group_budget_map.get_mut(gp.as_str()) {
+                gb.triangles = gb.triangles.saturating_add(v_tris);
+                gb.max_single_mesh_triangles = gb.max_single_mesh_triangles.max(v_tris);
+                gb.vertices = gb.vertices.saturating_add(meshed.vertices.len());
+                gb.visible_nodes = gb.visible_nodes.saturating_add(1);
+                gb.instances = gb.instances.saturating_add(1);
+            }
+        }
+    }
+
+    for (&nid, canvas) in &scene.pixel_canvases {
+        if !is_node_effectively_visible(scene, nid) {
+            continue;
+        }
+        let pixels = (canvas.width as usize).saturating_mul(canvas.height as usize);
+        let canvas_bytes = pixels.saturating_mul(4);
+        visible_node_count = visible_node_count.saturating_add(1);
+        total_instance_count = total_instance_count.saturating_add(1);
+        {
+            let bucket = &mut tier_budgets.pixel;
+            bucket.visible_nodes = bucket.visible_nodes.saturating_add(1);
+            bucket.instances = bucket.instances.saturating_add(1);
+            bucket.canvas_pixels = bucket.canvas_pixels.saturating_add(pixels);
+            bucket.texture_memory_bytes = bucket.texture_memory_bytes.saturating_add(canvas_bytes);
+        }
+        if let Some(gp) = scene.group_path_for_node(nid) {
+            if let Some(gb) = group_budget_map.get_mut(gp.as_str()) {
+                gb.visible_nodes = gb.visible_nodes.saturating_add(1);
+                gb.instances = gb.instances.saturating_add(1);
+                gb.canvas_pixels = gb.canvas_pixels.saturating_add(pixels);
+                gb.texture_memory_bytes = gb.texture_memory_bytes.saturating_add(canvas_bytes);
+            }
+        }
+    }
+
+    let mut group_budgets: Vec<PreflightGroupBudget> = group_budget_map.into_values().collect();
+    for gb in &mut group_budgets {
+        if gb.max_triangles_per_mesh > 0 && gb.max_single_mesh_triangles > gb.max_triangles_per_mesh
+        {
+            gb.exceeds_tier_cap = true;
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Warn,
+                code: "GROUP_TIER_CAP_EXCEEDED".into(),
+                node_id: None,
+                message: format!(
+                    "group '{}' ({}) contains a mesh with {} triangles exceeding per-mesh tier cap ({})",
+                    gb.group_path,
+                    gb.type_file.as_str(),
+                    gb.max_single_mesh_triangles,
+                    gb.max_triangles_per_mesh
+                ),
+            });
+        }
     }
 
     let total_triangles = lowpoly_triangles.saturating_add(voxel_triangles);
@@ -751,6 +943,8 @@ pub fn preflight_check_scene_with_options(
             texture_memory_bytes,
             vram_budget_bytes: max_vram_bytes,
             top_heavy_nodes: heavy_nodes,
+            tier_budgets,
+            group_budgets,
         },
     }
 }
@@ -1021,5 +1215,136 @@ mod tests {
             found_smooth_side_tri,
             "1 mm MidPoly cylinder lost auto-smooth normals"
         );
+    }
+
+    #[test]
+    fn dt3_preflight_separates_per_tier_and_per_child_group_budgets_on_mixed_studio_scene() {
+        use crate::scene::{GroupPath, GroupTypeFile};
+        use crate::Command;
+
+        let mut scene = SceneState::new();
+        Command::SetStudioWorkspace(true).apply(&mut scene).unwrap();
+        let groups = [
+            ("group-scenes/world", "world", GroupTypeFile::LowPoly),
+            (
+                "group-scenes/world/low_props",
+                "low_props",
+                GroupTypeFile::LowPoly,
+            ),
+            (
+                "group-scenes/world/mid_hero",
+                "mid_hero",
+                GroupTypeFile::MidPoly,
+            ),
+            ("group-scenes/world/voxels", "voxels", GroupTypeFile::Voxel),
+            (
+                "group-scenes/world/sprites",
+                "sprites",
+                GroupTypeFile::Pixel,
+            ),
+        ];
+        for (path, name, tf) in groups {
+            Command::CreateStudioGroup {
+                group_path: GroupPath::new(path).unwrap(),
+                name: name.into(),
+                type_file: tf,
+                transform: crate::scene::Transform::default(),
+            }
+            .apply(&mut scene)
+            .unwrap();
+        }
+
+        Command::CreateInStudioChildGroup {
+            child_group_path: GroupPath::new("group-scenes/world/low_props").unwrap(),
+            parent_node: None,
+            command: Box::new(Command::CreatePrimitiveMesh {
+                kind: PrimitiveKind::Cube,
+                name: "LowCrate".into(),
+                size: 1.0,
+                material: PaletteIndex::new(1).unwrap(),
+            }),
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        Command::CreateInStudioChildGroup {
+            child_group_path: GroupPath::new("group-scenes/world/mid_hero").unwrap(),
+            parent_node: None,
+            command: Box::new(Command::CreatePrimitiveMesh {
+                kind: PrimitiveKind::Sphere,
+                name: "MidSphere".into(),
+                size: 1.0,
+                material: PaletteIndex::new(2).unwrap(),
+            }),
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        Command::CreateInStudioChildGroup {
+            child_group_path: GroupPath::new("group-scenes/world/voxels").unwrap(),
+            parent_node: None,
+            command: Box::new(Command::CreateVoxelVolume {
+                name: "VoxRock".into(),
+            }),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let vox_id = scene.active_voxel_node().unwrap();
+        Command::SetVoxels {
+            node_id: vox_id,
+            edits: vec![crate::voxel::VoxelEdit {
+                coord: crate::voxel::VoxelCoord::new(0, 0, 0),
+                color: Some(PaletteIndex::new(3).unwrap()),
+            }],
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        Command::CreateInStudioChildGroup {
+            child_group_path: GroupPath::new("group-scenes/world/sprites").unwrap(),
+            parent_node: None,
+            command: Box::new(Command::CreatePixelCanvas {
+                name: "HudIcon".into(),
+                width: 32,
+                height: 16,
+            }),
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        let report = preflight_check_scene(&scene, 100_000);
+        assert_eq!(report.budget.tier_budgets.low_poly.triangles, 12);
+        assert_eq!(report.budget.tier_budgets.low_poly.visible_nodes, 1);
+        assert_eq!(report.budget.tier_budgets.low_mid_poly.triangles, 0);
+        assert!(report.budget.tier_budgets.mid_poly.triangles > 12);
+        assert_eq!(report.budget.tier_budgets.mid_poly.visible_nodes, 1);
+        assert_eq!(report.budget.tier_budgets.mid_high_poly.triangles, 0);
+        assert_eq!(report.budget.tier_budgets.voxel.triangles, 12);
+        assert_eq!(report.budget.tier_budgets.voxel.visible_nodes, 1);
+        assert_eq!(report.budget.tier_budgets.pixel.visible_nodes, 1);
+        assert_eq!(report.budget.tier_budgets.pixel.canvas_pixels, 32 * 16);
+        assert_eq!(
+            report.budget.poly_triangles,
+            report.budget.tier_budgets.low_poly.triangles
+                + report.budget.tier_budgets.mid_poly.triangles
+        );
+        assert_eq!(report.budget.group_budgets.len(), 4);
+        let low_gb = report
+            .budget
+            .group_budgets
+            .iter()
+            .find(|g| g.group_path == "group-scenes/world/low_props")
+            .expect("low_props group budget");
+        assert_eq!(low_gb.type_file, GroupTypeFile::LowPoly);
+        assert_eq!(low_gb.triangles, 12);
+        assert!(!low_gb.exceeds_tier_cap);
+        let px_gb = report
+            .budget
+            .group_budgets
+            .iter()
+            .find(|g| g.group_path == "group-scenes/world/sprites")
+            .expect("sprites group budget");
+        assert_eq!(px_gb.type_file, GroupTypeFile::Pixel);
+        assert_eq!(px_gb.canvas_pixels, 512);
     }
 }

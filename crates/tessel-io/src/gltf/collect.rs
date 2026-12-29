@@ -327,6 +327,95 @@ impl CollectedMesh {
         Self::from_scene_untextured_filtered(scene, scale, skin, |_| true)
     }
 
+    /// Collects world-space geometry and skin weights exclusively for `owned_nodes` (including
+    /// `.tesselstudio` meshes nested under `MainGroup -> ChildGroup`), used for isolated multi-rig
+    /// glTF `skin` export (`TS5`).
+    pub fn from_scene_nodes_skinned(
+        scene: &SceneState,
+        scale: f32,
+        skin: &AutoSkinSolver,
+        owned_nodes: &std::collections::BTreeSet<tessel_core::NodeId>,
+    ) -> Self {
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut uvs = Vec::new();
+        let mut palette_indices = Vec::new();
+        let mut joints = Vec::new();
+        let mut weights = Vec::new();
+        let mut indices = Vec::new();
+
+        for (node_id, vol) in &scene.voxel_volumes {
+            if !owned_nodes.contains(node_id) || vol.is_empty() {
+                continue;
+            }
+            let visible = scene.nodes.get(node_id).map(|n| n.visible).unwrap_or(true)
+                && !has_hidden_group_ancestor(scene, *node_id);
+            if !visible {
+                continue;
+            }
+            let (node_mat, normal_mat) = node_world_matrices(scene, *node_id);
+            let mesh = greedy_mesh_volume(vol, scene.unit_scale);
+            let base = positions.len() as u32;
+            for v in mesh.vertices {
+                let wp = node_mat.transform_point3(Vec3::from_array(v.position)) * scale;
+                let wn = normal_mat
+                    .transform_vector3(Vec3::from_array(v.normal))
+                    .normalize_or_zero();
+                positions.push(wp.to_array());
+                normals.push(wn.to_array());
+                uvs.push([(f32::from(v.palette_index.get()) + 0.5) / 256.0, 0.5]);
+                palette_indices.push(v.palette_index.get());
+                let sw = skin.weights_for_vertex(Some(*node_id), wp);
+                joints.push(sw.joints);
+                weights.push(sw.weights);
+            }
+            indices.extend(mesh.indices.into_iter().map(|i| i + base));
+        }
+
+        for (node_id, mesh) in &scene.lowpoly_meshes {
+            if !owned_nodes.contains(node_id) || mesh.faces.is_empty() {
+                continue;
+            }
+            let visible = scene.nodes.get(node_id).map(|n| n.visible).unwrap_or(true)
+                && !has_hidden_group_ancestor(scene, *node_id);
+            if !visible {
+                continue;
+            }
+            let (node_mat, normal_mat) = node_world_matrices(scene, *node_id);
+            let tri = mesh.to_triangulated_flat();
+            let base = positions.len() as u32;
+            for (corner, v) in tri.vertices.iter().enumerate() {
+                let wp = node_mat.transform_point3(Vec3::from_array(v.position)) * scale;
+                let wn = normal_mat
+                    .transform_vector3(Vec3::from_array(v.normal))
+                    .normalize_or_zero();
+                positions.push(wp.to_array());
+                normals.push(wn.to_array());
+                uvs.push([(f32::from(v.palette_index.get()) + 0.5) / 256.0, 0.5]);
+                palette_indices.push(v.palette_index.get());
+                let sw = tri
+                    .source_indices
+                    .get(corner)
+                    .and_then(|src| mesh.skin_weights.get(src))
+                    .copied()
+                    .unwrap_or_else(|| skin.weights_for_vertex(Some(*node_id), wp));
+                joints.push(sw.joints);
+                weights.push(sw.weights);
+            }
+            indices.extend(tri.indices.into_iter().map(|i| i + base));
+        }
+
+        Self {
+            positions,
+            normals,
+            uvs,
+            palette_indices,
+            joints,
+            weights,
+            indices,
+        }
+    }
+
     pub fn from_scene_untextured_filtered(
         scene: &SceneState,
         scale: f32,

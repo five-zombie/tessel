@@ -27,6 +27,7 @@ pub(super) fn execute(
         tool_modes,
         active_workspace,
         target_group,
+        ..
     } = ctx;
     let scene = &mut **scene;
     let history = &mut **history;
@@ -764,6 +765,63 @@ pub(super) fn execute(
                     && !scene.view_renderer.active
             }))
         }
+        "viewport_solo_group" => {
+            let group_opt = match parse_opt_str(args, "group_path")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => None,
+                Some(raw) => Some(tessel_core::GroupPath::new(raw)?),
+            };
+            history.execute(scene, Command::SetSoloGroup(group_opt))?;
+            Ok(json!({
+                "ok": true,
+                "solo_group": scene.solo_group.as_ref().map(|g| g.as_str()),
+            }))
+        }
+        "viewport_set_section_plane" => {
+            let axis_opt = parse_opt_str(args, "axis")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let origin_opt = parse_opt_vec3(args, "origin")?;
+            let normal_opt = parse_opt_vec3(args, "normal")?;
+            let enabled_opt = parse_opt_bool_opt(args, "enabled")?;
+            let has_geom_args = axis_opt.is_some() || origin_opt.is_some() || normal_opt.is_some();
+            if enabled_opt.is_none() && !has_geom_args {
+                return Err(AiError::InvalidArguments(
+                    "provide 'enabled' (boolean), 'axis' (+ optional 'offset'), and/or 'origin'/'normal'".into(),
+                ));
+            }
+            let enabled = enabled_opt.unwrap_or(has_geom_args);
+            let next_plane = if let Some(axis) = axis_opt {
+                let offset = parse_opt_f32_finite(args, "offset", 0.0)?;
+                tessel_core::SectionPlaneState::from_axis(axis, offset, enabled).map_err(|_| {
+                    AiError::InvalidArguments(format!(
+                        "unsupported section plane axis '{axis}'; expected x|-x|y|-y|z|-z"
+                    ))
+                })?
+            } else {
+                let mut plane = scene.section_plane;
+                plane.enabled = enabled;
+                if let Some(o) = origin_opt {
+                    plane.origin = o.to_array();
+                }
+                if let Some(n) = normal_opt {
+                    plane.normal = n.to_array();
+                }
+                plane.validated().map_err(|_| {
+                    AiError::InvalidArguments(
+                        "section plane 'origin' and non-zero 'normal' must be finite".into(),
+                    )
+                })?
+            };
+            history.execute(scene, Command::SetSectionPlane(next_plane))?;
+            Ok(json!({
+                "ok": true,
+                "section_plane": scene.section_plane,
+                "plane_equation": scene.section_plane.plane_equation(),
+            }))
+        }
         "scene_set_lookdev" => {
             let mut cmds = Vec::new();
             match args.get("preset") {
@@ -1003,6 +1061,197 @@ pub(super) fn execute(
                 "ok": true,
                 "sumie": scene.sumie
             }))
+        }
+        "scene_scenario" => {
+            let sub = parse_opt_str(args, "action")?
+                .or(parse_opt_str(args, "scenario_action")?)
+                .unwrap_or("list");
+            match sub {
+                "list" => {
+                    let list: Vec<Value> = scene
+                        .studio_scenarios
+                        .scenarios
+                        .values()
+                        .map(|sc| {
+                            json!({
+                                "name": sc.name,
+                                "active": scene.studio_scenarios.active_scenario.as_deref() == Some(sc.name.as_str()),
+                                "has_lighting": sc.lighting.is_some(),
+                                "has_environment": sc.environment.is_some(),
+                                "has_post_process": sc.post_process.is_some(),
+                                "group_visibility_count": sc.group_visibility.len(),
+                                "group_material_override_count": sc.group_material_overrides.len(),
+                            })
+                        })
+                        .collect();
+                    Ok(json!({
+                        "ok": true,
+                        "action": "list",
+                        "active_scenario": scene.studio_scenarios.active_scenario,
+                        "count": list.len(),
+                        "scenarios": list
+                    }))
+                }
+                "apply" => {
+                    let raw_name = parse_opt_str(args, "name")?.ok_or_else(|| {
+                        AiError::InvalidArguments("missing 'name' for scene_scenario apply".into())
+                    })?;
+                    let name = raw_name.trim().to_string();
+                    history.execute(scene, Command::SetActiveStudioScenario(Some(name.clone())))?;
+                    Ok(json!({
+                        "ok": true,
+                        "action": "apply",
+                        "active_scenario": scene.studio_scenarios.active_scenario
+                    }))
+                }
+                "reset" => {
+                    history.execute(scene, Command::SetActiveStudioScenario(None))?;
+                    Ok(json!({
+                        "ok": true,
+                        "action": "reset",
+                        "active_scenario": Value::Null
+                    }))
+                }
+                "delete" => {
+                    let raw_name = parse_opt_str(args, "name")?.ok_or_else(|| {
+                        AiError::InvalidArguments("missing 'name' for scene_scenario delete".into())
+                    })?;
+                    let name = raw_name.trim().to_string();
+                    history.execute(
+                        scene,
+                        Command::RemoveStudioScenario { name: name.clone() },
+                    )?;
+                    Ok(json!({
+                        "ok": true,
+                        "action": "delete",
+                        "deleted": name,
+                        "active_scenario": scene.studio_scenarios.active_scenario
+                    }))
+                }
+                "save" => {
+                    let preset_name = parse_opt_str(args, "preset")?;
+                    let capture_current = parse_opt_bool_default(args, "capture_current", false)?;
+                    let apply_now = parse_opt_bool_default(args, "apply", false)?;
+                    let raw_name = parse_opt_str(args, "name")?
+                        .or(preset_name)
+                        .ok_or_else(|| {
+                            AiError::InvalidArguments(
+                                "missing 'name' (or 'preset') for scene_scenario save".into(),
+                            )
+                        })?;
+                    let name = raw_name.trim().to_string();
+                    if name.is_empty() {
+                        return Err(AiError::InvalidArguments("'name' cannot be empty".into()));
+                    }
+                    let mut scenario = if let Some(p) = preset_name {
+                        let mut base = tessel_core::StudioScenario::preset(p).ok_or_else(|| {
+                            AiError::InvalidArguments(format!(
+                                "unknown scenario preset '{p}'; expected day|sunset|night|rain"
+                            ))
+                        })?;
+                        base.name = name.clone();
+                        base
+                    } else if let Some(existing) = scene.studio_scenarios.scenarios.get(&name) {
+                        existing.clone()
+                    } else {
+                        tessel_core::StudioScenario::new(name.clone())
+                    };
+                    if capture_current {
+                        scenario.light_azimuth = Some(scene.light_azimuth);
+                        scenario.light_elevation = Some(scene.light_elevation);
+                        scenario.lighting = Some(scene.lighting);
+                        scenario.environment = Some(scene.environment);
+                        scenario.post_process = Some(scene.post_process);
+                    }
+                    if let Some(az) = args.get("azimuth_deg").and_then(Value::as_f64) {
+                        scenario.light_azimuth = Some((az as f32).to_radians());
+                    }
+                    if let Some(el) = args.get("elevation_deg").and_then(Value::as_f64) {
+                        scenario.light_elevation = Some((el as f32).to_radians());
+                    }
+                    if let Some(ki) = read_opt_bounded_f32(args, "key_intensity", 0.0, 3.0)? {
+                        let mut l = scenario.lighting.unwrap_or(scene.lighting);
+                        l.key_intensity = ki;
+                        scenario.lighting = Some(l);
+                    }
+                    if let Some(ai) = read_opt_bounded_f32(args, "ambient_intensity", 0.0, 2.0)? {
+                        let mut l = scenario.lighting.unwrap_or(scene.lighting);
+                        l.ambient_intensity = ai;
+                        scenario.lighting = Some(l);
+                    }
+                    if let Some(exp) = read_opt_bounded_f32(args, "exposure", 0.1, 4.0)? {
+                        let mut pp = scenario.post_process.unwrap_or(scene.post_process);
+                        pp.exposure = exp;
+                        scenario.post_process = Some(pp);
+                    }
+                    if let Some(fog) = parse_opt_bool_opt(args, "fog_enabled")? {
+                        let mut pp = scenario.post_process.unwrap_or(scene.post_process);
+                        pp.fog_enabled = fog;
+                        scenario.post_process = Some(pp);
+                    }
+                    if let Some(vis_obj) = args.get("group_visibility").and_then(Value::as_object) {
+                        for (raw_gp, v) in vis_obj {
+                            let gp = tessel_core::GroupPath::new(raw_gp.trim())?;
+                            let vis = v.as_bool().ok_or_else(|| {
+                                AiError::InvalidArguments(format!(
+                                    "group_visibility['{raw_gp}'] must be a boolean"
+                                ))
+                            })?;
+                            scenario.group_visibility.insert(gp, vis);
+                        }
+                    }
+                    if let Some(mat_obj) = args
+                        .get("group_material_overrides")
+                        .and_then(Value::as_object)
+                    {
+                        for (raw_gp, v) in mat_obj {
+                            let gp = tessel_core::GroupPath::new(raw_gp.trim())?;
+                            let mut ov = tessel_core::NodeMaterialOverride::default();
+                            if let Some(rgb) = read_opt_rgb(v, "color_tint", 0.0, 2.0)? {
+                                ov.color_tint = rgb;
+                            }
+                            if let Some(ro) = read_opt_bounded_f32(v, "roughness_offset", -1.0, 1.0)?
+                            {
+                                ov.roughness_offset = ro;
+                            }
+                            if let Some(sss) =
+                                read_opt_bounded_f32(v, "wrap_sss_strength", 0.0, 1.0)?
+                            {
+                                ov.wrap_sss_strength = sss;
+                            }
+                            if let Some(dt) =
+                                read_opt_bounded_f32(v, "dissolve_threshold", 0.0, 1.0)?
+                            {
+                                ov.dissolve_threshold = dt;
+                            }
+                            scenario.group_material_overrides.insert(gp, ov.validated()?);
+                        }
+                    }
+
+                    let saved_name = scenario.name.clone();
+                    if apply_now {
+                        history.execute(
+                            scene,
+                            Command::Transaction(vec![
+                                Command::UpsertStudioScenario(Box::new(scenario)),
+                                Command::SetActiveStudioScenario(Some(saved_name.clone())),
+                            ]),
+                        )?;
+                    } else {
+                        history.execute(scene, Command::UpsertStudioScenario(Box::new(scenario)))?;
+                    }
+                    Ok(json!({
+                        "ok": true,
+                        "action": "save",
+                        "name": saved_name,
+                        "active_scenario": scene.studio_scenarios.active_scenario,
+                        "scenario_count": scene.studio_scenarios.scenarios.len()
+                    }))
+                }
+                other => Err(AiError::InvalidArguments(format!(
+                    "unsupported scene_scenario action '{other}'; expected save|apply|list|delete|reset"
+                ))),
+            }
         }
         other => Err(AiError::UnknownTool(other.to_string())),
     }

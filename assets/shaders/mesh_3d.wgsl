@@ -127,6 +127,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let dpdx_tri_z = dpdx(tri_pos.xy);
     let dpdy_tri_z = dpdy(tri_pos.xy);
 
+    if (dot(camera.section_plane.xyz, camera.section_plane.xyz) > 0.25
+        && dot(in.world_pos, camera.section_plane.xyz) + camera.section_plane.w < 0.0)
+    {
+        discard;
+    }
+
     let is_planar_pass = shadow_map.planar_params.w > 0.5;
     let raw_pn = shadow_map.planar_plane.xyz;
     let pn_len = length(raw_pn);

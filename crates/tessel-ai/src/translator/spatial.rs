@@ -28,7 +28,7 @@ pub(super) fn execute(
     }
 }
 
-fn parse_optional_node_set(
+pub(super) fn parse_optional_node_set(
     args: &Value,
     ids_key: &str,
     name_key: &str,

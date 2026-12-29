@@ -177,6 +177,50 @@ fn enrich_node_name_schemas(tools: &mut [Value]) {
     }
 }
 
+/// Returns `true` when legacy tool `name` supports an optional direct `group_path` argument
+/// to target a registered `.tesselstudio` Child Group without requiring `tessel_change` (`DT2`, `#21`).
+pub fn supports_direct_group_path_arg(name: &str) -> bool {
+    matches!(
+        name,
+        "pixel_create_canvas"
+            | "voxel_create_volume"
+            | "voxel_import"
+            | "mesh_import"
+            | "mesh_sdf_cutout"
+            | "mesh_simulate_rope_whip"
+            | "scene_add_light"
+            | "scene_apply_three_point_lighting"
+            | "scene_add_decal"
+    ) || name.starts_with("mesh_create_")
+}
+
+/// Enriches direct creation tool schemas with optional `group_path` for `.tesselstudio` Child Group
+/// targeting (`DT2`, `#21`).
+fn enrich_direct_creation_group_path_schemas(tools: &mut [Value]) {
+    for tool in tools {
+        let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if !supports_direct_group_path_arg(&name) {
+            continue;
+        }
+        let Some(props) = tool
+            .get_mut("inputSchema")
+            .and_then(Value::as_object_mut)
+            .and_then(|s| s.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        props.entry("group_path".to_string()).or_insert_with(|| {
+            serde_json::json!({
+                "type": "string",
+                "description": "Optional registered studio Child Group path ('group-scenes/<main>/<child>') in .tesselstudio workspaces (defaults to parent_node's or selected node's Child Group)"
+            })
+        });
+    }
+}
+
 /// Enriches every MCP tool schema with the optional `workspace_id` argument so strict JSON-Schema
 /// MCP clients can target an authorized workspace via body/arguments (required in stdio mode)
 /// in addition to the `X-Tessel-Workspace-Id` HTTP header (`API-01`).
@@ -236,6 +280,12 @@ pub fn tool_annotations_for_name(name: &str) -> Value {
             | "scene_list_lights"
             | "scene_raycast"
             | "scene_check_overlaps"
+            | "scene_measure_distance"
+            | "scene_check_collision"
+            | "scene_measure_angle"
+            | "scene_measure_corners"
+            | "scene_sweep_collision"
+            | "scene_measure_geometry"
             | "scene_diff"
             | "scene_causal_trace"
             | "scene_causal_impact"
@@ -260,7 +310,9 @@ pub fn tool_annotations_for_name(name: &str) -> Value {
             | "character_evaluate_balance"
             | "camera_get"
             | "camera_list_bookmarks"
+            | "viewport_get_walkthrough_state"
             | "viewport_screenshot_read_chunk"
+            | "project_describe_tiers"
             | "project_prefab_list"
             | "workspace_verify"
             | "workspace_list_files"
@@ -303,8 +355,15 @@ pub fn tool_annotations_for_name(name: &str) -> Value {
                 | "viewport_set_sky"
                 | "viewport_set_preview"
                 | "viewport_set_view_renderer"
+                | "viewport_walkthrough_teleport"
+                | "viewport_solo_group"
+                | "viewport_set_section_plane"
                 | "character_apply_anatomical_limits"
                 | "character_clamp_floor"
+                | "project_studio_doctor"
+                | "project_reload_linked_modules"
+                | "project_localize_module"
+                | "scene_scenario"
                 | "workspace_mkdir"
         );
 
@@ -329,10 +388,10 @@ fn enrich_tool_annotations(tools: &mut [Value]) {
     }
 }
 
-/// Returns all 301 flat legacy tool schemas (retained internally for backward-compatibility
+/// Returns all 329 flat legacy tool schemas (retained internally for backward-compatibility
 /// validation and parity testing).
 pub fn legacy_tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(301);
+    let mut tools = Vec::with_capacity(329);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -340,6 +399,7 @@ pub fn legacy_tool_definitions() -> Vec<Value> {
     tools.extend(character::character_tools());
     tools.extend(project::project_tools());
     enrich_node_name_schemas(&mut tools);
+    enrich_direct_creation_group_path_schemas(&mut tools);
     enrich_workspace_id_schemas(&mut tools);
     enrich_tool_annotations(&mut tools);
     tools
@@ -351,6 +411,7 @@ pub fn legacy_tool_definitions() -> Vec<Value> {
 pub fn tool_definitions() -> Vec<Value> {
     let mut tools = grouped::grouped_tool_definitions();
     enrich_node_name_schemas(&mut tools);
+    enrich_direct_creation_group_path_schemas(&mut tools);
     enrich_workspace_id_schemas(&mut tools);
     enrich_tool_annotations(&mut tools);
     tools
@@ -377,8 +438,9 @@ pub fn tool_definitions_for_modes(modes: &[ToolMode]) -> Vec<Value> {
 ///   `smooth_subdivide`, and morph actions on `low-poly`) and `create_bone_grid` from `character_rig`.
 /// - Keeps `sdf_cutout` available on `mesh_edit` across all poly tiers (subject to each tier's
 ///   `max_triangles` ceiling).
-/// - Annotates `mesh_create`, `mesh_edit`, `mesh_material`, and `voxel` descriptions with active
-///   tier caps. Per-parameter constraints (`max_triangles`, `bridge.mode`, `smooth_subdivide`
+/// - Annotates `mesh_create`, `mesh_edit`, `mesh_material`, and `character_rig` descriptions with
+///   active poly tier caps (never pollutes `voxel` or `pixel` domain tools, `DT2`, `#21`).
+///   Per-parameter constraints (`max_triangles`, `bridge.mode`, `smooth_subdivide`
 ///   `iterations`/`levels`) are applied on Layer-2 schemas in [`schema_registry::describe_action`].
 pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
     if !tier.is_poly() {
@@ -397,7 +459,7 @@ pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
         };
         if !matches!(
             name.as_str(),
-            "mesh_create" | "mesh_edit" | "mesh_material" | "voxel" | "character_rig"
+            "mesh_create" | "mesh_edit" | "mesh_material" | "character_rig"
         ) {
             continue;
         }
@@ -427,9 +489,6 @@ pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
                         " [Active tier: {tier_label} | max_triangles_per_mesh: {max_tris} | crisp flat/faceted shading recommended]"
                     )
                 }
-            }
-            "voxel" => {
-                format!(" [Active tier: {tier_label} | max_triangles_per_mesh: {max_tris}]")
             }
             "character_rig" => {
                 if allow_cloth_bone_grid {
@@ -534,7 +593,7 @@ mod tests {
         assert!(!names.contains("workspace_list"));
 
         let legacy_defs = super::legacy_tool_definitions();
-        assert_eq!(legacy_defs.len(), 301);
+        assert_eq!(legacy_defs.len(), 329);
         let legacy_names: HashSet<&str> = legacy_defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -4240,7 +4299,7 @@ mod tests {
         let legacy = super::legacy_tool_definitions();
 
         assert_eq!(grouped.len(), 17);
-        assert_eq!(legacy.len(), 301);
+        assert_eq!(legacy.len(), 329);
 
         let grouped_bytes = serde_json::to_vec(&grouped)
             .expect("serialize grouped tools")
@@ -4306,7 +4365,7 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|n| n.as_str()).map(|n| (n, d)))
             .collect();
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 301);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 329);
 
         for entry in GROUPED_TOOL_DISPATCH {
             let desc = super::schema_registry::describe_action(entry.group, entry.action, None)
@@ -4401,8 +4460,8 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(legacy_names.len(), 301);
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 301);
+        assert_eq!(legacy_names.len(), 329);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 329);
 
         let mut seen_group_actions = HashSet::new();
         let mut seen_legacy = HashSet::new();
@@ -5157,7 +5216,7 @@ mod tests {
         )
         .expect("project describe group");
         assert_eq!(summary["ok"], json!(true));
-        assert_eq!(summary["action_count"], json!(13));
+        assert_eq!(summary["action_count"], json!(18));
 
         let single = execute_tool_call(
             "project",
@@ -6270,5 +6329,613 @@ mod tests {
         assert_eq!(idle["froude_number"], json!(0.0));
         assert_eq!(idle["duty_factor"], json!(1.0));
         assert_eq!(idle["stride_length_m"], json!(0.0));
+    }
+
+    #[test]
+    fn dt1_mcp_tiers_resource_describe_tiers_and_describe_metadata() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_dt1_mcp_test");
+
+        // 1. `resources/list` exposes `tessel://tiers`.
+        let list_res = dispatch_mcp_message(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "resources/list"}),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("resources/list");
+        let resources = list_res["result"]["resources"].as_array().unwrap();
+        assert!(resources.iter().any(|r| r["uri"] == "tessel://tiers"));
+
+        // 2. `resources/read` on `tessel://tiers` returns all 6 authoritative tiers.
+        let tiers_res = dispatch_mcp_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": { "uri": "tessel://tiers" }
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("resources/read tessel://tiers");
+        let tiers_doc: serde_json::Value =
+            serde_json::from_str(tiers_res["result"]["contents"][0]["text"].as_str().unwrap())
+                .expect("valid tiers json");
+        assert_eq!(tiers_doc["ok"], json!(true));
+        assert_eq!(tiers_doc["tier_count"], json!(6));
+        assert_eq!(
+            tiers_doc["by_type_file"]["low-poly"]["max_triangles_per_mesh"],
+            json!(10_000)
+        );
+        assert_eq!(
+            tiers_doc["by_type_file"]["mid-high-poly"]["max_triangles_per_mesh"],
+            json!(250_000)
+        );
+        assert_eq!(tiers_doc["rejected_type_files"], json!(["high-poly"]));
+
+        // 3. `project(action="describe_tiers")` works both unfiltered and filtered, even in View Renderer mode.
+        scene.view_renderer.active = true;
+        let full_tool = execute_tool_call(
+            "project",
+            &json!({ "action": "describe_tiers" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("project(describe_tiers) allowed in View Renderer");
+        assert_eq!(full_tool["tier_count"], json!(6));
+
+        let single_tool = execute_tool_call(
+            "project",
+            &json!({ "action": "describe_tiers", "type_file": "mid-poly" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("project(describe_tiers, mid-poly)");
+        assert_eq!(single_tool["type_file"], json!("mid-poly"));
+        assert_eq!(
+            single_tool["spec"]["max_triangles_per_mesh"],
+            json!(100_000)
+        );
+        assert!(execute_tool_call(
+            "project",
+            &json!({ "action": "describe_tiers", "type_file": "high-poly" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+
+        // 4. `<group>(action="describe", target_action=...)` includes domain, allowed_type_files, tier_limits.
+        let desc_sculpt = execute_tool_call(
+            "mesh_edit",
+            &json!({ "action": "describe", "target_action": "sculpt_stroke" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("describe mesh_edit.sculpt_stroke");
+        assert_eq!(desc_sculpt["domain"], json!("poly"));
+        assert_eq!(
+            desc_sculpt["allowed_type_files"],
+            json!(["low-mid-poly", "mid-poly", "mid-high-poly"])
+        );
+        assert!(desc_sculpt["tier_limits"]["mid-poly"]["max_triangles_per_mesh"] == json!(100_000));
+
+        let desc_voxel = execute_tool_call(
+            "voxel",
+            &json!({ "action": "describe", "target_action": "fill_box" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("describe voxel.fill_box");
+        assert_eq!(desc_voxel["domain"], json!("voxel"));
+        assert_eq!(desc_voxel["allowed_type_files"], json!(["voxel"]));
+        assert!(desc_voxel["tier_limits"]["voxel"]["max_voxel_coord_abs"].is_number());
+    }
+
+    #[test]
+    fn dt2_clean_banners_router_ownership_rope_routing_and_direct_group_path() {
+        use tessel_core::{GroupPath, GroupTypeFile};
+
+        // 1. Voxel and Pixel tool descriptions NEVER contain poly tier banners across all 4 poly tiers.
+        for tier in [
+            GroupTypeFile::LowPoly,
+            GroupTypeFile::LowMidPoly,
+            GroupTypeFile::MidPoly,
+            GroupTypeFile::MidHighPoly,
+        ] {
+            let tools = super::tool_definitions_for_modes_and_tier(&[], Some(tier));
+            for domain_tool in ["voxel", "pixel"] {
+                let def = tools
+                    .iter()
+                    .find(|t| t["name"] == domain_tool)
+                    .unwrap_or_else(|| panic!("missing tool '{domain_tool}'"));
+                let desc = def["description"].as_str().unwrap_or("");
+                assert!(
+                    !desc.contains("Active tier:") && !desc.contains("max_triangles_per_mesh"),
+                    "tool '{domain_tool}' must not carry poly tier banner on {:?}, got: {desc}",
+                    tier
+                );
+            }
+            let mc_desc = tools.iter().find(|t| t["name"] == "mesh_create").unwrap()["description"]
+                .as_str()
+                .unwrap();
+            assert!(mc_desc.contains(&format!("Active tier: {}", tier.as_str())));
+        }
+
+        // 2. Deprecated alias metadata on voxel(sdf_cutout) and clean poly routing on simulate_rope_whip.
+        let vx_sdf_desc =
+            super::schema_registry::describe_action("voxel", "sdf_cutout", None).unwrap();
+        assert_eq!(vx_sdf_desc["deprecated_alias"], json!(true));
+        assert_eq!(
+            vx_sdf_desc["canonical_router"],
+            json!("mesh_edit(action=\"sdf_cutout\")")
+        );
+        assert_eq!(vx_sdf_desc["domain"], json!("poly"));
+
+        let mc_rope_desc =
+            super::schema_registry::describe_action("mesh_create", "simulate_rope_whip", None)
+                .unwrap();
+        assert_eq!(mc_rope_desc["domain"], json!("poly"));
+        assert_eq!(
+            mc_rope_desc["allowed_type_files"],
+            json!(["low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"])
+        );
+        assert!(mc_rope_desc["routing_note"].as_str().is_some());
+
+        // 3. Direct `group_path` on pixel, voxel, mesh_create, simulate_rope_whip(bake_to_rig=false),
+        //    and scene_lighting(add_light) inside a mixed `.tesselstudio` scene.
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_dt2_direct_group_path");
+
+        execute_tool_call(
+            "project",
+            &json!({ "action": "new", "workspace_kind": "tesselstudio" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("new tesselstudio");
+
+        for (child_name, tf) in [
+            ("sprites", "pixel"),
+            ("voxels", "voxel"),
+            ("props", "mid-poly"),
+        ] {
+            execute_tool_call(
+                "scene_node",
+                &json!({
+                    "action": "create_studio_group",
+                    "main_group_name": "world",
+                    "child_group_name": child_name,
+                    "type_file": tf
+                }),
+                &mut scene,
+                &mut history,
+                &export_dir,
+            )
+            .unwrap_or_else(|e| panic!("create studio group world/{child_name}: {e}"));
+        }
+
+        // Clear selection so direct creation MUST rely purely on explicit `group_path`.
+        scene.selected_node = None;
+
+        let px_res = execute_tool_call(
+            "pixel",
+            &json!({
+                "action": "create_canvas",
+                "name": "DirectSprite",
+                "width": 16,
+                "height": 16,
+                "group_path": "group-scenes/world/sprites"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("pixel create_canvas with direct group_path");
+        assert_eq!(px_res["group_path"], json!("group-scenes/world/sprites"));
+        let px_id = tessel_core::NodeId(px_res["node_id"].as_u64().unwrap());
+        assert_eq!(
+            scene.group_path_for_node(px_id),
+            Some(&GroupPath::new("group-scenes/world/sprites").unwrap())
+        );
+
+        let vx_res = execute_tool_call(
+            "voxel",
+            &json!({
+                "action": "create_volume",
+                "name": "DirectVoxel",
+                "group_path": "group-scenes/world/voxels"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("voxel create_volume with direct group_path");
+        assert_eq!(vx_res["group_path"], json!("group-scenes/world/voxels"));
+        let vx_id = tessel_core::NodeId(vx_res["node_id"].as_u64().unwrap());
+        assert_eq!(
+            scene.group_path_for_node(vx_id),
+            Some(&GroupPath::new("group-scenes/world/voxels").unwrap())
+        );
+
+        let mc_res = execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "primitive",
+                "kind": "cube",
+                "name": "DirectCrate",
+                "group_path": "group-scenes/world/props"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_create primitive with direct group_path");
+        assert_eq!(mc_res["group_path"], json!("group-scenes/world/props"));
+        let mc_id = tessel_core::NodeId(mc_res["node_id"].as_u64().unwrap());
+        assert_eq!(
+            scene.group_path_for_node(mc_id),
+            Some(&GroupPath::new("group-scenes/world/props").unwrap())
+        );
+
+        // Static rope via mesh_create(simulate_rope_whip, bake_to_rig=false) works with direct group_path and leaves rig None.
+        let rope_res = execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "simulate_rope_whip",
+                "name": "DirectStaticRope",
+                "particle_count": 8,
+                "steps": 4,
+                "bake_to_rig": false,
+                "group_path": "group-scenes/world/props"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_create simulate_rope_whip static with direct group_path");
+        assert_eq!(rope_res["group_path"], json!("group-scenes/world/props"));
+        assert_eq!(rope_res["baked_bone_count"], json!(0));
+        assert!(scene.character_rig.is_none());
+
+        // Direct `group_path` on scene_lighting(add_light).
+        let light_res = execute_tool_call(
+            "scene_lighting",
+            &json!({
+                "action": "add_light",
+                "kind": "point",
+                "name": "DirectLamp",
+                "group_path": "group-scenes/world/props"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_lighting add_light with direct group_path");
+        assert_eq!(light_res["group_path"], json!("group-scenes/world/props"));
+        let light_id = tessel_core::NodeId(light_res["node_id"].as_u64().unwrap());
+        assert_eq!(
+            scene.group_path_for_node(light_id),
+            Some(&GroupPath::new("group-scenes/world/props").unwrap())
+        );
+
+        // Type mismatch & MainGroup violation must be rejected cleanly.
+        assert!(execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "primitive",
+                "kind": "cube",
+                "group_path": "group-scenes/world/voxels"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert!(execute_tool_call(
+            "scene_lighting",
+            &json!({
+                "action": "add_light",
+                "kind": "point",
+                "group_path": "group-scenes/world/sprites"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert!(execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "primitive",
+                "kind": "cube",
+                "group_path": "group-scenes/world"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn dt3_voxel_convert_to_poly_mesh_convert_poly_tier_and_preflight_tier_group_budgets() {
+        use tessel_core::{GroupPath, GroupTypeFile};
+
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_dt3_mcp_test");
+
+        // 1. Setup mixed `.tesselstudio` scene with pixel, voxel, low-poly, and mid-poly Child Groups.
+        execute_tool_call(
+            "project",
+            &json!({ "action": "new", "workspace_kind": "tesselstudio" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("new tesselstudio");
+
+        for (child, tf) in [
+            ("voxels", "voxel"),
+            ("low_props", "low-poly"),
+            ("mid_hero", "mid-poly"),
+            ("sprites", "pixel"),
+        ] {
+            execute_tool_call(
+                "scene_node",
+                &json!({
+                    "action": "create_studio_group",
+                    "main_group_name": "world",
+                    "child_group_name": child,
+                    "type_file": tf
+                }),
+                &mut scene,
+                &mut history,
+                &export_dir,
+            )
+            .unwrap_or_else(|e| panic!("create child {child}: {e}"));
+        }
+
+        // Create voxel volume and fill a 3x3x3 block.
+        let vx = execute_tool_call(
+            "voxel",
+            &json!({
+                "action": "create_volume",
+                "name": "SculptBlock",
+                "group_path": "group-scenes/world/voxels"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create voxel");
+        let vx_id = vx["node_id"].as_u64().unwrap();
+        execute_tool_call(
+            "voxel",
+            &json!({
+                "action": "fill_box",
+                "node_id": vx_id,
+                "min": [0, 0, 0],
+                "max": [2, 2, 2],
+                "palette_index": 4
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("fill voxel box");
+
+        // 2. `voxel(action="convert_to_poly")` targeting an explicit mid-poly Child Group.
+        let conv = execute_tool_call(
+            "voxel",
+            &json!({
+                "action": "convert_to_poly",
+                "node_id": vx_id,
+                "name": "HeroMidMesh",
+                "target_type_file": "mid-poly",
+                "target_group_path": "group-scenes/world/mid_hero",
+                "mode": "greedy"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("voxel.convert_to_poly -> mid-poly Child Group");
+        assert_eq!(conv["target_type_file"], json!("mid-poly"));
+        assert_eq!(conv["max_triangles_per_mesh"], json!(100_000));
+        assert_eq!(conv["group_path"], json!("group-scenes/world/mid_hero"));
+        let hero_id = conv["new_node_id"].as_u64().unwrap();
+        assert_eq!(
+            scene.group_path_for_node(tessel_core::NodeId(hero_id)),
+            Some(&GroupPath::new("group-scenes/world/mid_hero").unwrap())
+        );
+
+        // Reject mismatched target_type_file vs target_group_path and reject non-poly targets.
+        assert!(execute_tool_call(
+            "voxel",
+            &json!({
+                "action": "convert_to_poly",
+                "node_id": vx_id,
+                "target_type_file": "low-poly",
+                "target_group_path": "group-scenes/world/mid_hero"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert!(execute_tool_call(
+            "voxel",
+            &json!({
+                "action": "convert_to_poly",
+                "node_id": vx_id,
+                "target_type_file": "high-poly"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+
+        // 3. `mesh_edit(action="convert_poly_tier")` migrating across Child Groups + Undo/Redo.
+        let migrated = execute_tool_call(
+            "mesh_edit",
+            &json!({
+                "action": "convert_poly_tier",
+                "node_id": hero_id,
+                "target_type_file": "low-poly",
+                "target_group_path": "group-scenes/world/low_props",
+                "update_shading": true
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_edit.convert_poly_tier mid-poly -> low-poly Child Group");
+        assert_eq!(migrated["from_type_file"], json!("mid-poly"));
+        assert_eq!(migrated["to_type_file"], json!("low-poly"));
+        assert_eq!(
+            migrated["group_path"],
+            json!("group-scenes/world/low_props")
+        );
+        assert_eq!(
+            scene.group_path_for_node(tessel_core::NodeId(hero_id)),
+            Some(&GroupPath::new("group-scenes/world/low_props").unwrap())
+        );
+
+        // Undo restores original group membership cleanly.
+        history.undo(&mut scene).expect("undo convert_poly_tier");
+        assert_eq!(
+            scene.group_path_for_node(tessel_core::NodeId(hero_id)),
+            Some(&GroupPath::new("group-scenes/world/mid_hero").unwrap())
+        );
+        history.redo(&mut scene).expect("redo convert_poly_tier");
+        assert_eq!(
+            scene.group_path_for_node(tessel_core::NodeId(hero_id)),
+            Some(&GroupPath::new("group-scenes/world/low_props").unwrap())
+        );
+
+        // 4. `mesh_edit(action="convert_poly_tier")` budget gate & `auto_decimate=true` on a dense mid-poly mesh.
+        let dense = execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "terrain",
+                "name": "DenseHill",
+                "subdiv_x": 80,
+                "subdiv_z": 80,
+                "group_path": "group-scenes/world/mid_hero"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create 12800-tri terrain in mid_hero");
+        let dense_id = dense["node_id"].as_u64().unwrap();
+        assert!(
+            scene.lowpoly_meshes[&tessel_core::NodeId(dense_id)].triangle_count() > 10_000,
+            "expected > 10k tris on dense terrain"
+        );
+        // Without auto_decimate, downgrading 12,800 tris to low-poly (10k cap) MUST fail.
+        assert!(execute_tool_call(
+            "mesh_edit",
+            &json!({
+                "action": "convert_poly_tier",
+                "node_id": dense_id,
+                "target_type_file": "low-poly",
+                "target_group_path": "group-scenes/world/low_props"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        // With auto_decimate=true, manifold-safe decimation brings it <= 10,000 tris and succeeds!
+        let decimated_mig = execute_tool_call(
+            "mesh_edit",
+            &json!({
+                "action": "convert_poly_tier",
+                "node_id": dense_id,
+                "target_type_file": "low-poly",
+                "target_group_path": "group-scenes/world/low_props",
+                "auto_decimate": true
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("convert_poly_tier with auto_decimate=true");
+        assert_eq!(decimated_mig["decimated"], json!(true));
+        let after_tris = decimated_mig["triangles_after"].as_u64().unwrap();
+        assert!(
+            after_tris <= 10_000,
+            "expected <= 10000 tris, got {after_tris}"
+        );
+
+        // 5. Add a pixel canvas and inspect `mesh_material(action="preflight")` per-tier & per-ChildGroup budgets.
+        execute_tool_call(
+            "pixel",
+            &json!({
+                "action": "create_canvas",
+                "name": "Badge",
+                "width": 16,
+                "height": 16,
+                "group_path": "group-scenes/world/sprites"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create pixel canvas");
+        // Also put a fresh mid-poly cube in mid_hero so both tiers are non-zero.
+        execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "primitive",
+                "kind": "sphere",
+                "name": "MidOrb",
+                "group_path": "group-scenes/world/mid_hero"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create mid orb");
+
+        let preflight = execute_tool_call(
+            "mesh_material",
+            &json!({ "action": "preflight" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_material preflight");
+        let tb = &preflight["budget"]["tier_budgets"];
+        assert!(tb["low_poly"]["triangles"].as_u64().unwrap() > 0);
+        assert!(tb["mid_poly"]["triangles"].as_u64().unwrap() > 0);
+        assert!(tb["voxel"]["triangles"].as_u64().unwrap() > 0);
+        assert_eq!(tb["pixel"]["canvas_pixels"], json!(256));
+        assert_eq!(tb["low_mid_poly"]["triangles"], json!(0));
+        assert_eq!(tb["mid_high_poly"]["triangles"], json!(0));
+
+        let gbs = preflight["budget"]["group_budgets"]
+            .as_array()
+            .expect("group_budgets array");
+        assert_eq!(gbs.len(), 4);
+        let low_g = gbs
+            .iter()
+            .find(|g| g["group_path"] == "group-scenes/world/low_props")
+            .unwrap();
+        assert_eq!(low_g["type_file"], json!(GroupTypeFile::LowPoly.as_str()));
+        assert_eq!(low_g["exceeds_tier_cap"], json!(false));
     }
 }

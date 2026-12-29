@@ -263,12 +263,17 @@ pub fn show_timeline_with_camera(
         AppMode::Pixel => show_pixel_timeline(ctx, scene, history),
         AppMode::Character => show_character_timeline(ctx, scene, history, live_camera),
         AppMode::Voxel => {
-            if scene.scene_animation.has_clips() {
+            if scene.scene_animation.has_clips()
+                || !scene.scoped_rigs.is_empty()
+                || !scene.master_sequencer.tracks.is_empty()
+            {
                 show_character_timeline(ctx, scene, history, live_camera);
             }
         }
         AppMode::Poly => {
             if scene.scene_animation.has_clips()
+                || !scene.scoped_rigs.is_empty()
+                || !scene.master_sequencer.tracks.is_empty()
                 || scene
                     .character_rig
                     .as_ref()
@@ -2756,7 +2761,11 @@ fn show_character_timeline(
         .inner_margin(Margin::symmetric(12, 6))
         .stroke(Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT));
 
-    if scene.character_rig.is_none() && !scene.scene_animation.has_clips() {
+    if scene.character_rig.is_none()
+        && !scene.scene_animation.has_clips()
+        && scene.scoped_rigs.is_empty()
+        && scene.master_sequencer.tracks.is_empty()
+    {
         let mut pending_cmds: Vec<Command> = Vec::new();
         egui::TopBottomPanel::bottom("tessel_character_timeline")
             .exact_height(44.0)
@@ -2799,6 +2808,75 @@ fn show_character_timeline(
                 });
             });
         for cmd in pending_cmds {
+            super::exec_history(ctx, history, scene, cmd);
+        }
+        return;
+    }
+
+    if (!scene.scoped_rigs.is_empty() || !scene.master_sequencer.tracks.is_empty())
+        && scene.character_rig.is_none()
+        && !scene.scene_animation.has_clips()
+    {
+        let mut pending_seq_cmd: Option<Command> = None;
+        egui::TopBottomPanel::bottom("tessel_master_sequencer_bar")
+            .exact_height(40.0)
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Master Sequencer ({} rigs, {} tracks)",
+                            scene.scoped_rigs.len(),
+                            scene.master_sequencer.tracks.len()
+                        ))
+                        .strong()
+                        .size(11.5)
+                        .color(tokens::ON_SURFACE),
+                    );
+                    ui.separator();
+                    let playing = scene.master_sequencer.playing;
+                    let (icon, tip) = if playing {
+                        (ToolIcon::Pause, "Pause Master Sequencer")
+                    } else {
+                        (ToolIcon::Play, "Play Master Sequencer")
+                    };
+                    if icons::hud_icon_button(ui, icon, tip, playing) {
+                        pending_seq_cmd = Some(Command::SetMasterSequencerPlayback {
+                            time_secs: None,
+                            playing: Some(!playing),
+                            duration_secs: None,
+                            looping: None,
+                        });
+                    }
+                    if icons::hud_icon_button(
+                        ui,
+                        ToolIcon::Stop,
+                        "Rewind Master Sequencer (0.00s)",
+                        false,
+                    ) {
+                        pending_seq_cmd = Some(Command::SetMasterSequencerPlayback {
+                            time_secs: Some(0.0),
+                            playing: Some(false),
+                            duration_secs: None,
+                            looping: None,
+                        });
+                    }
+                    let dur = scene.master_sequencer.duration_secs.max(0.05);
+                    let mut t = scene.master_sequencer.playback_time;
+                    if ui
+                        .add(egui::Slider::new(&mut t, 0.0..=dur).suffix(" s"))
+                        .changed()
+                    {
+                        pending_seq_cmd = Some(Command::SetMasterSequencerPlayback {
+                            time_secs: Some(t),
+                            playing: None,
+                            duration_secs: None,
+                            looping: None,
+                        });
+                    }
+                });
+            });
+        if let Some(cmd) = pending_seq_cmd {
             super::exec_history(ctx, history, scene, cmd);
         }
         return;

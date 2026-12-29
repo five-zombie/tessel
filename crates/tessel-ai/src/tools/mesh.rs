@@ -4,12 +4,12 @@ pub(super) fn mesh_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "mesh_create_primitive",
-            "description": "Create a tier-aware primitive mesh (cube, plane, cylinder, cone, sphere, torus, capsule) with optional segments, smooth_shading, auto_smooth_angle_deg, world position, rotation_deg, scale, and vertical pivot anchor ('bottom' default, 'center', or 'top'). 'size' accepts either a scalar (>= 0.0005) or [sx, sy, sz] non-uniform dimensions.",
+            "description": "Create a tier-aware primitive mesh (cube, plane, cylinder, cone, sphere, torus, capsule) with optional segments, smooth_shading, auto_smooth_angle_deg, position, rotation_deg, scale, and vertical pivot anchor ('bottom' default, 'center', or 'top'). Canonical local axes (+Y Up, +Z Front): 'torus' lies in the XZ plane with its hole/symmetry axis along +Y (major_r=0.36*size, minor_r=0.14*size); 'capsule' & 'cylinder' extend vertically along +Y; 'cone' has its circular base in XZ at y=0 with apex along +Y; 'plane' lies in XZ with +Y normal. 'size' accepts either a scalar (>= 0.0005) or [sx, sy, sz] non-uniform dimensions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["cube", "plane", "cylinder", "cone", "sphere", "torus", "capsule"] },
+                    "kind": { "type": "string", "enum": ["cube", "plane", "cylinder", "cone", "sphere", "torus", "capsule"], "description": "Primitive shape (canonical axes: torus=XZ ring with +Y hole axis; capsule/cylinder=+Y axis; cone=XZ base with +Y apex; plane=XZ with +Y normal)" },
                     "size": {
                         "oneOf": [
                             { "type": "number", "minimum": 0.0005 },
@@ -21,8 +21,8 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "auto_smooth_angle_deg": { "type": ["number", "null"], "minimum": 0.0, "maximum": 180.0, "description": "Optional auto-smooth dihedral angle threshold in degrees (0..=180) or null to clear; defaults to active Poly tier profile" },
                     "anchor": { "type": "string", "enum": ["bottom", "center", "top"], "description": "Local vertical pivot anchor (default 'bottom': y in [0, size_y]; 'center': y in [-size_y/2, +size_y/2]; 'top': y in [-size_y, 0])" },
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
-                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World position of the selected pivot anchor [x, y, z]" },
-                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Node position [x, y, z] of the selected pivot anchor (local to parent; world space when unparented)" },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local Euler rotation [rx, ry, rz] in degrees using intrinsic XYZ order (Rx * Ry * Rz, NOT YXZ)" },
                     "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
                 },
                 "required": ["kind"]
@@ -172,14 +172,14 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                         "minItems": 2,
                         "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
                     },
-                    "radius": { "type": "number", "minimum": 0.005 },
+                    "radius": { "type": "number", "minimum": 0.0005 },
                     "radii": {
                         "type": "array",
-                        "items": { "type": "number", "minimum": 0.005 },
-                        "description": "Optional per-point radius array (must match points length) for organic tapering"
+                        "items": { "type": "number", "minimum": 0.0005 },
+                        "description": "Optional per-point radius array (must match points length) for organic tapering (each >= 0.0005 m)"
                     },
-                    "radius_start": { "type": "number", "minimum": 0.005, "description": "Optional start radius for linear taper along path" },
-                    "radius_end": { "type": "number", "minimum": 0.005, "description": "Optional end radius for linear taper along path" },
+                    "radius_start": { "type": "number", "minimum": 0.0005, "description": "Optional start radius for linear taper along path (>= 0.0005 m)" },
+                    "radius_end": { "type": "number", "minimum": 0.0005, "description": "Optional end radius for linear taper along path (>= 0.0005 m)" },
                     "flatness": { "type": "number", "minimum": 0.1, "maximum": 1.0 },
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 }
                 },
@@ -639,23 +639,24 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "node_id": { "type": "integer" },
                     "face_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 },
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
-                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
-                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Target face normal vector [nx, ny, nz] in mesh-local space" },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"], "description": "Cardinal face normal direction in mesh-local space" },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Inclusive [y_min, y_max] face-centroid filter in mesh-local space (NOT world space)" }
                 },
                 "required": ["palette_index"]
             }
         }),
         json!({
             "name": "mesh_join",
-            "description": "Merge source Poly meshes into target, baking world transforms into target local space, preserving per-face materials/UVs, and deleting source nodes. Provide 'target_node_id' or 'target_node_name', and 'source_node_ids' or 'source_node_name'.",
+            "description": "Merge source Poly meshes into target, baking world transforms into target local space, preserving per-face materials/UVs, and deleting source nodes. Provide 'target_node_id' or 'target_node_name', and 'source_node_ids' or 'source_node_name' (optionally filtered by 'exclude_pattern'). Returns matched source node IDs, names, and count.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_node_id": { "type": "integer", "minimum": 1 },
                     "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target mesh node" },
                     "source_node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1 },
-                    "source_node_name": { "type": "string", "description": "Exact name or glob pattern (e.g. 'Wall_*') of source Poly mesh nodes to merge into target" }
+                    "source_node_name": { "type": "string", "description": "Exact name or glob pattern (e.g. 'Wall_*') of source Poly mesh nodes to merge into target" },
+                    "exclude_pattern": { "type": "string", "description": "Optional exact name or glob pattern (* / ?) excluded from matched source nodes" }
                 }
             }
         }),
@@ -690,14 +691,14 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_bend",
-            "description": "Smoothly bend a Poly mesh along bend_axis ('x'|'y'|'z') curving toward curve_axis ('x'|'y'|'z') by angle_deg — ideal for curved helmet visors, collars, and armor plates.",
+            "description": "Smoothly bend a Poly mesh in mesh-local space along bend_axis ('x'|'y'|'z') around its bounding-box center, curving toward curve_axis ('x'|'y'|'z') by angle_deg. Sign convention: positive angle_deg (> 0) curves mesh endpoints toward +curve_axis; negative angle_deg (< 0) curves endpoints toward -curve_axis.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
-                    "bend_axis": { "type": "string", "enum": ["x", "y", "z"] },
-                    "curve_axis": { "type": "string", "enum": ["x", "y", "z"] },
-                    "angle_deg": { "type": "number" }
+                    "bend_axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Local longitudinal axis along which the mesh spans" },
+                    "curve_axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Local perpendicular axis toward which positive angle_deg bends endpoints (must differ from bend_axis)" },
+                    "angle_deg": { "type": "number", "description": "Total bend angle in degrees: > 0 curves endpoints toward +curve_axis, < 0 curves endpoints toward -curve_axis" }
                 },
                 "required": ["bend_axis", "curve_axis", "angle_deg"]
             }
@@ -859,6 +860,40 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "ratio": { "type": "number", "minimum": 0.1, "maximum": 0.9 }
                 }
+            }
+        }),
+        json!({
+            "name": "mesh_convert_poly_tier",
+            "description": "Migrate a Poly mesh (or its owning group) to another polygonal tier ('low-poly' | 'low-mid-poly' | 'mid-poly' | 'mid-high-poly') with strict triangle budget validation, optional manifold-safe decimation ('auto_decimate' / 'decimate_ratio'), optional tier shading update, and optional .tesselstudio destination group ('target_group_path') in 1 atomic undoable transaction (DT3, #21).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "target_type_file": {
+                        "type": "string",
+                        "enum": ["low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"],
+                        "description": "Destination polygonal tier (rejects pixel, voxel, and high-poly)"
+                    },
+                    "target_group_path": {
+                        "type": "string",
+                        "description": "Optional .tesselstudio destination Child Group ('group-scenes/<main>/<child>') or Main Group ('group-scenes/<main>') to move the mesh into (omit to update the owning group's type_file in place)"
+                    },
+                    "auto_decimate": {
+                        "type": "boolean",
+                        "description": "Automatically apply manifold-preserving decimation when the mesh exceeds the target tier's triangle ceiling (default false)"
+                    },
+                    "decimate_ratio": {
+                        "type": "number",
+                        "minimum": 0.05,
+                        "maximum": 0.99,
+                        "description": "Optional explicit decimation target ratio (0.05..=0.99) applied before validating the destination tier budget"
+                    },
+                    "update_shading": {
+                        "type": "boolean",
+                        "description": "Apply the destination tier's default smooth_shading and auto_smooth_angle_deg profile (default false)"
+                    }
+                },
+                "required": ["target_type_file"]
             }
         }),
         json!({
@@ -1304,9 +1339,9 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "noise_type": { "type": "string", "enum": ["perlin", "simplex"], "description": "3D noise algorithm (default 'perlin')" },
                     "direction": { "type": "string", "enum": ["normal", "xyz", "x", "y", "z"], "description": "Displacement direction (default 'normal')" },
                     "vertex_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 },
-                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
-                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Target vertex/face normal vector [nx, ny, nz] in mesh-local space" },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"], "description": "Cardinal normal direction in mesh-local space" },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Inclusive [y_min, y_max] vertex Y filter in mesh-local space (NOT world space)" }
                 }
             }
         }),
@@ -1593,15 +1628,15 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_deform_nonlinear",
-            "description": "Apply a non-linear math deformer ('bend' R=L/theta, 'twist', 'taper', or 'ffd_lattice' 3D Bernstein polynomial lattice) in-place to a Poly mesh with full Undo/Redo (Phase M4).",
+            "description": "Apply a non-linear math deformer ('bend' R=L/theta, 'twist', 'taper', or 'ffd_lattice' 3D Bernstein polynomial lattice) in-place in mesh-local space to a Poly mesh with full Undo/Redo (Phase M4). For 'bend': positive angle_deg (> 0) curves endpoints toward +curve_axis; negative angle_deg (< 0) curves toward -curve_axis.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "kind": { "type": "string", "enum": ["bend", "twist", "taper", "ffd_lattice"] },
-                    "axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Primary longitudinal deform axis (default 'y')" },
-                    "curve_axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Perpendicular arc bend axis for 'bend'" },
-                    "angle_deg": { "type": "number", "description": "Bend or Twist angle in degrees" },
+                    "axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Primary mesh-local longitudinal deform axis (default 'y')" },
+                    "curve_axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Mesh-local perpendicular arc bend axis for 'bend' (must differ from 'axis')" },
+                    "angle_deg": { "type": "number", "description": "Bend or Twist angle in degrees (for 'bend': > 0 curves endpoints toward +curve_axis, < 0 toward -curve_axis)" },
                     "origin_fraction": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Normalized pivot fraction along axis (default 0.5)" },
                     "start_scale": { "type": "number", "minimum": 0.01, "maximum": 20.0, "description": "Taper start scale (default 1.0)" },
                     "end_scale": { "type": "number", "minimum": 0.01, "maximum": 20.0, "description": "Taper end scale (default 0.5)" },

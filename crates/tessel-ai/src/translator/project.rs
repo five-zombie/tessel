@@ -4,12 +4,15 @@ use std::sync::mpsc;
 use serde_json::{json, Value};
 use tessel_core::{AppMode, Command, GroupPath, GroupTypeFile, HistoryStack, SceneState};
 use tessel_io::{
-    convert_legacy_tessel, export_scene_to_dir_in_sandbox_with_glb_options,
-    import_module_into_scene, load_modular_bundle, load_tessel_project, resolve_sandbox_file_path,
-    resolve_workspace_path, save_modular_bundle, write_sandbox_bytes_atomic, BundleKind,
+    check_external_links_in_scene, convert_legacy_tessel, diagnose_studio_bundle_on_disk,
+    export_scene_to_dir_in_sandbox_with_glb_options, import_module_into_scene,
+    link_module_into_scene, load_modular_bundle, load_tessel_project,
+    localize_linked_module_in_scene, reload_linked_modules_in_scene, repair_studio_bundle_on_disk,
+    resolve_sandbox_file_path, resolve_workspace_path, save_modular_bundle,
+    save_studio_bundle_and_mark_clean, write_sandbox_bytes_atomic, BundleKind,
     ContextualGroupPlacement, ExportFormat, ExportPreset, GlbExportOptions,
-    LegacyConversionOptions, ModuleImportOptions, ModuleImportTarget, SaveBundleOptions,
-    WorkspaceEntry,
+    LegacyConversionOptions, LinkModuleOptions, ModuleImportOptions, ModuleImportTarget,
+    SaveBundleOptions, WorkspaceEntry, STUDIO_MANIFEST_FILENAME,
 };
 
 use super::helpers::{
@@ -65,6 +68,22 @@ pub(super) fn execute(
 ) -> Result<Value, AiError> {
     let is_ws = active_workspace.is_some();
     match name {
+        "project_describe_tiers" => {
+            let filter_tier = match parse_opt_str(args, "type_file")? {
+                None => None,
+                Some(raw) => Some(GroupTypeFile::parse(raw)?),
+            };
+            let wk = if scene.is_studio_workspace() {
+                "tesselstudio"
+            } else {
+                "tessel"
+            };
+            Ok(crate::tools::schema_registry::describe_tiers_json(
+                Some(scene.active_type_file()),
+                Some(wk),
+                filter_tier,
+            ))
+        }
         "project_new" => {
             let workspace_kind = match parse_opt_str(args, "workspace_kind")? {
                 None => "tessel",
@@ -204,6 +223,7 @@ pub(super) fn execute(
         }
         "project_save" => {
             let filename = parse_required_filename(args)?;
+            let full_rewrite = parse_opt_bool_default(args, "full_rewrite", false)?;
             let target = resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
             let kind = if scene.is_studio_workspace()
                 || target
@@ -214,8 +234,17 @@ pub(super) fn execute(
             } else {
                 BundleKind::Asset
             };
-            let report = save_modular_bundle(&target, kind, scene, &SaveBundleOptions::default())?;
-            Ok(json!({
+            let report = if kind == BundleKind::Studio {
+                let save_opts = if full_rewrite {
+                    SaveBundleOptions::default()
+                } else {
+                    SaveBundleOptions::incremental_dirty_only()
+                };
+                save_studio_bundle_and_mark_clean(&target, scene, &save_opts)?
+            } else {
+                save_modular_bundle(&target, kind, scene, &SaveBundleOptions::default())?
+            };
+            let mut resp = json!({
                 "ok": true,
                 "output_path": display_sandbox_path(&target, active_workspace),
                 "file_size_bytes": report.total_bytes_written,
@@ -223,8 +252,93 @@ pub(super) fn execute(
                 "bundle_kind": match report.kind {
                     BundleKind::Asset => "asset",
                     BundleKind::Studio => "studio",
+                },
+                "written_groups": report.written_groups,
+                "skipped_groups": report.skipped_groups,
+                "written_items": report.written_items,
+                "skipped_items": report.skipped_items,
+                "written_animations": report.written_animations,
+                "skipped_animations": report.skipped_animations,
+                "removed_files": report.removed_files,
+                "commit_seq": report.commit_seq,
+                "manifest_written": report.manifest_written
+            });
+            if kind == BundleKind::Studio {
+                let manifest_target = target.join("studio").join(STUDIO_MANIFEST_FILENAME);
+                resp["manifest_path"] =
+                    json!(display_sandbox_path(&manifest_target, active_workspace));
+            }
+            Ok(resp)
+        }
+        "project_studio_doctor" => {
+            let repair = parse_opt_bool_default(args, "repair", false)?;
+            let filename = parse_opt_str(args, "filename")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if let Some(fname) = filename {
+                let target = resolve_sandbox_file_path(allowed_export_dir, fname, is_ws)?;
+                let sandbox_root = active_workspace
+                    .map(|ws| ws.root_dir.as_path())
+                    .unwrap_or(allowed_export_dir);
+                if repair {
+                    let (report, save_report) =
+                        repair_studio_bundle_on_disk(&target, Some(sandbox_root))?;
+                    let mut val = serde_json::to_value(&report)?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("ok".into(), Value::Bool(true));
+                        obj.insert("target".into(), json!("bundle"));
+                        obj.insert("repair".into(), Value::Bool(true));
+                        obj.insert(
+                            "path".into(),
+                            json!(display_sandbox_path(&target, active_workspace)),
+                        );
+                        if let Some(sr) = save_report {
+                            obj.insert("commit_seq".into(), json!(sr.commit_seq));
+                            obj.insert("written_groups".into(), json!(sr.written_groups));
+                            obj.insert("skipped_groups".into(), json!(sr.skipped_groups));
+                            obj.insert("manifest_written".into(), json!(sr.manifest_written));
+                        }
+                    }
+                    Ok(val)
+                } else {
+                    let report = diagnose_studio_bundle_on_disk(&target, Some(sandbox_root))?;
+                    let mut val = serde_json::to_value(&report)?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("ok".into(), Value::Bool(true));
+                        obj.insert("target".into(), json!("bundle"));
+                        obj.insert("repair".into(), Value::Bool(false));
+                        obj.insert(
+                            "path".into(),
+                            json!(display_sandbox_path(&target, active_workspace)),
+                        );
+                    }
+                    Ok(val)
                 }
-            }))
+            } else {
+                let search_root = active_workspace
+                    .map(|ws| ws.root_dir.as_path())
+                    .unwrap_or(allowed_export_dir);
+                let mut report = if repair {
+                    let mut preview = scene.clone();
+                    let preview_report = tessel_core::repair_studio_scene(&mut preview)?;
+                    if preview_report.repaired_count > 0 {
+                        history.execute(scene, Command::RepairStudioScene)?;
+                    }
+                    preview_report
+                } else {
+                    tessel_core::diagnose_studio_scene(scene)
+                };
+                check_external_links_in_scene(scene, &[search_root], &mut report);
+                report.recompute_counts();
+                let mut val = serde_json::to_value(&report)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("ok".into(), Value::Bool(true));
+                    obj.insert("target".into(), json!("active_scene"));
+                    obj.insert("repair".into(), Value::Bool(repair));
+                }
+                Ok(val)
+            }
         }
         "project_open" => {
             let filename = parse_required_filename(args)?;
@@ -383,6 +497,182 @@ pub(super) fn execute(
                 "imported_rig": report.imported_rig,
                 "animation_count": report.animation_count
             }))
+        }
+        "project_link_module" => {
+            let filename = parse_required_filename(args)?;
+            let source_path = resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
+            let parent_group_opt = match parse_opt_str(args, "parent_group_path")? {
+                None => None,
+                Some(raw) => Some(GroupPath::new(raw.trim())?),
+            };
+            let placement = match parse_opt_str(args, "placement")? {
+                None => match parent_group_opt {
+                    Some(parent) => ContextualGroupPlacement::ChildOf(parent),
+                    None => ContextualGroupPlacement::Auto,
+                },
+                Some("auto") => ContextualGroupPlacement::Auto,
+                Some("main_group") => ContextualGroupPlacement::MainGroup,
+                Some("child_of") => {
+                    let parent = parent_group_opt.ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'parent_group_path' is required when placement is 'child_of'".into(),
+                        )
+                    })?;
+                    ContextualGroupPlacement::ChildOf(parent)
+                }
+                Some(other) => {
+                    return Err(AiError::InvalidArguments(format!(
+                        "unsupported 'placement' '{other}'; expected 'auto', 'main_group', or 'child_of'"
+                    )));
+                }
+            };
+            let group_name_override = parse_opt_str(args, "group_name")?.map(str::to_string);
+            let child_group_name_override =
+                parse_opt_str(args, "child_group_name")?.map(str::to_string);
+            let type_file_override = match parse_opt_str(args, "type_file")? {
+                None => None,
+                Some(raw) => Some(GroupTypeFile::parse(raw)?),
+            };
+            let pos = parse_opt_vec3(args, "position")?;
+            let rot_deg = parse_opt_vec3(args, "rotation_deg")?;
+            let scale = parse_opt_vec3(args, "scale")?;
+            let transform_override = if pos.is_some() || rot_deg.is_some() || scale.is_some() {
+                let mut tr = tessel_core::Transform::default();
+                if let Some(p) = pos {
+                    tr.translation = p;
+                }
+                if let Some(r) = rot_deg {
+                    tr.rotation = glam::Quat::from_euler(
+                        glam::EulerRot::XYZ,
+                        r.x.to_radians(),
+                        r.y.to_radians(),
+                        r.z.to_radians(),
+                    );
+                }
+                if let Some(s) = scale {
+                    tr.scale = s;
+                }
+                Some(tr)
+            } else {
+                None
+            };
+            let visible = parse_opt_bool_opt(args, "visible")?;
+            let variant = parse_opt_str(args, "variant")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let color_tint = parse_opt_vec3(args, "color_tint")?;
+            let roughness_offset = match args.get("roughness_offset") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let f = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'roughness_offset' must be a finite number".into(),
+                        )
+                    })? as f32;
+                    if !f.is_finite() || !(-1.0..=1.0).contains(&f) {
+                        return Err(AiError::InvalidArguments(
+                            "'roughness_offset' must be in -1.0..=1.0".into(),
+                        ));
+                    }
+                    Some(f)
+                }
+            };
+            let wrap_sss_strength = match args.get("wrap_sss_strength") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let f = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'wrap_sss_strength' must be a finite number".into(),
+                        )
+                    })? as f32;
+                    if !f.is_finite() || !(0.0..=1.0).contains(&f) {
+                        return Err(AiError::InvalidArguments(
+                            "'wrap_sss_strength' must be in 0.0..=1.0".into(),
+                        ));
+                    }
+                    Some(f)
+                }
+            };
+            let material_override = if color_tint.is_some()
+                || roughness_offset.is_some()
+                || wrap_sss_strength.is_some()
+            {
+                let mut ov = tessel_core::NodeMaterialOverride::default();
+                if let Some(ct) = color_tint {
+                    ov.color_tint = ct.to_array();
+                }
+                if let Some(ro) = roughness_offset {
+                    ov.roughness_offset = ro;
+                }
+                if let Some(sss) = wrap_sss_strength {
+                    ov.wrap_sss_strength = sss;
+                }
+                Some(ov.validated()?)
+            } else {
+                None
+            };
+            let replace_existing_rig =
+                parse_opt_bool_opt(args, "replace_existing_rig")?.unwrap_or(false);
+            let rel_source_path = rel_display(allowed_export_dir, &source_path);
+            let link_opts = LinkModuleOptions {
+                import: ModuleImportOptions {
+                    target: ModuleImportTarget::Studio,
+                    placement,
+                    group_name_override,
+                    child_group_name_override,
+                    type_file_override,
+                    root_transform: transform_override,
+                    replace_existing_rig,
+                },
+                relative_source_path: rel_source_path,
+                overrides: tessel_core::LinkedModuleOverride {
+                    transform: transform_override,
+                    visible,
+                    material_override,
+                    variant,
+                },
+            };
+            let report = link_module_into_scene(scene, Some(history), &source_path, &link_opts)?;
+            let mut val = serde_json::to_value(&report)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("ok".into(), Value::Bool(true));
+                obj.insert("linked".into(), Value::Bool(true));
+            }
+            Ok(val)
+        }
+        "project_reload_linked_modules" => {
+            let filter_group = match parse_opt_str(args, "group_path")? {
+                None => None,
+                Some(raw) => Some(GroupPath::new(raw.trim())?),
+            };
+            let force = parse_opt_bool_default(args, "force", false)?;
+            let report = reload_linked_modules_in_scene(
+                scene,
+                Some(history),
+                allowed_export_dir,
+                is_ws,
+                filter_group.as_ref(),
+                force,
+            )?;
+            let mut val = serde_json::to_value(&report)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("ok".into(), Value::Bool(true));
+            }
+            Ok(val)
+        }
+        "project_localize_module" => {
+            let raw_gp = parse_opt_str(args, "group_path")?.ok_or_else(|| {
+                AiError::InvalidArguments("missing 'group_path' for project_localize_module".into())
+            })?;
+            let gp = GroupPath::new(raw_gp.trim())?;
+            let report = localize_linked_module_in_scene(scene, Some(history), &gp)?;
+            let mut val = serde_json::to_value(&report)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("ok".into(), Value::Bool(true));
+                obj.insert("localized".into(), Value::Bool(true));
+            }
+            Ok(val)
         }
         "project_convert_legacy" => {
             let filename = parse_required_filename(args)?;

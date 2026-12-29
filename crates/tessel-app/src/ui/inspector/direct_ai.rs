@@ -256,24 +256,22 @@ pub(super) fn show_direct_ai_section(
         );
         ui.text_edit_singleline(&mut ai_state.config.model);
     });
-    if ai_state.config.provider != AiProviderKind::Ollama {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Key")
-                    .size(11.0)
-                    .color(tokens::ON_SURFACE_VARIANT),
-            );
-            ui.add(egui::TextEdit::singleline(&mut ai_state.config.api_key).password(true));
-            if icons::hud_icon_button(ui, ToolIcon::Save, "Save API key", false) {
-                if let Err(err) = crate::settings::save_api_key_to_keyring(
-                    ai_state.config.provider,
-                    &ai_state.config.api_key,
-                ) {
-                    ai_state.last_result = Some(Err(format!("Keyring error: {err}")));
-                }
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Key")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        ui.add(egui::TextEdit::singleline(&mut ai_state.config.api_key).password(true));
+        if icons::hud_icon_button(ui, ToolIcon::Save, "Save API key", false) {
+            if let Err(err) = crate::settings::save_api_key_to_keyring(
+                ai_state.config.provider,
+                &ai_state.config.api_key,
+            ) {
+                ai_state.last_result = Some(Err(format!("Keyring error: {err}")));
             }
-        });
-    }
+        }
+    });
 
     ui.add_space(4.0);
     ui.add(

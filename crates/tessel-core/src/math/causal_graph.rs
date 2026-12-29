@@ -1180,6 +1180,11 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             out.push(CausalEntityId::Node(*node_id));
             "SetNodeVisibility"
         }
+        Command::SetNodeLocked { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetNodeLocked"
+        }
+        Command::RepairStudioScene => "RepairStudioScene",
         Command::RenameNode { node_id, .. } => {
             out.push(CausalEntityId::Node(*node_id));
             "RenameNode"
@@ -1236,6 +1241,71 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             push_group(&mut out, group_path);
             "SetGroupTypeFile"
         }
+        Command::SetGroupLocked { group_path, .. } => {
+            push_group(&mut out, group_path);
+            "SetGroupLocked"
+        }
+        Command::SetGroupLoadState { group_path, .. } => {
+            push_group(&mut out, group_path);
+            "SetGroupLoadState"
+        }
+        Command::SetSoloGroup(opt) => {
+            if let Some(gp) = opt {
+                push_group(&mut out, gp);
+            }
+            "SetSoloGroup"
+        }
+        Command::SetSectionPlane(_) => "SetSectionPlane",
+        Command::SetLinkedModule { group_path, .. } => {
+            push_group(&mut out, group_path);
+            "SetLinkedModule"
+        }
+        Command::ReloadLinkedModuleGroup {
+            group_path,
+            palette_entries,
+            ..
+        } => {
+            push_group(&mut out, group_path);
+            for (idx, _) in palette_entries {
+                out.push(CausalEntityId::MaterialSlot(*idx));
+            }
+            "ReloadLinkedModuleGroup"
+        }
+        Command::SetGroupPaletteEntry {
+            group_path, index, ..
+        } => {
+            push_group(&mut out, group_path);
+            out.push(CausalEntityId::MaterialSlot(*index));
+            "SetGroupPaletteEntry"
+        }
+        Command::SetGroupPalette { group_path, .. } => {
+            push_group(&mut out, group_path);
+            "SetGroupPalette"
+        }
+        Command::UpsertStudioScenario(sc) => {
+            for gp in sc.group_visibility.keys() {
+                push_group(&mut out, gp);
+            }
+            for gp in sc.group_material_overrides.keys() {
+                push_group(&mut out, gp);
+            }
+            "UpsertStudioScenario"
+        }
+        Command::RemoveStudioScenario { .. } => "RemoveStudioScenario",
+        Command::SetActiveStudioScenario(_) => "SetActiveStudioScenario",
+        Command::UpsertScopedRig { group_path, .. } => {
+            push_group(&mut out, group_path);
+            "UpsertScopedRig"
+        }
+        Command::RemoveScopedRig { .. } => "RemoveScopedRig",
+        Command::SetScopedRigPlayback { .. } => "SetScopedRigPlayback",
+        Command::SetScopedRigBoneRotation { bone_id, .. } => {
+            out.push(CausalEntityId::Bone(*bone_id));
+            "SetScopedRigBoneRotation"
+        }
+        Command::UpsertMasterSequencerTrack(_) => "UpsertMasterSequencerTrack",
+        Command::RemoveMasterSequencerTrack { .. } => "RemoveMasterSequencerTrack",
+        Command::SetMasterSequencerPlayback { .. } => "SetMasterSequencerPlayback",
         Command::CreateStudioGroup { group_path, .. } => {
             push_group(&mut out, group_path);
             "CreateStudioGroup"

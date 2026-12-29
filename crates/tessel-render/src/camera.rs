@@ -529,6 +529,7 @@ impl OrbitCamera {
             inv_view_proj: inv_vp.to_cols_array_2d(),
             camera_pos: [pos.x, pos.y, pos.z, 1.0],
             light_dir: [light_dir.x, light_dir.y, light_dir.z, 0.0],
+            section_plane: [0.0, 0.0, 0.0, 0.0],
         }
     }
 

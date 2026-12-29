@@ -113,6 +113,20 @@ pub struct SceneSettingsSnapshot {
         skip_serializing_if = "tessel_core::SceneAnimationState::is_empty"
     )]
     pub scene_animation: tessel_core::SceneAnimationState,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub locked_nodes: BTreeSet<NodeId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_palettes: BTreeMap<GroupPath, Palette>,
+    #[serde(
+        default,
+        skip_serializing_if = "tessel_core::StudioScenarioState::is_empty"
+    )]
+    pub studio_scenarios: tessel_core::StudioScenarioState,
+    #[serde(
+        default,
+        skip_serializing_if = "tessel_core::MasterSequencerState::is_empty"
+    )]
+    pub master_sequencer: tessel_core::MasterSequencerState,
 }
 
 fn default_unit_scale() -> f32 {
@@ -197,6 +211,10 @@ impl SceneSettingsSnapshot {
             studio_render_config: scene.studio_render_config,
             view_renderer: scene.view_renderer,
             scene_animation: scene.scene_animation.clone(),
+            locked_nodes: scene.locked_nodes.clone(),
+            group_palettes: scene.group_palettes.clone(),
+            studio_scenarios: scene.studio_scenarios.clone(),
+            master_sequencer: scene.master_sequencer.clone(),
         }
     }
 
@@ -258,6 +276,10 @@ impl SceneSettingsSnapshot {
         scene.studio_render_config = self.studio_render_config;
         scene.view_renderer = self.view_renderer;
         scene.scene_animation = self.scene_animation;
+        scene.locked_nodes = self.locked_nodes;
+        scene.group_palettes = self.group_palettes;
+        scene.studio_scenarios = self.studio_scenarios;
+        scene.master_sequencer = self.master_sequencer;
     }
 }
 
@@ -507,8 +529,14 @@ pub struct StudioGroupRefRecord {
     pub type_file_hash: u64,
     #[serde(default)]
     pub items: BTreeMap<NodeId, ItemRefRecord>,
+    /// Lightweight `SceneNode` metadata stubs cached in `studio/ref` so streaming loads
+    /// (`GroupLoadState::ProxyBbox` / `Unloaded`) avoid reading heavy item files from disk (`TS6`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_stubs: BTreeMap<NodeId, SceneNode>,
     #[serde(default)]
     pub rig_hash: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig_id: Option<String>,
     #[serde(default)]
     pub animations: Vec<AnimRefRecord>,
 }

@@ -99,6 +99,7 @@ impl OverlayPass {
             inv_view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos: [0.0, 5.0, 5.0, 1.0],
             light_dir: [0.55, 0.82, 0.45, 0.0],
+            section_plane: [0.0, 0.0, 0.0, 0.0],
         };
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tessel-overlay-camera-uniform"),
@@ -216,7 +217,9 @@ impl OverlayPass {
         if scene.view_renderer.active {
             // Read-only View Renderer walkthrough: suppress authoring overlays (wireframes, bones,
             // gizmos, placement ghosts). Draw full wireframe capsule when `WireframeCapsule` is
-            // selected, or a subtle ground contact warning ring when a solid proxy hits a wall.
+            // selected, or a subtle ground contact warning ring when a solid proxy hits a wall,
+            // plus lightweight AABB proxy boxes for groups in `GroupLoadState::ProxyBbox` (`TS6`).
+            append_proxy_bbox_overlays(scene, &mut lines);
             if let Some(capsule) = walkthrough_capsule {
                 match capsule.visual {
                     WalkthroughHelperVisual::WireframeCapsule => {
@@ -349,6 +352,7 @@ impl OverlayPass {
             }
 
             if scene.active_mode != AppMode::Pixel {
+                append_proxy_bbox_overlays(scene, &mut lines);
                 append_scene_light_gizmos(scene, show_light_gizmos, &mut lines);
                 for (&decal_id, decal) in &scene.decals {
                     if !tessel_core::is_decal_node_effectively_visible(scene, decal_id) {
@@ -447,6 +451,10 @@ impl OverlayPass {
         self.vertex_count = lines.len() as u32;
     }
 
+    pub const fn vertex_count(&self) -> u32 {
+        self.vertex_count
+    }
+
     pub fn update_camera(&self, queue: &wgpu::Queue, uniform: &CameraUniform) {
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(uniform));
     }
@@ -462,6 +470,61 @@ impl OverlayPass {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, vb.slice(..));
         pass.draw(0..self.vertex_count, 0..1);
+    }
+}
+
+fn append_proxy_bbox_overlays(scene: &SceneState, out: &mut Vec<OverlayVertex>) {
+    if scene.render_refs.is_empty() {
+        return;
+    }
+    let is_valid_proxy_box = |bmin: Vec3, bmax: Vec3| -> bool {
+        bmin.is_finite()
+            && bmax.is_finite()
+            && bmin.x <= bmax.x
+            && bmin.y <= bmax.y
+            && bmin.z <= bmax.z
+            && (bmax - bmin).length_squared() > 1e-8
+    };
+    let mut main_has_valid_child: HashSet<String> = HashSet::new();
+    for (gp, entry) in &scene.render_refs {
+        if gp.is_studio_direct_child_group() && scene.effective_group_load_state(gp).is_proxy() {
+            let (bmin, bmax) = entry.world_aabb_vecs();
+            if is_valid_proxy_box(bmin, bmax) {
+                if let Some(main_gp) = gp.studio_main_group() {
+                    main_has_valid_child.insert(main_gp.to_string());
+                }
+            }
+        }
+    }
+    let proxy_color = [0.20, 0.86, 0.92, 0.95];
+    let diag_color = [0.20, 0.86, 0.92, 0.45];
+    for (gp, entry) in &scene.render_refs {
+        if !scene.effective_group_load_state(gp).is_proxy()
+            || !scene.is_group_visible_under_solo(gp)
+        {
+            continue;
+        }
+        if gp.is_studio_main_group() && main_has_valid_child.contains(gp.as_str()) {
+            continue;
+        }
+        let (bmin, bmax) = entry.world_aabb_vecs();
+        if !is_valid_proxy_box(bmin, bmax) {
+            continue;
+        }
+        push_wire_box(out, bmin, bmax, proxy_color);
+        // Subtle top-face diagonal cross distinguishes proxy bounds from selection wireframes.
+        push_line(
+            out,
+            Vec3::new(bmin.x, bmax.y, bmin.z),
+            Vec3::new(bmax.x, bmax.y, bmax.z),
+            diag_color,
+        );
+        push_line(
+            out,
+            Vec3::new(bmax.x, bmax.y, bmin.z),
+            Vec3::new(bmin.x, bmax.y, bmax.z),
+            diag_color,
+        );
     }
 }
 
@@ -1182,6 +1245,9 @@ fn collect_selected_subtree(scene: &SceneState) -> HashSet<NodeId> {
 }
 
 fn is_lowpoly_node_effectively_visible(scene: &SceneState, node_id: NodeId) -> bool {
+    if !scene.is_node_payload_loaded(node_id) || !scene.is_node_visible_under_solo(node_id) {
+        return false;
+    }
     let mut curr = Some(node_id);
     let mut depth = 0usize;
     while let Some(id) = curr {

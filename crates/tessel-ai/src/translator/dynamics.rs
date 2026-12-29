@@ -47,7 +47,7 @@ fn wrap_creation_for_studio(
             })
             .ok_or_else(|| {
                 AiError::Core(tessel_core::CoreError::StudioHierarchyViolation(
-                    "TesselStudio requires creating objects inside a registered Child Group ('group-scenes/<main>/<child>'); select a Child Group or pass group_path via tessel_change".into(),
+                    "TesselStudio requires creating objects inside a registered Child Group ('group-scenes/<main>/<child>'); select a Child Group or pass group_path directly (or via tessel_change)".into(),
                 ))
             })?;
         Ok(Command::CreateInStudioChildGroup {

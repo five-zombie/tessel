@@ -27,6 +27,8 @@ pub(super) fn execute(
         tool_modes,
         active_workspace,
         target_group,
+        session_mode,
+        ..
     } = ctx;
     let scene = &mut **scene;
     let history = &mut **history;
@@ -34,6 +36,7 @@ pub(super) fn execute(
     let tool_modes: &[ToolMode] = tool_modes;
     let active_workspace = *active_workspace;
     let target_group = *target_group;
+    let session_mode = *session_mode;
     match name {
         "scene_set_mode" => {
             let mode_str = args
@@ -126,10 +129,13 @@ pub(super) fn execute(
                 include_bounds,
                 include_groups,
                 summary_only,
+                session_mode,
+                walkthrough_summary: None,
             };
             let mut out = if let Some(ws) = active_workspace {
                 json!({
                     "ok": true,
+                    "session_mode": session_mode.as_str(),
                     "export_dir": ".",
                     "workspace_name": ws.name,
                     "scene": scene_summary_json_with_options(scene, opts),
@@ -137,6 +143,7 @@ pub(super) fn execute(
             } else {
                 json!({
                     "ok": true,
+                    "session_mode": session_mode.as_str(),
                     "export_dir": canonical_export_dir_string(allowed_export_dir),
                     "scene": scene_summary_json_with_options(scene, opts),
                 })
@@ -533,17 +540,83 @@ pub(super) fn execute(
             }))
         }
         "scene_set_parent" => {
-            let target_ids = resolve_multi_node_ids(args, scene, false)?;
+            let raw_node_name = parse_opt_str(args, "node_name")?;
+            let is_glob_expansion = args.get("node_id").is_none_or(Value::is_null)
+                && raw_node_name.is_some_and(pattern_has_glob_wildcard);
+            let exclude_pattern = parse_opt_str(args, "exclude_pattern")?;
+            let raw_target_ids = resolve_multi_node_ids(args, scene, false)?;
             let parent =
                 resolve_optional_single_node_id(args, "parent_node_id", "parent_node_name", scene)?;
+
+            let (mut target_ids, excluded_ids) =
+                filter_excluded_node_ids(scene, raw_target_ids, exclude_pattern)?;
+
+            let mut skipped_parent_ids: Vec<u64> = Vec::new();
+            if is_glob_expansion {
+                if let Some(pid) = parent {
+                    let mut forbidden = std::collections::BTreeSet::new();
+                    let mut cur = Some(pid);
+                    let mut hops = 0usize;
+                    while let Some(anc) = cur {
+                        forbidden.insert(anc);
+                        hops += 1;
+                        if hops > scene.nodes.len() {
+                            break;
+                        }
+                        cur = scene.nodes.get(&anc).and_then(|n| n.parent);
+                    }
+                    let mut filtered = Vec::with_capacity(target_ids.len());
+                    for id in target_ids {
+                        if forbidden.contains(&id) {
+                            skipped_parent_ids.push(id.0);
+                        } else {
+                            filtered.push(id);
+                        }
+                    }
+                    target_ids = filtered;
+                }
+            }
+
+            if target_ids.is_empty() {
+                return Err(AiError::InvalidArguments(
+                    "no target nodes remained to reparent after applying 'exclude_pattern' / skipping parent"
+                        .into(),
+                ));
+            }
+
+            let matched_ids: Vec<u64> = target_ids.iter().map(|id| id.0).collect();
+            let matched_names: Vec<String> = target_ids
+                .iter()
+                .map(|id| {
+                    scene
+                        .nodes
+                        .get(id)
+                        .map(|n| n.name.clone())
+                        .unwrap_or_default()
+                })
+                .collect();
+
             if target_ids.len() == 1 {
                 let node_id = target_ids[0];
                 history.execute(scene, Command::SetNodeParent { node_id, parent })?;
-                Ok(json!({
+                let mut out = json!({
                     "ok": true,
                     "node_id": node_id.0,
+                    "node_ids": matched_ids,
+                    "matched_node_ids": matched_ids,
+                    "matched_names": matched_names,
+                    "matched_count": 1,
+                    "updated_count": 1,
                     "parent_node_id": parent.map(|p| p.0)
-                }))
+                });
+                if !excluded_ids.is_empty() {
+                    out["excluded_node_ids"] =
+                        json!(excluded_ids.iter().map(|id| id.0).collect::<Vec<_>>());
+                }
+                if !skipped_parent_ids.is_empty() {
+                    out["skipped_parent_node_ids"] = json!(skipped_parent_ids);
+                }
+                Ok(out)
             } else {
                 let cmds: Vec<Command> = target_ids
                     .iter()
@@ -551,13 +624,23 @@ pub(super) fn execute(
                     .map(|node_id| Command::SetNodeParent { node_id, parent })
                     .collect();
                 history.execute(scene, Command::Transaction(cmds))?;
-                let ids: Vec<u64> = target_ids.iter().map(|id| id.0).collect();
-                Ok(json!({
+                let mut out = json!({
                     "ok": true,
-                    "node_ids": ids,
-                    "updated_count": ids.len(),
+                    "node_ids": matched_ids,
+                    "matched_node_ids": matched_ids,
+                    "matched_names": matched_names,
+                    "matched_count": matched_ids.len(),
+                    "updated_count": matched_ids.len(),
                     "parent_node_id": parent.map(|p| p.0)
-                }))
+                });
+                if !excluded_ids.is_empty() {
+                    out["excluded_node_ids"] =
+                        json!(excluded_ids.iter().map(|id| id.0).collect::<Vec<_>>());
+                }
+                if !skipped_parent_ids.is_empty() {
+                    out["skipped_parent_node_ids"] = json!(skipped_parent_ids);
+                }
+                Ok(out)
             }
         }
         "scene_duplicate_node" => {
@@ -1189,6 +1272,105 @@ pub(super) fn execute(
                 "previous_type_file": previous_type_file.as_str(),
                 "type_file": target_type_file.as_str(),
                 "max_triangles_per_mesh": target_type_file.max_triangles_per_mesh()
+            }))
+        }
+        "scene_set_node_locked" => {
+            let target_ids = resolve_multi_node_ids(args, scene, false)?;
+            let locked = args
+                .get("locked")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| AiError::InvalidArguments("missing boolean 'locked'".into()))?;
+            if target_ids.len() == 1 {
+                let node_id = target_ids[0];
+                history.execute(scene, Command::SetNodeLocked { node_id, locked })?;
+                Ok(json!({
+                    "ok": true,
+                    "node_id": node_id.0,
+                    "locked": scene.is_node_locked(node_id),
+                    "effectively_locked": scene.is_node_effectively_locked(node_id)
+                }))
+            } else {
+                let cmds: Vec<Command> = target_ids
+                    .iter()
+                    .copied()
+                    .map(|node_id| Command::SetNodeLocked { node_id, locked })
+                    .collect();
+                history.execute(scene, Command::Transaction(cmds))?;
+                let ids: Vec<u64> = target_ids.iter().map(|id| id.0).collect();
+                Ok(json!({
+                    "ok": true,
+                    "node_ids": ids,
+                    "updated_count": ids.len(),
+                    "locked": locked
+                }))
+            }
+        }
+        "scene_set_group_locked" => {
+            let raw_gp = parse_opt_str(args, "group_path")?
+                .ok_or_else(|| AiError::InvalidArguments("missing string 'group_path'".into()))?;
+            let group_path = tessel_core::GroupPath::new(raw_gp.trim())?;
+            let locked = args
+                .get("locked")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| AiError::InvalidArguments("missing boolean 'locked'".into()))?;
+            history.execute(
+                scene,
+                Command::SetGroupLocked {
+                    group_path: group_path.clone(),
+                    locked,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "group_path": group_path.as_str(),
+                "locked": locked,
+                "effectively_locked": scene.is_group_effectively_locked(&group_path)
+            }))
+        }
+        "scene_set_group_load_state" => {
+            let raw_gp = parse_opt_str(args, "group_path")?
+                .ok_or_else(|| AiError::InvalidArguments("missing string 'group_path'".into()))?;
+            let group_path = tessel_core::GroupPath::new(raw_gp.trim())?;
+            let raw_state = parse_opt_str(args, "load_state")?
+                .ok_or_else(|| AiError::InvalidArguments("missing string 'load_state'".into()))?;
+            let load_state = tessel_core::GroupLoadState::parse(raw_state)?;
+            let evict_payloads = parse_opt_bool(args, "evict_payloads")?;
+            let bundle_path = parse_opt_str(args, "bundle_path")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            history.execute(
+                scene,
+                Command::SetGroupLoadState {
+                    group_path: group_path.clone(),
+                    load_state,
+                },
+            )?;
+
+            let mut evicted_payloads = 0usize;
+            let mut streamed_payloads = 0usize;
+            if !load_state.is_loaded() && evict_payloads {
+                evicted_payloads = scene.evict_unloaded_group_payloads(&group_path);
+            } else if load_state.is_loaded() {
+                if let Some(bp) = bundle_path {
+                    let resolved = tessel_io::resolve_sandbox_file_path(
+                        allowed_export_dir,
+                        bp,
+                        active_workspace.is_some(),
+                    )?;
+                    streamed_payloads =
+                        tessel_io::stream_reload_studio_group(&resolved, scene, &group_path)?;
+                }
+            }
+
+            Ok(json!({
+                "ok": true,
+                "group_path": group_path.as_str(),
+                "load_state": load_state.as_str(),
+                "effective_load_state": scene.effective_group_load_state(&group_path).as_str(),
+                "evicted_payloads": evicted_payloads,
+                "streamed_payloads": streamed_payloads,
+                "has_evicted_payloads": scene.group_has_evicted_payloads(&group_path),
             }))
         }
         other => Err(AiError::UnknownTool(other.to_string())),

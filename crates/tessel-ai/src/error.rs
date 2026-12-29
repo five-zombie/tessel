@@ -32,6 +32,9 @@ pub enum AiError {
     #[error("invalid tool arguments: {0}")]
     InvalidArguments(String),
 
+    #[error("invalid tool arguments: {message}")]
+    InvalidArgumentsWithDetails { message: String, details: Value },
+
     #[error("tool loop limit reached (max 8 iterations)")]
     ToolLoopLimitReached,
 
@@ -61,20 +64,30 @@ pub enum AiError {
 }
 
 impl AiError {
+    fn core_structured_code(err: &CoreError) -> &'static str {
+        match err {
+            CoreError::NodeNotFound(_) => "NODE_NOT_FOUND",
+            CoreError::InvalidPaletteIndex => "INVALID_PALETTE_INDEX",
+            CoreError::OutOfBounds => "OUT_OF_BOUNDS",
+            CoreError::ViewRendererReadOnly => "VIEW_RENDERER_READ_ONLY",
+            CoreError::LockedNodeOrGroup(_) => "LOCKED_NODE_OR_GROUP",
+            CoreError::GroupTypeMismatch { .. } => "GROUP_TYPE_MISMATCH",
+            CoreError::InvalidGroupTypeFile(_) => "INVALID_GROUP_TYPE_FILE",
+            CoreError::InvalidGroupPath(_) => "INVALID_GROUP_PATH",
+            CoreError::RenderRefNotFound(_) => "RENDER_REF_NOT_FOUND",
+            CoreError::StudioHierarchyViolation(_) => "STUDIO_HIERARCHY_VIOLATION",
+            CoreError::PolycountGuardExceeded { .. } => "POLYCOUNT_LIMIT_EXCEEDED",
+            CoreError::InvalidGeometry { .. } => "INVALID_ARGUMENTS",
+            CoreError::HierarchyCycle { .. } => "HIERARCHY_CYCLE",
+            _ => "INTERNAL_ERROR",
+        }
+    }
+
     pub fn structured_code(&self) -> &'static str {
         match self {
-            Self::Core(CoreError::NodeNotFound(_)) => "NODE_NOT_FOUND",
-            Self::Core(CoreError::InvalidPaletteIndex) => "INVALID_PALETTE_INDEX",
-            Self::Core(CoreError::OutOfBounds) | Self::OutOfBounds => "OUT_OF_BOUNDS",
-            Self::Core(CoreError::ViewRendererReadOnly) => "VIEW_RENDERER_READ_ONLY",
-            Self::Core(CoreError::GroupTypeMismatch { .. })
-            | Self::Io(IoError::GroupTypeViolation { .. }) => "GROUP_TYPE_MISMATCH",
-            Self::Core(CoreError::InvalidGroupTypeFile(_)) => "INVALID_GROUP_TYPE_FILE",
-            Self::Core(CoreError::InvalidGroupPath(_)) => "INVALID_GROUP_PATH",
-            Self::Core(CoreError::RenderRefNotFound(_)) => "RENDER_REF_NOT_FOUND",
-            Self::Core(CoreError::StudioHierarchyViolation(_)) => "STUDIO_HIERARCHY_VIOLATION",
-            Self::Core(CoreError::PolycountGuardExceeded { .. }) => "POLYCOUNT_LIMIT_EXCEEDED",
-            Self::Core(CoreError::InvalidGeometry { .. }) => "INVALID_ARGUMENTS",
+            Self::Core(err) | Self::Io(IoError::Core(err)) => Self::core_structured_code(err),
+            Self::OutOfBounds => "OUT_OF_BOUNDS",
+            Self::Io(IoError::GroupTypeViolation { .. }) => "GROUP_TYPE_MISMATCH",
             Self::Io(IoError::UnsupportedNestedStudioImport(_)) => {
                 "UNSUPPORTED_NESTED_STUDIO_IMPORT"
             }
@@ -89,7 +102,9 @@ impl AiError {
             Self::WorkspaceMismatch => "WORKSPACE_MISMATCH",
             Self::BatchLimitExceeded => "BATCH_LIMIT_EXCEEDED",
             Self::UnknownTool(_) => "UNKNOWN_TOOL",
-            Self::InvalidArguments(_) => "INVALID_ARGUMENTS",
+            Self::InvalidArguments(_) | Self::InvalidArgumentsWithDetails { .. } => {
+                "INVALID_ARGUMENTS"
+            }
             Self::MissingApiKey => "MISSING_API_KEY",
             Self::ToolLoopLimitReached => "TOOL_LOOP_LIMIT_REACHED",
             Self::Timeout { .. } => "TIMEOUT",
@@ -107,11 +122,13 @@ impl AiError {
             "INVALID_PALETTE_INDEX" => "Use a palette index between 1 and 255.",
             "OUT_OF_BOUNDS" => "Keep voxel coordinates within [-256, 256].",
             "VIEW_RENDERER_READ_ONLY" => "Exit View Renderer mode via viewport_set_view_renderer(active=false) before mutating the scene.",
+            "LOCKED_NODE_OR_GROUP" => "Unlock the target node or studio group via scene_node(action=\"set_node_locked\"|\"set_group_locked\", locked=false) before mutating.",
             "GROUP_TYPE_MISMATCH" => "Ensure the target node kind, polygon tier, or operation complies with the group's type_file (pixel, voxel, low-poly, low-mid-poly, mid-poly, mid-high-poly).",
             "INVALID_GROUP_TYPE_FILE" => "Use one of: pixel, voxel, low-poly, low-mid-poly, mid-poly, mid-high-poly (high-poly is not supported).",
             "INVALID_GROUP_PATH" => "Use a canonical relative POSIX group path like 'group-scene' or 'group-scenes/<group>' without '..' or leading/trailing '/'.",
             "RENDER_REF_NOT_FOUND" => "Call scene_inspect to list active studio/ref group_paths before targeting one.",
             "STUDIO_HIERARCHY_VIOLATION" => "TesselStudio strictly enforces MainGroup (group-scenes/<main>) -> ChildGroup (group-scenes/<main>/<child>) -> Object. Target a Child Group or import via project_import_module.", 
+            "HIERARCHY_CYCLE" => "Ensure parent_node_id is neither the target node itself nor one of its descendants, or pass exclude_pattern when matching nodes via glob.",
             "POLYCOUNT_LIMIT_EXCEEDED" => "Reduce subdivision iterations, texture bake resolution/samples, or remesh resolution (or pass a higher max_triangles within your group type_file tier, or run mesh_decimate first).",
             "UNSUPPORTED_NESTED_STUDIO_IMPORT" => "Import .tessel, .glb, or .obj modules into .tesselstudio; nesting a .tesselstudio inside another .tesselstudio is forbidden.",
             "LEGACY_FORMAT_REQUIRES_CONVERTER" => "Convert legacy v1/v2 .tessel archives first using project_convert_legacy.",
@@ -150,6 +167,15 @@ impl AiError {
                 "reason": reason,
                 "blocked": true,
             });
+        }
+        if let Self::InvalidArgumentsWithDetails { details, .. } = self {
+            if let (Some(out_obj), Some(det_obj)) = (out.as_object_mut(), details.as_object()) {
+                for (k, v) in det_obj {
+                    if !matches!(k.as_str(), "ok" | "code" | "message" | "hint") {
+                        out_obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
         }
         out
     }

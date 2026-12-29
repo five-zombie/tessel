@@ -65,7 +65,19 @@ pub(super) fn validate_parent_depth(
     let mut curr = Some(parent_id);
     let mut hops = 0usize;
     while let Some(anc) = curr {
-        if forbidden_ancestor == Some(anc) || hops + 1 >= crate::scene::MAX_NODE_HIERARCHY_DEPTH {
+        if let Some(forbidden) = forbidden_ancestor {
+            if forbidden == anc {
+                return Err(CoreError::HierarchyCycle {
+                    node_id: forbidden,
+                    parent_id,
+                    reason: format!(
+                        "node {:?} is a descendant of node {:?}",
+                        parent_id, forbidden
+                    ),
+                });
+            }
+        }
+        if hops + 1 >= crate::scene::MAX_NODE_HIERARCHY_DEPTH {
             return Err(CoreError::OutOfBounds);
         }
         curr = scene.nodes.get(&anc).and_then(|n| n.parent);

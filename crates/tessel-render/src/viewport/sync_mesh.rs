@@ -24,7 +24,7 @@ use super::cache::{
     hash_node_skin_binding, hash_palette_rgba, make_lowpoly_draw_id, make_pixel_3d_draw_id,
     merge_bounds, resolve_node_group_meta, CachedLowPolyNode,
 };
-use super::sync::{ArenaLowPolyEntry, Sync3DFrameState};
+use super::sync::{ArenaLowPolyEntry, RigSkinEntry, Sync3DFrameState};
 use super::vertex_build::{
     build_lowpoly_rest_skin_vertices, build_lowpoly_studio_vertices, LowPolyVertexBuildParams,
     RestSkinBuildParams,
@@ -38,6 +38,7 @@ enum LowPolyInstanceGroupKey {
         arc_ptr: usize,
         version: u64,
         morph_fp: u64,
+        group_palette_fp: u64,
         clay_tint: [u8; 4],
         structural_flags: u32,
         cast_shadow: bool,
@@ -46,6 +47,7 @@ enum LowPolyInstanceGroupKey {
         arc_ptr: usize,
         version: u64,
         morph_fp: u64,
+        group_palette_fp: u64,
         node_ov_bits: [u32; 16],
         clay_tint: [u8; 4],
         structural_flags: u32,
@@ -60,10 +62,13 @@ struct LowPolyMember<'a> {
     node_mat: glam::Mat4,
     rest_node_mat: glam::Mat4,
     is_skinned: bool,
+    rig_key: Option<&'a str>,
+    bone_offset: u16,
     is_translucent: bool,
     has_anim_override: bool,
     node_rest_skin_fp: u64,
     morph_fp: u64,
+    group_palette_fp: u64,
     has_custom: bool,
     node_ov: tessel_core::NodeMaterialOverride,
     arena_key: GroupArenaKey,
@@ -226,7 +231,7 @@ fn build_dirty_poly_group(
     prep_idx: usize,
     prepared: &[PreparedLowPolyGroup<'_>],
     scene: &SceneState,
-    skin_solver: Option<&tessel_core::AutoSkinSolver>,
+    rig_skins: &BTreeMap<Option<&str>, RigSkinEntry>,
     need_outline_normals: bool,
 ) -> BuiltLowPolyGroup {
     let prep = &prepared[prep_idx];
@@ -252,6 +257,11 @@ fn build_dirty_poly_group(
     };
     let tri = active_mesh.to_triangulated_flat();
 
+    let group_palette = scene
+        .has_group_palette_override(leader_id)
+        .then(|| scene.palette_for_node(leader_id));
+    let fallback_palette = group_palette.map(|_| &scene.palette);
+    let skin_solver = rig_skins.get(&leader.rig_key).map(|e| &e.solver);
     let (verts, rest_skin_verts, used_bones, raw_bounds, local_centroid) = if leader.is_skinned {
         let rest_out = build_lowpoly_rest_skin_vertices(&RestSkinBuildParams {
             tri: &tri,
@@ -260,8 +270,11 @@ fn build_dirty_poly_group(
             node_id: leader_id,
             rest_node_mat: &leader.rest_node_mat,
             skin_solver,
+            bone_offset: leader.bone_offset,
             has_custom: leader.has_custom,
             need_outline_normals,
+            group_palette,
+            fallback_palette,
         });
         (
             Vec::new(),
@@ -282,6 +295,8 @@ fn build_dirty_poly_group(
             skin: None,
             has_custom: leader.has_custom,
             need_outline_normals,
+            group_palette,
+            fallback_palette,
         });
         let rb = compute_bounds_of(&v);
         let rc = compute_centroid_of(&v);
@@ -391,7 +406,7 @@ impl ViewportRenderer {
             0
         };
         let scene = frame.scene;
-        let skin_solver = frame.skin_solver.as_ref();
+        let rig_skins = &frame.rig_skins;
         let need_outline_normals = frame.need_outline_normals;
         let built_lp_groups: Vec<BuiltLowPolyGroup> = if dirty_lp_indices.len() >= 2 {
             dirty_lp_indices
@@ -401,7 +416,7 @@ impl ViewportRenderer {
                         idx,
                         &prepared_lp_groups,
                         scene,
-                        skin_solver,
+                        rig_skins,
                         need_outline_normals,
                     )
                 })
@@ -414,7 +429,7 @@ impl ViewportRenderer {
                         idx,
                         &prepared_lp_groups,
                         scene,
-                        skin_solver,
+                        rig_skins,
                         need_outline_normals,
                     )
                 })
@@ -451,31 +466,35 @@ impl ViewportRenderer {
                 continue;
             }
             let (node_mat, has_parent_override) = frame.effective_node_world(*node_id);
-            let skip_skin = has_parent_override
-                || !scene
-                    .character_rig
-                    .as_ref()
-                    .is_some_and(|r| r.should_skin_node_in_scene(scene, *node_id));
-            let is_skinned = !skip_skin && frame.skin_solver.is_some();
+            let node_skin = if has_parent_override {
+                None
+            } else {
+                frame.node_rig_skin(*node_id)
+            };
+            let is_skinned = node_skin.is_some();
+            let (rig_key, bone_offset, node_rest_skin_fp) = match node_skin {
+                Some((rk, rig, entry)) => (
+                    rk,
+                    entry.bone_offset,
+                    fnv1a_u64(
+                        fnv1a_u64(entry.config_hash, u64::from(entry.bone_offset)),
+                        hash_node_skin_binding(Some(rig), *node_id),
+                    ),
+                ),
+                None => (None, 0, 0),
+            };
             let rest_node_mat = if is_skinned {
                 scene.node_rest_world_matrix(*node_id)
             } else {
                 glam::Mat4::IDENTITY
             };
-            let node_rest_skin_fp = if !is_skinned {
-                0
-            } else {
-                fnv1a_u64(
-                    frame.rig_skin_config_hash,
-                    hash_node_skin_binding(scene.character_rig.as_ref(), *node_id),
-                )
-            };
             let morph_fp = hash_morph_weights(scene, *node_id, mesh);
-            let node_ov = scene
-                .node_material_overrides
-                .get(node_id)
-                .copied()
-                .unwrap_or_default();
+            let group_palette_fp = if scene.has_group_palette_override(*node_id) {
+                hash_palette_rgba(scene.palette_for_node(*node_id))
+            } else {
+                0
+            };
+            let node_ov = scene.effective_node_material_override(*node_id);
             let has_custom = mesh.texture.is_some()
                 || mesh.normal_map.is_some()
                 || mesh.ao_map.is_some()
@@ -510,6 +529,7 @@ impl ViewportRenderer {
                     arc_ptr: Arc::as_ptr(mesh) as usize,
                     version: mesh.version(),
                     morph_fp,
+                    group_palette_fp,
                     node_ov_bits: [
                         node_ov.color_tint[0].to_bits(),
                         node_ov.color_tint[1].to_bits(),
@@ -538,6 +558,7 @@ impl ViewportRenderer {
                     arc_ptr: Arc::as_ptr(mesh) as usize,
                     version: mesh.version(),
                     morph_fp,
+                    group_palette_fp,
                     clay_tint,
                     structural_flags,
                     cast_shadow,
@@ -545,7 +566,7 @@ impl ViewportRenderer {
             };
 
             let has_anim_override = has_parent_override
-                || scene.character_rig.as_ref().is_some_and(|r| {
+                || scene.rig_for_node(*node_id).is_some_and(|(_, r)| {
                     r.node_transform_overrides.contains_key(node_id)
                         || r.node_parent_overrides.contains_key(node_id)
                 });
@@ -555,10 +576,13 @@ impl ViewportRenderer {
                 node_mat,
                 rest_node_mat,
                 is_skinned,
+                rig_key,
+                bone_offset,
                 is_translucent,
                 has_anim_override,
                 node_rest_skin_fp,
                 morph_fp,
+                group_palette_fp,
                 has_custom,
                 node_ov,
                 arena_key,
@@ -603,6 +627,7 @@ impl ViewportRenderer {
                 None => fnv1a_step(local_geo_fp, 0),
             };
             local_geo_fp = fnv1a_u64(local_geo_fp, leader.morph_fp);
+            local_geo_fp = fnv1a_u64(local_geo_fp, leader.group_palette_fp);
             local_geo_fp = hash_mesh_modifiers(local_geo_fp, &mesh.modifiers);
             local_geo_fp = fnv1a_step(local_geo_fp, u8::from(leader.has_custom));
             local_geo_fp = fnv1a_step(local_geo_fp, u8::from(frame.need_outline_normals));

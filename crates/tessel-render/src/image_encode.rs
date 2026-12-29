@@ -162,6 +162,18 @@ pub fn compose_rgba_grid_2x2(
     cell_w: u32,
     cell_h: u32,
 ) -> Result<(u32, u32, Vec<u8>), RenderError> {
+    compose_rgba_grid_2x2_labeled(cells, None, cell_w, cell_h)
+}
+
+/// Composes up to 4 RGBA8 cell images into a deterministic 2×2 contact sheet (`2*cell_w` × `2*cell_h`)
+/// with a 2px dark divider border between quadrants and optional crisp top-left label badges
+/// when `labels` is `Some` (`ER3`, `#11`).
+pub fn compose_rgba_grid_2x2_labeled(
+    cells: &[(u32, u32, Vec<u8>)],
+    labels: Option<&[&str]>,
+    cell_w: u32,
+    cell_h: u32,
+) -> Result<(u32, u32, Vec<u8>), RenderError> {
     let cw = cell_w.max(16);
     let ch = cell_h.max(16);
     let total_w = cw
@@ -207,6 +219,11 @@ pub fn compose_rgba_grid_2x2(
             canvas[dst_row..dst_row + row_bytes]
                 .copy_from_slice(&fitted[src_row..src_row + row_bytes]);
         }
+        if let Some(label_list) = labels {
+            if let Some(label) = label_list.get(idx) {
+                draw_quadrant_label_badge(&mut canvas, total_w, total_h, ox, oy, cw, ch, label);
+            }
+        }
     }
 
     // Draw subtle 2px divider cross between quadrants
@@ -225,6 +242,139 @@ pub fn compose_rgba_grid_2x2(
     }
 
     Ok((total_w, total_h, canvas))
+}
+
+/// 5×7 monochrome bitmap glyph table (row-major, bit 4 = leftmost pixel) for zero-dependency
+/// contact-sheet quadrant labels (`ER3`, `#11`).
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        _ => [0x0E, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_quadrant_label_badge(
+    canvas: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    cell_x: u32,
+    cell_y: u32,
+    cell_w: u32,
+    cell_h: u32,
+    label: &str,
+) {
+    let trimmed = label.trim();
+    if trimmed.is_empty() || cell_w < 24 || cell_h < 18 {
+        return;
+    }
+    let scale: u32 = if cell_w >= 200 && cell_h >= 120 { 2 } else { 1 };
+    let pad_x: u32 = 4 * scale;
+    let pad_y: u32 = 3 * scale;
+    let margin: u32 = 4 * scale;
+    let char_adv: u32 = 6 * scale;
+    let glyph_h: u32 = 7 * scale;
+    let max_text_w = cell_w.saturating_sub(margin * 2 + pad_x * 2);
+    let max_chars = (max_text_w / char_adv).max(1) as usize;
+    let chars: Vec<char> = trimmed.chars().take(max_chars).collect();
+    if chars.is_empty() {
+        return;
+    }
+
+    let text_w = (chars.len() as u32) * char_adv - scale;
+    let badge_w = (text_w + pad_x * 2).min(cell_w.saturating_sub(margin));
+    let badge_h = (glyph_h + pad_y * 2).min(cell_h.saturating_sub(margin));
+    let bx0 = cell_x + margin;
+    let by0 = cell_y + margin;
+    let bx1 = (bx0 + badge_w).min(cell_x + cell_w).min(canvas_w);
+    let by1 = (by0 + badge_h).min(cell_y + cell_h).min(canvas_h);
+
+    // Alpha-blend a dark translucent badge backdrop (alpha ~0.78) for readability over any sky/mesh.
+    let bg = [14u16, 16u16, 22u16];
+    let alpha = 200u16;
+    let inv_alpha = 255u16 - alpha;
+    for y in by0..by1 {
+        for x in bx0..bx1 {
+            let idx = ((y as usize) * (canvas_w as usize) + (x as usize)) * 4;
+            canvas[idx] = ((u16::from(canvas[idx]) * inv_alpha + bg[0] * alpha) / 255) as u8;
+            canvas[idx + 1] =
+                ((u16::from(canvas[idx + 1]) * inv_alpha + bg[1] * alpha) / 255) as u8;
+            canvas[idx + 2] =
+                ((u16::from(canvas[idx + 2]) * inv_alpha + bg[2] * alpha) / 255) as u8;
+            canvas[idx + 3] = 255;
+        }
+    }
+
+    let fg = [245u8, 248, 255, 255];
+    let text_x0 = bx0 + pad_x;
+    let text_y0 = by0 + pad_y;
+    for (ci, ch) in chars.iter().enumerate() {
+        let rows = glyph_5x7(*ch);
+        let gx0 = text_x0 + (ci as u32) * char_adv;
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (bits & (1u8 << (4 - rx))) == 0 {
+                    continue;
+                }
+                for sy in 0..scale {
+                    let py = text_y0 + (ry as u32) * scale + sy;
+                    if py >= by1 {
+                        continue;
+                    }
+                    for sx in 0..scale {
+                        let px = gx0 + rx * scale + sx;
+                        if px >= bx1 {
+                            continue;
+                        }
+                        let idx = ((py as usize) * (canvas_w as usize) + (px as usize)) * 4;
+                        canvas[idx..idx + 4].copy_from_slice(&fg);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -311,6 +461,53 @@ mod tests {
 
         // Malformed same-size buffer must be rejected instead of cloned blindly
         assert!(resize_rgba_image(32, 24, &[0u8; 8], 32, 24).is_err());
+    }
+
+    #[test]
+    fn er3_labeled_2x2_grid_draws_distinct_quadrant_badges_without_bleed() {
+        let cell = [120u8, 140, 160, 255].repeat(120 * 80);
+        let cells = vec![
+            (120, 80, cell.clone()),
+            (120, 80, cell.clone()),
+            (120, 80, cell.clone()),
+            (120, 80, cell),
+        ];
+        let (uw, uh, unlabeled) = compose_rgba_grid_2x2(&cells, 120, 80).unwrap();
+        let (lw, lh, labeled) = compose_rgba_grid_2x2_labeled(
+            &cells,
+            Some(&["front", "right", "iso_3_4", "top"]),
+            120,
+            80,
+        )
+        .unwrap();
+        assert_eq!((uw, uh), (lw, lh));
+        assert_ne!(
+            unlabeled, labeled,
+            "draw_labels must render visible badges onto the contact sheet"
+        );
+        // Verify bright glyph pixels (245, 248, 255, 255) appear in all 4 quadrants.
+        let offsets = [(0u32, 0u32), (120, 0), (0, 80), (120, 80)];
+        for (ox, oy) in offsets {
+            let mut fg_count = 0usize;
+            for y in oy..(oy + 24) {
+                for x in ox..(ox + 80) {
+                    let idx = ((y as usize) * (lw as usize) + (x as usize)) * 4;
+                    if labeled[idx..idx + 4] == [245, 248, 255, 255] {
+                        fg_count += 1;
+                    }
+                }
+            }
+            assert!(
+                fg_count >= 15,
+                "expected glyph pixels in quadrant ({ox},{oy}), got {fg_count}"
+            );
+        }
+        // Bottom-right interior corner of each cell must remain untouched by label badge.
+        let untouched_idx = ((75usize) * (lw as usize) + 110usize) * 4;
+        assert_eq!(
+            &labeled[untouched_idx..untouched_idx + 4],
+            &[120, 140, 160, 255]
+        );
     }
 
     #[test]

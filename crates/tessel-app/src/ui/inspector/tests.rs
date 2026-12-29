@@ -511,7 +511,7 @@ fn direct_ai_ui_state_poll_response_executes_tools_and_surfaces_errors() {
 fn apply_provider_selection_uses_saved_settings_profile() {
     let target_provider = AiProviderKind::ALL
         .into_iter()
-        .find(|p| *p != AiProviderKind::Ollama)
+        .find(|p| *p != AiProviderKind::OpenAi)
         .unwrap();
     let mut settings = crate::settings::AppSettings::default();
     settings.set_profile(

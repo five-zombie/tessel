@@ -64,6 +64,182 @@ pub(super) fn project_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "viewport_get_walkthrough_state",
+            "description": "Read the current View Renderer walkthrough physics capsule telemetry (position, eye_position, yaw_deg, pitch_deg, velocity, capsule_radius_m, capsule_height_m, step_up_height_m, is_grounded, standing_on_node_id, ground_slope_deg, blocked_by_node_id, headroom_clearance_m, crouching). Strictly read-only against scene geometry (allowed in View Renderer mode; never bumps scene.revision).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "viewport_walkthrough_teleport",
+            "description": "Teleport the View Renderer walkthrough physics capsule to a world-space position with optional yaw_deg, pitch_deg, snap_to_ground (default true), and capsule dimension overrides (capsule_radius_m, capsule_height_m, step_up_height_m). Strictly read-only against scene geometry (allowed in View Renderer mode; never bumps scene.revision).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "position": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "description": "Target feet world position [x, y, z] in meters"
+                    },
+                    "yaw_deg": {
+                        "type": "number",
+                        "description": "Optional horizontal facing yaw in degrees"
+                    },
+                    "pitch_deg": {
+                        "type": "number",
+                        "minimum": -85.0,
+                        "maximum": 85.0,
+                        "description": "Optional first-person camera pitch in degrees (-85..=85)"
+                    },
+                    "snap_to_ground": {
+                        "type": "boolean",
+                        "description": "Probe downward and snap feet onto the nearest walkable floor below position (default true)"
+                    },
+                    "capsule_radius_m": {
+                        "type": "number",
+                        "minimum": 0.10,
+                        "maximum": 1.50,
+                        "description": "Optional capsule radius in meters (0.10..=1.50, default 0.30)"
+                    },
+                    "capsule_height_m": {
+                        "type": "number",
+                        "minimum": 0.25,
+                        "maximum": 5.0,
+                        "description": "Optional standing capsule height in meters (0.25..=5.0, default 1.75)"
+                    },
+                    "step_up_height_m": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "description": "Optional maximum automatic stair step-up riser height in meters (0.0..=1.0, default 0.35)"
+                    }
+                },
+                "required": ["position"]
+            }
+        }),
+        json!({
+            "name": "viewport_walkthrough_move",
+            "description": "Advance the View Renderer walkthrough physics capsule deterministically per physics tick using either distance-based forward_m/strafe_m OR stick-based move_input [forward, right] + duration_secs (+ optional sprint, turn_yaw_deg, pitch_deg, jump, crouch). Reports start/end position, distance_traveled_m, was_blocked, blocked_by_node_id, max_step_climbed_m, fell_into_void, headroom_clearance_m, and optional post-move first-person preview screenshot (include_screenshot=true). Strictly read-only against scene geometry (allowed in View Renderer mode; never bumps scene.revision).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "forward_m": {
+                        "type": "number",
+                        "minimum": -200.0,
+                        "maximum": 200.0,
+                        "description": "Forward/backward target travel distance in meters (+forward, -backward; mutually exclusive with move_input)"
+                    },
+                    "strafe_m": {
+                        "type": "number",
+                        "minimum": -200.0,
+                        "maximum": 200.0,
+                        "description": "Right/left strafe target travel distance in meters (+right, -left; mutually exclusive with move_input)"
+                    },
+                    "move_input": {
+                        "type": "array",
+                        "items": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Normalized movement input [forward, strafe] in [-1.0, 1.0] paired with duration_secs (mutually exclusive with forward_m/strafe_m)"
+                    },
+                    "duration_secs": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 60.0,
+                        "description": "Simulated movement duration in seconds (0.0..=60.0) when using move_input or jump"
+                    },
+                    "sprint": {
+                        "type": "boolean",
+                        "description": "Multiply walking speed by sprint_multiplier (default false)"
+                    },
+                    "turn_yaw_deg": {
+                        "type": "number",
+                        "minimum": -3600.0,
+                        "maximum": 3600.0,
+                        "description": "Relative horizontal yaw delta in degrees applied before moving"
+                    },
+                    "pitch_deg": {
+                        "type": "number",
+                        "minimum": -85.0,
+                        "maximum": 85.0,
+                        "description": "Optional first-person camera pitch in degrees (-85..=85)"
+                    },
+                    "jump": {
+                        "type": "boolean",
+                        "description": "Trigger a jump impulse on the first tick if grounded (default false)"
+                    },
+                    "crouch": {
+                        "type": "boolean",
+                        "description": "Set crouch state (true lowers capsule height to ~62%; false stands up when overhead headroom permits)"
+                    },
+                    "include_screenshot": {
+                        "type": "boolean",
+                        "description": "Capture a first-person eye-level viewport screenshot after moving (requires offscreen GPU renderer; default false)"
+                    },
+                    "width": { "type": "integer", "minimum": 16, "maximum": 1024 },
+                    "height": { "type": "integer", "minimum": 16, "maximum": 1024 },
+                    "fov_deg": { "type": "number", "minimum": 15.0, "maximum": 110.0 },
+                    "preview": { "type": "boolean" },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"] },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0 },
+                    "draft_mode": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "viewport_walkthrough_follow_path",
+            "description": "Walk the View Renderer physics capsule sequentially across waypoints [[x, y, z], ...] and report per-segment reachability diagnostics (passed, stuck_position, blocking_node_id/name, riser_exceeds_step_limit, headroom_clearance_m, headroom_below_capsule, max_step_climbed_m, fell_into_void, failure_reason), with optional 2x2 waypoint eye-level contact-sheet screenshot (include_contact_sheet=true). Strictly read-only against scene geometry (allowed in View Renderer mode; never bumps scene.revision).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "waypoints": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "items": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 3,
+                            "maxItems": 3
+                        },
+                        "description": "Ordered world-space waypoint coordinates [[x, y, z], ...] in meters (1..=64)"
+                    },
+                    "include_contact_sheet": {
+                        "type": "boolean",
+                        "description": "Render a 2x2 first-person contact-sheet screenshot across up to 4 sampled waypoints (requires offscreen GPU renderer; default false)"
+                    },
+                    "cell_width": { "type": "integer", "minimum": 64, "maximum": 512 },
+                    "cell_height": { "type": "integer", "minimum": 64, "maximum": 512 },
+                    "fov_deg": { "type": "number", "minimum": 15.0, "maximum": 110.0 },
+                    "preview": { "type": "boolean" },
+                    "draw_labels": { "type": "boolean", "description": "Overlay waypoint pass/fail labels onto contact-sheet quadrants (default true)" },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"] },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0 },
+                    "draft_mode": { "type": "boolean" }
+                },
+                "required": ["waypoints"]
+            }
+        }),
+        json!({
+            "name": "project_describe_tiers",
+            "description": "Return the authoritative capability and limit matrix for all 6 Tessel type_file contracts (pixel, voxel, low-poly, low-mid-poly, mid-poly, mid-high-poly), or filter to a single type_file. Read-only; mirrors tessel://tiers and is always allowed in View Renderer mode.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type_file": {
+                        "type": "string",
+                        "enum": ["pixel", "voxel", "low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"],
+                        "description": "Optional specific type_file to inspect (omit to return the full 6-tier capability matrix)"
+                    }
+                }
+            }
+        }),
+        json!({
             "name": "project_new",
             "description": "Reset the active scene and undo history to a fresh empty standalone '.tessel' asset or modular '.tesselstudio' assembly workspace (optionally setting starting mode, medium/polygon-tier type_file lock, and initial studio MainGroup/ChildGroup).",
             "inputSchema": {
@@ -97,14 +273,27 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "project_save",
-            "description": "Atomically save the current editable scene (nodes, palette, rig, animations) to a .tessel project archive inside the allowed export directory (or active authorized workspace root when workspace_id / X-Tessel-Workspace-Id is supplied).",
+            "description": "Atomically save the current editable scene to a modular .tessel or .tesselstudio bundle inside exports/ (or active authorized workspace). For .tesselstudio bundles, performs atomic dirty-group incremental writes by default and emits a deterministic Git-friendly studio/manifest.json.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string" },
+                    "full_rewrite": { "type": "boolean", "description": "Force full content-hash scan instead of O(1) dirty-group fast path (default false)" },
                     "workspace_id": { "type": "string", "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)" }
                 },
                 "required": ["filename"]
+            }
+        }),
+        json!({
+            "name": "project_studio_doctor",
+            "description": "Diagnose and optionally auto-repair a .tesselstudio scene or on-disk bundle: checks orphaned/misplaced nodes, dangling render_refs, type_file mismatches, duplicate sibling names, missing external links, corrupt bundle files, and studio/manifest.json drift. With repair=true, salvages orphans into group-scenes/_recovered/orphans and repairs invariants atomically (undoable on active scene).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repair": { "type": "boolean", "description": "Auto-repair detected structural/bundle issues (default false; read-only diagnostics allowed in View Renderer mode)" },
+                    "filename": { "type": "string", "description": "Optional relative path to an on-disk .tesselstudio bundle directory (omit to diagnose/repair the active in-memory scene)" },
+                    "workspace_id": { "type": "string", "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)" }
+                }
             }
         }),
         json!({
@@ -166,6 +355,56 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "workspace_id": { "type": "string", "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)" }
                 },
                 "required": ["filename"]
+            }
+        }),
+        json!({
+            "name": "project_link_module",
+            "description": "Link an external modular .tessel (v3) bundle into a .tesselstudio Child Group without mutating the source asset, preserving non-destructive local overrides (position/rotation_deg/scale, visible, color_tint, roughness_offset, wrap_sss_strength, variant) across reloads (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filename": { "type": "string", "description": "Relative path to an external .tessel (v3) asset bundle inside exports/ or active workspace root" },
+                    "placement": { "type": "string", "enum": ["auto", "main_group", "child_of"] },
+                    "parent_group_path": { "type": "string", "description": "Existing top-level Main Group path when placement='child_of'" },
+                    "group_name": { "type": "string" },
+                    "child_group_name": { "type": "string" },
+                    "type_file": { "type": "string", "enum": ["pixel", "voxel", "low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"] },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "visible": { "type": "boolean" },
+                    "color_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 2.0 }, "minItems": 3, "maxItems": 3 },
+                    "roughness_offset": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "wrap_sss_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "variant": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "replace_existing_rig": { "type": "boolean" },
+                    "workspace_id": { "type": "string" }
+                },
+                "required": ["filename"]
+            }
+        }),
+        json!({
+            "name": "project_reload_linked_modules",
+            "description": "Reload one or all linked external .tessel Child Groups from disk when their source hash changed (or force=true), preserving non-destructive local placement, visibility, material tint/shading, and variant overrides atomically (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group_path": { "type": "string", "description": "Optional specific linked Child Group path ('group-scenes/<main>/<child>') to reload (omit to reload all linked groups)" },
+                    "force": { "type": "boolean", "description": "Reload even when source content hash is unchanged (default false)" },
+                    "workspace_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "project_localize_module",
+            "description": "Detach a linked external .tessel Child Group into independent local editable studio nodes while keeping its current geometry, transforms, visibility, and material overrides (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group_path": { "type": "string", "description": "Linked studio Child Group path ('group-scenes/<main>/<child>') to localize" },
+                    "workspace_id": { "type": "string" }
+                },
+                "required": ["group_path"]
             }
         }),
         json!({
@@ -498,7 +737,7 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "viewport_screenshot_grid",
-            "description": "Render a 2x2 multi-angle contact sheet (default: Front, Right, 3/4 Iso, Top — auto-framed to visible scene bounds if target/distance omitted, or custom 'views' array of 1..=4 camera poses) into a single image. Supports format/quality/render_scale/draft_mode/chunked.",
+            "description": "Render a 2x2 multi-angle contact sheet (default: Front, Right, 3/4 Iso, Top — auto-framed to visible scene bounds if target/distance omitted, or custom 'views' array of 1..=4 camera poses) into a single image. Supports draw_labels=true to overlay quadrant label badges, returns resolved camera pose metadata (target, distance, world_aabb, view_poses), and supports format/quality/render_scale/draft_mode/chunked.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -510,6 +749,7 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "orthographic": { "type": "boolean" },
                     "telephoto": { "type": "boolean" },
                     "preview": { "type": "boolean", "description": "Hide editor overlays/grid (default true)" },
+                    "draw_labels": { "type": "boolean", "description": "Overlay crisp quadrant label badges onto each contact-sheet cell (default false)" },
                     "format": { "type": "string", "enum": ["png", "jpeg", "webp"] },
                     "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
                     "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0 },
@@ -598,6 +838,53 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "gif_loop_count": { "type": ["integer", "null"], "minimum": 0, "maximum": 65535, "description": "GIF repeat count (0 or null = infinite loop, default 0)" }
                 },
                 "required": ["filename"]
+            }
+        }),
+        json!({
+            "name": "viewport_solo_group",
+            "description": "Non-destructively isolate a studio MainGroup or ChildGroup in the viewport for inspection without mutating authored node visibility (TS7; pass group_path=null or omit to clear solo; allowed in View Renderer mode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group_path": { "type": ["string", "null"], "description": "Canonical GroupPath to solo (e.g. 'group-scenes/city' or 'group-scenes/city/tower'), or null/empty to show all groups" }
+                }
+            }
+        }),
+        json!({
+            "name": "viewport_set_section_plane",
+            "description": "Configure the real-time world-space GPU architectural section clipping plane (TS7; allowed in View Renderer mode). Fragments with dot(world_pos - origin, normal) >= 0 are kept; pass axis ('x'|'-x'|'y'|'-y'|'z'|'-z') + offset OR explicit origin + normal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean", "description": "Enable or disable the section clipping plane (defaults to true when origin/normal/axis is provided)" },
+                    "axis": { "type": "string", "enum": ["x", "-x", "y", "-y", "z", "-z"], "description": "Optional cardinal cut normal direction shortcut (e.g. '-y' cuts away geometry above offset)" },
+                    "offset": { "type": "number", "description": "Plane offset in meters along 'axis' (default 0.0)" },
+                    "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World-space point [x, y, z] on the clipping plane" },
+                    "normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World-space unit normal [nx, ny, nz] pointing toward the kept half-space" }
+                }
+            }
+        }),
+        json!({
+            "name": "viewport_render_queue",
+            "description": "Deterministic batch View Renderer review queue (TS7; allowed in View Renderer mode): renders camera bookmarks x Studio Scenarios x per-MainGroup solo turntables safely inside exports/ (or active workspace root) without mutating live scene state. Supports dry_run=true to preview the exact job matrix without GPU.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prefix": { "type": "string", "minLength": 1, "description": "Relative output filename prefix inside exports/ or active workspace root (e.g. 'review/shot')" },
+                    "bookmark_names": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of saved camera bookmark names (default: all saved bookmarks when turntable_groups is omitted)" },
+                    "scenarios": { "type": "array", "items": { "type": "string" }, "description": "Optional Studio Scenario names to iterate across (pass ['*'] for all saved scenarios; omit for current lighting only)" },
+                    "turntable_groups": { "type": "array", "items": { "type": "string" }, "description": "Optional studio GroupPaths to solo-isolate and render as multi-angle turntables (pass ['*'] for all MainGroups)" },
+                    "turntable_angles": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Number of evenly-spaced yaw angles per solo turntable group (default 4 -> 0/90/180/270 deg)" },
+                    "width": { "type": "integer", "minimum": 32, "maximum": 1024 },
+                    "height": { "type": "integer", "minimum": 32, "maximum": 1024 },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"] },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0 },
+                    "draft_mode": { "type": "boolean" },
+                    "preview": { "type": "boolean" },
+                    "dry_run": { "type": "boolean", "description": "When true, validates paths and returns the planned render matrix without running GPU renders (default false)" }
+                },
+                "required": ["prefix"]
             }
         }),
         json!({

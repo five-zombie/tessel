@@ -232,6 +232,7 @@ impl StudioState {
             "viewport_screenshot"
                 | "viewport_screenshot_grid"
                 | "viewport_render_bookmarks"
+                | "viewport_render_queue"
                 | "viewport_render_turntable_gif"
         );
         let is_workspace_gui_load = call_name == "workspace_load_to_gui";
@@ -425,6 +426,7 @@ impl StudioState {
             is_background_tab: false,
             change_sessions: None,
             progress_tx: req.progress_tx.as_ref(),
+            session_mode: tessel_ai::McpSessionMode::LiveGui,
         };
         let resp = if is_tier_aware_stateless {
             if let Some(tab) = self.tabs.find_mcp_target_tab_mut(target_ws_id) {
@@ -539,10 +541,17 @@ impl StudioState {
             .map(|w| w.root_dir.clone())
             .unwrap_or_else(|| self.dialogs.export_dialog.output_dir.clone());
         let target_ws_id = active_ws_entry.map(|w| w.id.as_str());
+        let prev_walkthrough_snap = if is_active_tab {
+            self.sync_active_gui_walkthrough_to_session();
+            self.snapshot_active_walkthrough_session()
+        } else {
+            None
+        };
         let (target_tab, _, _) = self.tabs.resolve_mcp_target_tab_mut(target_ws_id).ok()?;
         let prev_uid = target_tab.scene.scene_uid();
         let prev_rev = target_tab.scene.revision;
         let prev_dirty = target_tab.scene.dirty_viewport;
+        let prev_vr = target_tab.scene.view_renderer;
         let prev_tab_dirty = target_tab.is_dirty();
         let chunk_store = Arc::clone(&target_tab.mcp_chunk_store);
         let progress_tx = req.progress_tx.clone();
@@ -584,6 +593,20 @@ impl StudioState {
                         .get("isError")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false);
+                    if !is_err
+                        && matches!(
+                            tool_name,
+                            "viewport_screenshot"
+                                | "viewport_screenshot_grid"
+                                | "viewport_render_bookmarks"
+                                | "viewport_render_queue"
+                        )
+                    {
+                        return Ok(res
+                            .get("content")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!([])));
+                    }
                     let text = res
                         .get("content")
                         .and_then(serde_json::Value::as_array)
@@ -618,7 +641,7 @@ impl StudioState {
                 }
             }
         };
-        let resp = tessel_ai::dispatch_mcp_message_with_renderer(
+        let resp = tessel_ai::dispatch_mcp_message_with_walkthrough(
             &req.payload,
             &mut target_tab.scene,
             &mut target_tab.history,
@@ -631,7 +654,9 @@ impl StudioState {
                 is_background_tab: !is_active_tab,
                 change_sessions: Some(target_tab.mcp_change_sessions.as_ref()),
                 progress_tx: req.progress_tx.as_ref(),
+                session_mode: tessel_ai::McpSessionMode::LiveGui,
             },
+            Some(target_tab.mcp_walkthrough_sessions.as_ref()),
             Some(&mut render_hook),
         );
         let tool_succeeded = resp
@@ -679,6 +704,11 @@ impl StudioState {
             self.dialogs.new_project_kind = next_project_kind;
             self.dialogs.quick_start.has_recovery =
                 self.tabs.active().project_files.has_recovery_snapshot();
+        } else if tool_succeeded
+            && is_active_tab
+            && self.sync_active_mcp_walkthrough_to_gui(call_name, prev_vr, prev_walkthrough_snap)
+        {
+            outcome.request_redraw = true;
         }
         if mutated && is_active_tab && self.mcp.debouncer.record_mutation(now) {
             outcome.request_redraw = true;

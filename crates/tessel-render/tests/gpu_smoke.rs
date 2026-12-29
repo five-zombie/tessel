@@ -7783,3 +7783,684 @@ fn smoke_issue_35_glass_depth_rejection_thin_walled_multi_layer_and_fresnel() {
         "unexpected wgpu validation error on Issue #35 glass GPU smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_ts4_group_palette_namespacing_and_studio_scenario_rendering() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::Poly;
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_color = [0.05, 0.05, 0.05];
+    scene.studio_workspace = true;
+    scene.studio_render_config.structural_clay_only = false;
+
+    let main_l = tessel_core::GroupPath::studio_group("left_zone").unwrap();
+    let child_l = main_l.join("cube").unwrap();
+    let main_r = tessel_core::GroupPath::studio_group("right_zone").unwrap();
+    let child_r = main_r.join("cube").unwrap();
+    for (gp, name) in [
+        (&main_l, "Left"),
+        (&child_l, "LeftCube"),
+        (&main_r, "Right"),
+        (&child_r, "RightCube"),
+    ] {
+        tessel_core::Command::CreateStudioGroup {
+            group_path: gp.clone(),
+            name: name.into(),
+            type_file: tessel_core::GroupTypeFile::LowPoly,
+            transform: Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+    }
+
+    // Both cubes use PaletteIndex(1), but MainGroup `left_zone` maps slot 1 -> Red and `right_zone` maps slot 1 -> Blue!
+    let slot1 = PaletteIndex::new(1).unwrap();
+    tessel_core::Command::SetGroupPaletteEntry {
+        group_path: main_l.clone(),
+        index: slot1,
+        entry: Some(tessel_core::PaletteEntry::matte(
+            "PureRed",
+            tessel_core::Rgba8::rgb(245, 20, 20),
+        )),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    tessel_core::Command::SetGroupPaletteEntry {
+        group_path: main_r.clone(),
+        index: slot1,
+        entry: Some(tessel_core::PaletteEntry::matte(
+            "PureBlue",
+            tessel_core::Rgba8::rgb(20, 40, 245),
+        )),
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    tessel_core::Command::CreateInStudioChildGroup {
+        child_group_path: child_l,
+        parent_node: None,
+        command: Box::new(tessel_core::Command::CreatePrimitiveMesh {
+            name: "RedCube".into(),
+            kind: tessel_core::PrimitiveKind::Cube,
+            size: 1.4,
+            material: slot1,
+        }),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let red_id = scene.selected_node.unwrap();
+    tessel_core::Command::SetNodeTransform {
+        node_id: red_id,
+        transform: Transform {
+            translation: Vec3::new(-1.1, 0.0, 0.0),
+            ..Transform::default()
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    tessel_core::Command::CreateInStudioChildGroup {
+        child_group_path: child_r,
+        parent_node: None,
+        command: Box::new(tessel_core::Command::CreatePrimitiveMesh {
+            name: "BlueCube".into(),
+            kind: tessel_core::PrimitiveKind::Cube,
+            size: 1.4,
+            material: slot1,
+        }),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let blue_id = scene.selected_node.unwrap();
+    tessel_core::Command::SetNodeTransform {
+        node_id: blue_id,
+        transform: Transform {
+            translation: Vec3::new(1.1, 0.0, 0.0),
+            ..Transform::default()
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::ZERO;
+    cam.distance = 5.0;
+    cam.yaw = 0.0;
+    cam.pitch = 0.1;
+    let cam_2d = PixelCamera2D::default();
+
+    let render = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ts4-smoke"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, false);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .unwrap()
+            .2
+    };
+
+    let base_rgba = render(&mut viewport, &scene);
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 64 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+    let left_px = px(&base_rgba, 18, 32);
+    let right_px = px(&base_rgba, 46, 32);
+    assert!(
+        left_px[0] > left_px[2] + 40,
+        "left MainGroup cube must render red via its namespaced slot 1, got {left_px:?}"
+    );
+    assert!(
+        right_px[2] > right_px[0] + 40,
+        "right MainGroup cube must render blue via its namespaced slot 1, got {right_px:?}"
+    );
+
+    // Activate non-destructive Studio Scenario hiding `right_zone` -> blue cube disappears while red stays!
+    let mut hide_right = tessel_core::StudioScenario::new("HideRight");
+    hide_right.group_visibility.insert(main_r, false);
+    tessel_core::Command::UpsertStudioScenario(Box::new(hide_right))
+        .apply(&mut scene)
+        .unwrap();
+    tessel_core::Command::SetActiveStudioScenario(Some("HideRight".into()))
+        .apply(&mut scene)
+        .unwrap();
+    let sc_rgba = render(&mut viewport, &scene);
+    let right_hidden_px = px(&sc_rgba, 46, 32);
+    assert!(
+        right_hidden_px[2] < right_px[2].saturating_sub(30),
+        "StudioScenario group_visibility=false must hide right MainGroup non-destructively (before={right_px:?}, after={right_hidden_px:?})"
+    );
+    assert!(scene.nodes[&blue_id].visible);
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on TS4 GPU smoke test: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_ts5_scoped_multi_rig_gpu_skinning_isolation() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping TS5 GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::Poly;
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    scene.environment.background_color = [0.02, 0.02, 0.03];
+    scene.post_process.bloom_enabled = false;
+    scene.post_process.ssao_enabled = false;
+
+    let main_a = tessel_core::GroupPath::studio_group("rig_left").unwrap();
+    let child_a = main_a.join("mesh").unwrap();
+    let main_b = tessel_core::GroupPath::studio_group("rig_right").unwrap();
+    let child_b = main_b.join("mesh").unwrap();
+
+    tessel_core::Command::SetStudioWorkspace(true)
+        .apply(&mut scene)
+        .unwrap();
+    for (gp, label, x) in [
+        (&main_a, "RigLeft", -1.4_f32),
+        (&child_a, "MeshL", 0.0),
+        (&main_b, "RigRight", 1.4_f32),
+        (&child_b, "MeshR", 0.0),
+    ] {
+        tessel_core::Command::CreateStudioGroup {
+            group_path: gp.clone(),
+            name: label.into(),
+            type_file: tessel_core::GroupTypeFile::LowPoly,
+            transform: Transform {
+                translation: Vec3::new(x, 0.0, 0.0),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+    }
+    let red_slot = PaletteIndex::new(1).unwrap();
+    let blue_slot = PaletteIndex::new(2).unwrap();
+    scene.palette.set(
+        red_slot,
+        tessel_core::PaletteEntry::matte("LeftRed", tessel_core::Rgba8::rgb(240, 30, 30)),
+    );
+    scene.palette.set(
+        blue_slot,
+        tessel_core::PaletteEntry::matte("RightBlue", tessel_core::Rgba8::rgb(30, 60, 240)),
+    );
+
+    for (child, name, slot) in [
+        (&child_a, "CubeA", red_slot),
+        (&child_b, "CubeB", blue_slot),
+    ] {
+        tessel_core::Command::CreateInStudioChildGroup {
+            child_group_path: child.clone(),
+            parent_node: None,
+            command: Box::new(tessel_core::Command::CreatePrimitiveMesh {
+                name: name.into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: slot,
+            }),
+        }
+        .apply(&mut scene)
+        .unwrap();
+    }
+
+    let mut rig_a = tessel_core::CharacterRig::biped_template();
+    for b in &mut rig_a.bones {
+        if b.parent.is_none() {
+            b.rest_local.translation = Vec3::new(-1.4, 0.0, 0.0);
+            b.pose_local.translation = b.rest_local.translation;
+        }
+    }
+    let mut rig_b = tessel_core::CharacterRig::biped_template();
+    for b in &mut rig_b.bones {
+        if b.parent.is_none() {
+            b.rest_local.translation = Vec3::new(1.4, 0.0, 0.0);
+            b.pose_local.translation = b.rest_local.translation;
+        }
+    }
+    tessel_core::Command::UpsertScopedRig {
+        rig_id: "rig_a".into(),
+        group_path: main_a,
+        rig: Box::new(rig_a),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    tessel_core::Command::UpsertScopedRig {
+        rig_id: "rig_b".into(),
+        group_path: main_b,
+        rig: Box::new(rig_b),
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 0.5, 0.0);
+    cam.distance = 5.5;
+    cam.yaw = 0.0;
+    cam.pitch = 0.0;
+    let cam_2d = PixelCamera2D::default();
+
+    let render = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ts5-smoke"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .unwrap()
+            .2
+    };
+
+    let base_rgba = render(&mut viewport, &scene);
+    let rest_uploads_0 = viewport.gpu_skinning_rest_upload_count();
+    let dispatches_0 = viewport.gpu_skinning_dispatch_count();
+    assert!(
+        rest_uploads_0 >= 2,
+        "both scoped-rig cubes must upload rest skin buffers"
+    );
+    assert!(
+        dispatches_0 >= 2,
+        "both scoped-rig cubes must dispatch GPU compute skinning"
+    );
+
+    // Shift ONLY rig_a root bone upward out of frame via pose_local; rig_b must stay put!
+    scene.scoped_rigs.get_mut("rig_a").unwrap().rig.bones[0]
+        .pose_local
+        .translation += Vec3::new(0.0, 12.0, 0.0);
+    scene.mark_modified();
+    let moved_rgba = render(&mut viewport, &scene);
+    assert!(
+        viewport.gpu_skinning_dispatch_count() > dispatches_0,
+        "moving rig_a must re-dispatch GPU compute skinning"
+    );
+    assert_eq!(
+        viewport.gpu_skinning_rest_upload_count(),
+        rest_uploads_0,
+        "pose change must NOT re-upload rest-pose vertices"
+    );
+
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 64 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+    let left_before = px(&base_rgba, 16, 32);
+    let left_after = px(&moved_rgba, 16, 32);
+    let right_before = px(&base_rgba, 48, 32);
+    let right_after = px(&moved_rgba, 48, 32);
+
+    assert!(
+        left_before[0] > left_before[2] + 40,
+        "left scoped-rig cube must render red before pose, got {left_before:?}"
+    );
+    assert!(
+        left_after[0] + 30 < left_before[0],
+        "moving rig_a must deform/move left cube out of view (before={left_before:?}, after={left_after:?})"
+    );
+    assert_eq!(
+        right_before, right_after,
+        "moving rig_a must NOT affect isolated rig_b pixels (before={right_before:?}, after={right_after:?})"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on TS5 GPU smoke test: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_ts6_group_streaming_proxy_bbox_and_unloaded_states() {
+    use tessel_core::{Command, GroupLoadState, GroupPath, GroupTypeFile};
+
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    viewport.set_show_gizmo(false);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::Poly;
+    scene.environment.background_color = [0.02, 0.02, 0.03];
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.post_process.bloom_enabled = false;
+    scene.post_process.ssao_enabled = false;
+    Command::SetStudioWorkspace(true).apply(&mut scene).unwrap();
+
+    let red_idx = PaletteIndex::new(50).unwrap();
+    let blue_idx = PaletteIndex::new(51).unwrap();
+    let mut red =
+        tessel_core::PaletteEntry::matte("StreamRed", tessel_core::Rgba8::rgb(245, 30, 30));
+    red.emissive = 2.0;
+    let mut blue =
+        tessel_core::PaletteEntry::matte("StreamBlue", tessel_core::Rgba8::rgb(30, 60, 245));
+    blue.emissive = 2.0;
+    scene.palette.set(red_idx, red);
+    scene.palette.set(blue_idx, blue);
+
+    let main_l = GroupPath::studio_group("left_zone").unwrap();
+    let child_l = main_l.join("block").unwrap();
+    let main_r = GroupPath::studio_group("right_zone").unwrap();
+    let child_r = main_r.join("block").unwrap();
+
+    for (mgp, cgp, mname, cname, x_off, pal) in [
+        (&main_l, &child_l, "LeftZone", "LeftBlock", -1.4f32, red_idx),
+        (
+            &main_r,
+            &child_r,
+            "RightZone",
+            "RightBlock",
+            1.4f32,
+            blue_idx,
+        ),
+    ] {
+        Command::CreateStudioGroup {
+            group_path: mgp.clone(),
+            name: mname.into(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        Command::CreateStudioGroup {
+            group_path: cgp.clone(),
+            name: cname.into(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        Command::CreateInStudioChildGroup {
+            child_group_path: cgp.clone(),
+            parent_node: None,
+            command: Box::new(Command::CreatePrimitiveMesh {
+                name: format!("{mname}Cube"),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.2,
+                material: pal,
+            }),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let cid = scene.selected_node.unwrap();
+        Command::SetNodeTransform {
+            node_id: cid,
+            transform: Transform {
+                translation: Vec3::new(x_off, 0.0, 0.0),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let _ = scene.recompute_render_ref_bounds(cgp);
+        let _ = scene.recompute_render_ref_bounds(mgp);
+    }
+    scene.selected_node = None;
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 0.6, 0.0);
+    cam.distance = 5.2;
+    cam.yaw = 0.0;
+    cam.pitch = 0.0;
+    let cam_2d = PixelCamera2D::default();
+
+    let render = |vp: &mut ViewportRenderer, sc: &SceneState, preview: bool| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ts6-smoke"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, preview);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .unwrap()
+            .2
+    };
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 64 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+
+    // 1. Both groups Loaded: 2 GPU arenas resident, left=red, right=blue.
+    let loaded_rgba = render(&mut viewport, &scene, true);
+    assert_eq!(viewport.arena_count(), 2);
+    assert!(px(&loaded_rgba, 16, 32)[0] > px(&loaded_rgba, 16, 32)[2] + 40);
+    assert!(px(&loaded_rgba, 48, 32)[2] > px(&loaded_rgba, 48, 32)[0] + 40);
+
+    // 2. Switch left_zone -> ProxyBbox: left GPU arena evicted (1 arena), proxy wireframe active!
+    Command::SetGroupLoadState {
+        group_path: main_l.clone(),
+        load_state: GroupLoadState::ProxyBbox,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let proxy_preview_rgba = render(&mut viewport, &scene, true);
+    assert_eq!(
+        viewport.arena_count(),
+        1,
+        "ProxyBbox group must evict its heavy GPU mesh arena from VRAM"
+    );
+    assert!(viewport.last_culling_stats().culled_by_load_state >= 2);
+    // Solid red cube is absent in preview; right blue cube remains intact.
+    assert!(px(&proxy_preview_rgba, 16, 32)[0] < 40);
+    assert!(px(&proxy_preview_rgba, 48, 32)[2] > px(&proxy_preview_rgba, 48, 32)[0] + 40);
+
+    let _proxy_overlay_rgba = render(&mut viewport, &scene, false);
+    let proxy_overlay_verts = viewport.overlay_vertex_count();
+    assert!(
+        proxy_overlay_verts >= 28,
+        "ProxyBbox must emit wireframe AABB overlay lines (12 box edges + 2 top diagonals = 28+ verts), got {proxy_overlay_verts}"
+    );
+
+    // 3. Switch left_zone -> Unloaded: zero GPU arena AND proxy AABB overlay removed!
+    Command::SetGroupLoadState {
+        group_path: main_l,
+        load_state: GroupLoadState::Unloaded,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let unloaded_rgba = render(&mut viewport, &scene, false);
+    assert_eq!(viewport.arena_count(), 1);
+    assert!(
+        viewport.overlay_vertex_count() + 28 <= proxy_overlay_verts,
+        "Unloaded group must not emit ProxyBbox overlay lines (unloaded={}, proxy={})",
+        viewport.overlay_vertex_count(),
+        proxy_overlay_verts
+    );
+    assert!(px(&unloaded_rgba, 16, 32)[0] < 40);
+    assert!(px(&unloaded_rgba, 48, 32)[2] > px(&unloaded_rgba, 48, 32)[0] + 40);
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on TS6 GPU smoke test: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_ts7_view_renderer_solo_group_and_section_plane_clipping() {
+    use tessel_core::{Command, GroupPath, GroupTypeFile, SectionPlaneState, ViewRendererHelper};
+
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    viewport.set_show_gizmo(false);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::Poly;
+    scene.environment.background_color = [0.02, 0.02, 0.03];
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.post_process.bloom_enabled = false;
+    scene.post_process.ssao_enabled = false;
+    Command::SetStudioWorkspace(true).apply(&mut scene).unwrap();
+
+    let red_idx = PaletteIndex::new(52).unwrap();
+    let blue_idx = PaletteIndex::new(53).unwrap();
+    let mut red = tessel_core::PaletteEntry::matte("CutRed", tessel_core::Rgba8::rgb(245, 30, 30));
+    red.emissive = 2.0;
+    let mut blue =
+        tessel_core::PaletteEntry::matte("CutBlue", tessel_core::Rgba8::rgb(30, 60, 245));
+    blue.emissive = 2.0;
+    scene.palette.set(red_idx, red);
+    scene.palette.set(blue_idx, blue);
+
+    let main_a = GroupPath::studio_group("tall_tower").unwrap();
+    let child_a = main_a.join("core").unwrap();
+    let main_b = GroupPath::studio_group("side_annex").unwrap();
+    let child_b = main_b.join("block").unwrap();
+
+    for (mgp, cgp, mname, cname, x_off, size, pal) in [
+        (
+            &main_a,
+            &child_a,
+            "TallTower",
+            "Core",
+            -1.2f32,
+            2.0f32,
+            red_idx,
+        ),
+        (
+            &main_b,
+            &child_b,
+            "SideAnnex",
+            "Block",
+            1.4f32,
+            1.4f32,
+            blue_idx,
+        ),
+    ] {
+        Command::CreateStudioGroup {
+            group_path: mgp.clone(),
+            name: mname.into(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        Command::CreateStudioGroup {
+            group_path: cgp.clone(),
+            name: cname.into(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        Command::CreateInStudioChildGroup {
+            child_group_path: cgp.clone(),
+            parent_node: None,
+            command: Box::new(Command::CreatePrimitiveMesh {
+                name: format!("{mname}Mesh"),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size,
+                material: pal,
+            }),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let cid = scene.selected_node.unwrap();
+        Command::SetNodeTransform {
+            node_id: cid,
+            transform: Transform {
+                translation: Vec3::new(x_off, 0.0, 0.0),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut scene)
+        .unwrap();
+    }
+
+    // Activate read-only View Renderer mode.
+    Command::SetViewRenderer {
+        active: true,
+        helper: Some(ViewRendererHelper::CameraWalkNoclip),
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 1.0, 0.0);
+    cam.distance = 5.5;
+    cam.yaw = 0.0;
+    cam.pitch = 0.0;
+    let cam_2d = PixelCamera2D::default();
+
+    let render = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ts7-smoke"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .unwrap()
+            .2
+    };
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let i = (y * 64 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+
+    // 1. Baseline: both left red tower (y in [0, 2]) and right blue annex render.
+    let base_rgba = render(&mut viewport, &scene);
+    assert!(px(&base_rgba, 18, 22)[0] > px(&base_rgba, 18, 22)[2] + 40);
+    assert!(px(&base_rgba, 18, 42)[0] > px(&base_rgba, 18, 42)[2] + 40);
+    assert!(px(&base_rgba, 48, 36)[2] > px(&base_rgba, 48, 36)[0] + 40);
+
+    // 2. Non-destructive solo_group isolates tall_tower; side_annex disappears on GPU while node.visible stays true!
+    Command::SetSoloGroup(Some(main_a.clone()))
+        .apply(&mut scene)
+        .unwrap();
+    let solo_rgba = render(&mut viewport, &scene);
+    assert!(px(&solo_rgba, 18, 32)[0] > px(&solo_rgba, 18, 32)[2] + 40);
+    assert!(
+        px(&solo_rgba, 48, 36)[2] < 40,
+        "non-solo'd blue annex must be hidden while tall_tower is solo'd"
+    );
+    assert!(scene.nodes.values().all(|n| n.visible));
+
+    // 3. Real-time GPU section plane (`-y` at y=1.0) keeps y <= 1.0 (bottom red) and clips y > 1.0 (top disappears)!
+    Command::SetSectionPlane(SectionPlaneState::from_axis("-y", 1.0, true).unwrap())
+        .apply(&mut scene)
+        .unwrap();
+    let cut_rgba = render(&mut viewport, &scene);
+    let top_after_cut = px(&cut_rgba, 18, 22);
+    let bot_after_cut = px(&cut_rgba, 18, 42);
+    assert!(
+        top_after_cut[0] < 40,
+        "section plane y<=1.0 must clip upper half of red tower (got {top_after_cut:?})"
+    );
+    assert!(
+        bot_after_cut[0] > bot_after_cut[2] + 40,
+        "section plane y<=1.0 must preserve lower half of red tower (got {bot_after_cut:?})"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on TS7 GPU smoke test: {validation_err:?}"
+    );
+}

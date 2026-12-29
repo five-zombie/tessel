@@ -35,6 +35,54 @@ pub struct PolyTierProfile {
     pub default_auto_smooth_angle_deg: f32,
 }
 
+/// Authoritative capability & limit specification for a single [`GroupTypeFile`] (`DT1`, `#21`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TierCapabilitySpec {
+    pub type_file: GroupTypeFile,
+    pub label: String,
+    pub domain: String,
+    pub is_poly: bool,
+    pub entity_kind: String,
+    pub allowed_node_kinds: Vec<String>,
+    pub max_triangles_per_mesh: usize,
+    pub preflight_default_max_triangles: usize,
+    pub allows_dense_sculpt_or_smooth_subdivide: bool,
+    pub max_smooth_subdivide_levels: u32,
+    pub allows_volumetric_sdf_remesh: bool,
+    pub allows_sdf_cutout: bool,
+    pub allows_morph_targets: bool,
+    pub allows_cloth_bone_grid: bool,
+    pub allows_advanced_weight_paint: bool,
+    pub max_skin_influences: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upgrade_target: Option<GroupTypeFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_radial_segments: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_sphere_rings: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_smooth_shading: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_auto_smooth_angle_deg: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_canvas_dim: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_voxel_coord_abs: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_vox_export_dim: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_greedy_mesh_span: Option<i32>,
+}
+
+/// Authoritative matrix covering all 6 canonical [`GroupTypeFile`] contracts (`DT1`, `#21`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TierCapabilityMatrix {
+    pub schema_version: u32,
+    pub poly_entry_tiers: Vec<GroupTypeFile>,
+    pub rejected_type_files: Vec<String>,
+    pub tiers: Vec<TierCapabilitySpec>,
+}
+
 /// Nano-Unit: Cross-medium and geometry-tier contract stored in each group's `type_file`.
 ///
 /// Locks a `group-scene` or `child-group` to exactly one medium/tier and explicitly excludes
@@ -287,6 +335,73 @@ impl GroupTypeFile {
             cap
         } else {
             crate::mesh::DEFAULT_POLYGUARD_HARD_MAX_TRIANGLES
+        }
+    }
+
+    /// Canonical domain bucket for this `type_file` (`"pixel"`, `"voxel"`, or `"poly"`) (`DT1`, `#21`).
+    pub const fn domain(self) -> &'static str {
+        match self {
+            Self::Pixel => "pixel",
+            Self::Voxel => "voxel",
+            Self::LowPoly | Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly => "poly",
+        }
+    }
+
+    /// Node kinds permitted inside a group locked to this `type_file` (`DT1`, `#21`).
+    pub const fn allowed_node_kind_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Pixel => &["Group", "PixelCanvas"],
+            Self::Voxel => &["Group", "VoxelVolume", "RigRoot", "Light", "Decal"],
+            Self::LowPoly | Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly => {
+                &["Group", "PolyMesh", "RigRoot", "Light", "Decal"]
+            }
+        }
+    }
+
+    /// Builds the authoritative [`TierCapabilitySpec`] for this `type_file` (`DT1`, `#21`).
+    pub fn capability_spec(self) -> TierCapabilitySpec {
+        let poly = self.poly_tier_profile();
+        TierCapabilitySpec {
+            type_file: self,
+            label: self.label().to_string(),
+            domain: self.domain().to_string(),
+            is_poly: self.is_poly(),
+            entity_kind: self.mesh_entity_kind().to_string(),
+            allowed_node_kinds: self
+                .allowed_node_kind_names()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            max_triangles_per_mesh: self.max_triangles_per_mesh(),
+            preflight_default_max_triangles: self.preflight_default_max_triangles(),
+            allows_dense_sculpt_or_smooth_subdivide: self.allows_dense_sculpt_or_smooth_subdivide(),
+            max_smooth_subdivide_levels: self.max_smooth_subdivide_levels(),
+            allows_volumetric_sdf_remesh: self.allows_volumetric_sdf_remesh(),
+            allows_sdf_cutout: self.is_poly(),
+            allows_morph_targets: self.allows_morph_targets(),
+            allows_cloth_bone_grid: self.allows_cloth_bone_grid(),
+            allows_advanced_weight_paint: self.allows_advanced_weight_paint(),
+            max_skin_influences: self.max_skin_influences(),
+            upgrade_target: self.upgrade_target(),
+            default_radial_segments: poly.map(|p| p.default_radial_segments),
+            default_sphere_rings: poly.map(|p| p.default_sphere_rings),
+            default_smooth_shading: poly.map(|p| p.default_smooth_shading),
+            default_auto_smooth_angle_deg: poly.map(|p| p.default_auto_smooth_angle_deg),
+            max_canvas_dim: (self == Self::Pixel).then_some(crate::pixel::MAX_PIXEL_CANVAS_DIM),
+            max_voxel_coord_abs: (self == Self::Voxel).then_some(crate::voxel::MAX_VOXEL_COORD_ABS),
+            max_vox_export_dim: (self == Self::Voxel).then_some(crate::voxel::VOX_MAX_DIM),
+            max_greedy_mesh_span: (self == Self::Voxel)
+                .then_some(crate::voxel::GREEDY_MESH_MAX_SPAN),
+        }
+    }
+
+    /// Builds the authoritative [`TierCapabilityMatrix`] for all 6 canonical `type_file`s (`DT1`, `#21`).
+    pub fn capability_matrix() -> TierCapabilityMatrix {
+        TierCapabilityMatrix {
+            schema_version: 1,
+            poly_entry_tiers: Self::POLY_ENTRY_TIERS.to_vec(),
+            rejected_type_files: vec!["high-poly".to_string()],
+            tiers: Self::ALL.iter().map(|t| t.capability_spec()).collect(),
         }
     }
 }
@@ -635,6 +750,64 @@ impl StudioRenderConfig {
     }
 }
 
+/// Per-group streaming residency state for large `.tesselstudio` assemblies (`TS6`, Issue #23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupLoadState {
+    /// Full geometry/voxel/pixel payloads resident in memory and uploaded to GPU.
+    #[default]
+    Loaded,
+    /// Heavy geometry payloads skipped/evicted from GPU; lightweight world-AABB proxy wireframe rendered.
+    ProxyBbox,
+    /// Heavy geometry payloads skipped/evicted from GPU and hidden from viewport; manifest & CausalGraph intact.
+    Unloaded,
+}
+
+impl GroupLoadState {
+    pub const ALL: [Self; 3] = [Self::Loaded, Self::ProxyBbox, Self::Unloaded];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Loaded => "loaded",
+            Self::ProxyBbox => "proxy_bbox",
+            Self::Unloaded => "unloaded",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "loaded" | "full" => Ok(Self::Loaded),
+            "proxy_bbox" | "proxy" | "bbox" => Ok(Self::ProxyBbox),
+            "unloaded" | "offload" | "evicted" => Ok(Self::Unloaded),
+            other => Err(CoreError::InvalidGroupPath(format!(
+                "unknown group load_state '{other}'; expected loaded|proxy_bbox|unloaded"
+            ))),
+        }
+    }
+
+    pub const fn is_loaded(self) -> bool {
+        matches!(self, Self::Loaded)
+    }
+
+    pub const fn is_proxy(self) -> bool {
+        matches!(self, Self::ProxyBbox)
+    }
+
+    pub const fn is_unloaded(self) -> bool {
+        matches!(self, Self::Unloaded)
+    }
+
+    /// Combines a parent `MainGroup` load state with a `ChildGroup`'s own load state:
+    /// `Unloaded` dominates `ProxyBbox`, which dominates `Loaded`.
+    pub const fn combine_effective(parent: Self, child: Self) -> Self {
+        match (parent, child) {
+            (Self::Unloaded, _) | (_, Self::Unloaded) => Self::Unloaded,
+            (Self::ProxyBbox, _) | (_, Self::ProxyBbox) => Self::ProxyBbox,
+            (Self::Loaded, Self::Loaded) => Self::Loaded,
+        }
+    }
+}
+
 /// Role of a group or divider during Wall Occlusion & Transparent Divider culling (`§5.2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -672,6 +845,97 @@ pub enum CollisionProfile {
     StaticTrimesh,
     /// Convex hull or box collider (props, vehicles, obstacles).
     ConvexOrBox,
+}
+
+/// Non-destructive per-instance overrides preserved across `reload_linked_modules` (`TS3`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LinkedModuleOverride {
+    /// Optional local ChildGroup root transform override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<crate::scene::Transform>,
+    /// Optional local visibility override on the ChildGroup root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    /// Optional non-destructive tint/roughness/SSS/dissolve override applied to linked member nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_override: Option<crate::scene::NodeMaterialOverride>,
+    /// Optional named variant tag stored on the linked instance (`<= 64` chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
+impl LinkedModuleOverride {
+    pub fn validated(&self) -> Result<(), CoreError> {
+        if let Some(tr) = &self.transform {
+            if !tr.translation.is_finite()
+                || !tr.rotation.is_finite()
+                || tr.rotation.length_squared() <= 1e-8
+                || !tr.scale.is_finite()
+            {
+                return Err(CoreError::OutOfBounds);
+            }
+        }
+        if let Some(ov) = self.material_override {
+            let _ = ov.validated()?;
+        }
+        if let Some(var) = &self.variant {
+            let trimmed = var.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > 64
+                || var.chars().any(char::is_control)
+            {
+                return Err(CoreError::InvalidGroupPath(format!(
+                    "invalid linked module variant '{var}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.transform.is_none()
+            && self.visible.is_none()
+            && self.material_override.is_none()
+            && self.variant.is_none()
+    }
+}
+
+/// External `.tessel` (v3) module reference metadata stored on a `.tesselstudio` ChildGroup (`TS3`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkedModuleRef {
+    /// Safe relative POSIX path to the external `.tessel` v3 bundle inside the workspace/export sandbox.
+    pub source_path: String,
+    /// Deterministic FNV-1a content hash of the external `.tessel` bundle at last link/reload.
+    #[serde(default)]
+    pub source_hash: u64,
+    /// Commit sequence of the external `.tessel` bundle at last link/reload.
+    #[serde(default)]
+    pub source_commit_seq: u64,
+    /// Non-destructive local overrides re-applied on every reload without mutating the source `.tessel`.
+    #[serde(default)]
+    pub overrides: LinkedModuleOverride,
+}
+
+impl LinkedModuleRef {
+    pub fn validated(&self) -> Result<(), CoreError> {
+        let trimmed = self.source_path.trim();
+        if trimmed.is_empty()
+            || self.source_path.chars().any(char::is_control)
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.contains('\\')
+        {
+            return Err(CoreError::InvalidGroupPath(self.source_path.clone()));
+        }
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Err(CoreError::InvalidGroupPath(self.source_path.clone()));
+        }
+        if trimmed.split('/').any(|seg| seg.is_empty() || seg == "..") {
+            return Err(CoreError::InvalidGroupPath(self.source_path.clone()));
+        }
+        self.overrides.validated()
+    }
 }
 
 /// Sub-Unit: Unified composable render, occlusion, batching, and collision metadata per
@@ -723,6 +987,15 @@ pub struct RenderRefEntry {
     /// Marks this group as needing incremental GPU buffer rebuild and disk flush.
     #[serde(default)]
     pub dirty: bool,
+    /// Prevents mutating this group or any of its member nodes until unlocked (`TS1`).
+    #[serde(default)]
+    pub locked: bool,
+    /// Streaming & proxy residency state (`loaded`, `proxy_bbox`, `unloaded`, `TS6`).
+    #[serde(default)]
+    pub load_state: GroupLoadState,
+    /// Optional external `.tessel` module link metadata for live-reloaded ChildGroups (`TS3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_module: Option<LinkedModuleRef>,
 }
 
 impl RenderRefEntry {
@@ -745,6 +1018,9 @@ impl RenderRefEntry {
             batching_mode: BatchingMode::None,
             collision_profile: CollisionProfile::None,
             dirty: true,
+            locked: false,
+            load_state: GroupLoadState::Loaded,
+            linked_module: None,
         }
     }
 
@@ -769,6 +1045,9 @@ impl RenderRefEntry {
             {
                 return Err(CoreError::OutOfBounds);
             }
+        }
+        if let Some(lm) = &self.linked_module {
+            lm.validated()?;
         }
         Ok(())
     }
@@ -831,6 +1110,93 @@ pub struct ViewRendererState {
 impl ViewRendererState {
     pub const fn is_read_only(&self) -> bool {
         self.active
+    }
+}
+
+fn default_section_plane_normal() -> [f32; 3] {
+    [0.0, -1.0, 0.0]
+}
+
+/// Real-time world-space architectural section clipping plane (`TS7`, Issue #23).
+///
+/// Fragments satisfying `dot(world_pos - origin, normal) >= 0.0` are kept; fragments on the
+/// negative half-space are discarded in the GPU shaders without mutating geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SectionPlaneState {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub origin: [f32; 3],
+    #[serde(default = "default_section_plane_normal")]
+    pub normal: [f32; 3],
+}
+
+impl Default for SectionPlaneState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            origin: [0.0, 0.0, 0.0],
+            normal: default_section_plane_normal(),
+        }
+    }
+}
+
+impl SectionPlaneState {
+    /// Validates finite coordinates and normalizes `normal` to unit length.
+    pub fn validated(self) -> Result<Self, CoreError> {
+        let origin = Vec3::from_array(self.origin);
+        let normal = Vec3::from_array(self.normal);
+        if !origin.is_finite() || !normal.is_finite() {
+            return Err(CoreError::OutOfBounds);
+        }
+        let len_sq = normal.length_squared();
+        if len_sq <= 1e-8 {
+            return Err(CoreError::OutOfBounds);
+        }
+        let unit = (normal / len_sq.sqrt()).to_array();
+        Ok(Self {
+            enabled: self.enabled,
+            origin: self.origin,
+            normal: unit,
+        })
+    }
+
+    /// Constructs a section plane perpendicular to a cardinal axis (`"x"`, `"-x"`, `"y"`, `"-y"`,
+    /// `"z"`, `"-z"`) positioned at `offset` meters along that axis.
+    pub fn from_axis(axis: &str, offset: f32, enabled: bool) -> Result<Self, CoreError> {
+        if !offset.is_finite() {
+            return Err(CoreError::OutOfBounds);
+        }
+        let (origin, normal) = match axis.trim().to_ascii_lowercase().as_str() {
+            "x" | "+x" => ([offset, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            "-x" => ([offset, 0.0, 0.0], [-1.0, 0.0, 0.0]),
+            "y" | "+y" => ([0.0, offset, 0.0], [0.0, 1.0, 0.0]),
+            "-y" => ([0.0, offset, 0.0], [0.0, -1.0, 0.0]),
+            "z" | "+z" => ([0.0, 0.0, offset], [0.0, 0.0, 1.0]),
+            "-z" => ([0.0, 0.0, offset], [0.0, 0.0, -1.0]),
+            _ => return Err(CoreError::OutOfBounds),
+        };
+        Self {
+            enabled,
+            origin,
+            normal,
+        }
+        .validated()
+    }
+
+    /// Returns the GPU plane equation `[nx, ny, nz, -dot(origin, normal)]` when enabled, or
+    /// `[0.0; 4]` (zero normal disables clipping in WGSL) when disabled.
+    pub fn plane_equation(&self) -> [f32; 4] {
+        if !self.enabled {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        let origin = Vec3::from_array(self.origin);
+        let normal = Vec3::from_array(self.normal);
+        if !origin.is_finite() || !normal.is_finite() || normal.length_squared() <= 1e-8 {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        let n = normal.normalize();
+        [n.x, n.y, n.z, -origin.dot(n)]
     }
 }
 
@@ -1350,5 +1716,62 @@ mod tests {
         );
         assert_eq!(studio_scene.active_mode_label(), "Mid-High-Poly");
         assert_eq!(studio_scene.active_preflight_max_triangles(), 250_000);
+    }
+
+    #[test]
+    fn dt1_capability_matrix_covers_all_six_type_files_and_domain_limits() {
+        let matrix = GroupTypeFile::capability_matrix();
+        assert_eq!(matrix.schema_version, 1);
+        assert_eq!(matrix.tiers.len(), 6);
+        assert_eq!(
+            matrix.poly_entry_tiers,
+            vec![GroupTypeFile::LowPoly, GroupTypeFile::MidPoly]
+        );
+        assert_eq!(matrix.rejected_type_files, vec!["high-poly".to_string()]);
+
+        let pixel = &matrix.tiers[0];
+        assert_eq!(pixel.type_file, GroupTypeFile::Pixel);
+        assert_eq!(pixel.domain, "pixel");
+        assert!(!pixel.is_poly);
+        assert_eq!(pixel.max_triangles_per_mesh, 0);
+        assert_eq!(
+            pixel.max_canvas_dim,
+            Some(crate::pixel::MAX_PIXEL_CANVAS_DIM)
+        );
+        assert!(pixel.max_voxel_coord_abs.is_none());
+
+        let voxel = &matrix.tiers[1];
+        assert_eq!(voxel.type_file, GroupTypeFile::Voxel);
+        assert_eq!(voxel.domain, "voxel");
+        assert!(!voxel.is_poly);
+        assert_eq!(voxel.max_skin_influences, 1);
+        assert_eq!(
+            voxel.max_voxel_coord_abs,
+            Some(crate::voxel::MAX_VOXEL_COORD_ABS)
+        );
+        assert_eq!(voxel.max_vox_export_dim, Some(crate::voxel::VOX_MAX_DIM));
+        assert_eq!(
+            voxel.max_greedy_mesh_span,
+            Some(crate::voxel::GREEDY_MESH_MAX_SPAN)
+        );
+        assert!(!voxel.allows_sdf_cutout);
+
+        for (idx, expected_tf, expected_cap, expected_subdiv) in [
+            (2usize, GroupTypeFile::LowPoly, 10_000usize, 0u32),
+            (3, GroupTypeFile::LowMidPoly, 30_000, 1),
+            (4, GroupTypeFile::MidPoly, 100_000, 2),
+            (5, GroupTypeFile::MidHighPoly, 250_000, 2),
+        ] {
+            let spec = &matrix.tiers[idx];
+            assert_eq!(spec.type_file, expected_tf);
+            assert_eq!(spec.domain, "poly");
+            assert!(spec.is_poly);
+            assert!(spec.allows_sdf_cutout);
+            assert_eq!(spec.max_triangles_per_mesh, expected_cap);
+            assert_eq!(spec.max_smooth_subdivide_levels, expected_subdiv);
+            assert!(spec.default_radial_segments.is_some());
+            assert!(spec.max_canvas_dim.is_none());
+            assert!(spec.max_voxel_coord_abs.is_none());
+        }
     }
 }

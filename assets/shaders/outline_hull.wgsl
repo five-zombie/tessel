@@ -17,6 +17,7 @@ struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) dist: f32,
     @location(1) world_y: f32,
+    @location(2) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -46,12 +47,18 @@ fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
     out.clip_pos = camera.view_proj * vec4<f32>(extruded, 1.0);
     out.dist = dist;
     out.world_y = extruded.y;
+    out.world_pos = extruded;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (shadow_map.npr_params.y <= 1e-5) {
+        discard;
+    }
+    if (dot(camera.section_plane.xyz, camera.section_plane.xyz) > 0.25
+        && dot(in.world_pos, camera.section_plane.xyz) + camera.section_plane.w < 0.0)
+    {
         discard;
     }
     var ink = shadow_map.npr_ink_spec.rgb;

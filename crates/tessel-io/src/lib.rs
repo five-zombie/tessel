@@ -21,18 +21,26 @@ use serde::{Deserialize, Serialize};
 use tessel_core::{NodeId, SceneState};
 
 pub use bundle::{
-    cleanup_legacy_palette, convert_legacy_tessel, detect_legacy_zip_archive,
+    build_studio_canonical_manifest, check_external_links_in_scene, cleanup_legacy_palette,
+    compute_asset_bundle_fingerprint, convert_legacy_tessel, decode_studio_manifest_json,
+    detect_legacy_zip_archive, diagnose_studio_bundle_on_disk, encode_studio_manifest_json,
     export_modular_group_bytes, export_modular_studio, import_module_into_scene,
-    inspect_bundle_kind, load_asset_bundle, load_modular_bundle, load_studio_bundle,
-    prepare_module_import, save_asset_bundle, save_modular_bundle, save_studio_bundle,
-    save_studio_bundle_and_mark_clean, BundleKind, BundleSaveReport, ContextualGroupPlacement,
+    inspect_bundle_kind, link_module_into_scene, load_asset_bundle, load_modular_bundle,
+    load_studio_bundle, load_studio_bundle_streaming, localize_linked_module_in_scene,
+    prepare_module_import, reload_linked_modules_in_scene, repair_studio_bundle_on_disk,
+    save_asset_bundle, save_modular_bundle, save_studio_bundle, save_studio_bundle_and_mark_clean,
+    stream_reload_studio_group, BundleKind, BundleSaveReport, ContextualGroupPlacement,
     GodotGroupManifestEntry, GodotStudioManifest, GodotVisibilityRange, ImportedSourceKind,
-    LegacyConversionOptions, LegacyConversionReport, LoadedBundle, ModularExportFormat,
-    ModularExportOptions, ModularExportReport, ModuleImportOptions, ModuleImportReport,
-    ModuleImportTarget, PreparedModuleImport, SaveBundleOptions, ASSET_FORMAT_ID,
-    BUNDLE_SCHEMA_VERSION, DEFAULT_GODOT_MANIFEST_FILENAME, DEFAULT_ZSTD_LEVEL,
-    FAST_AUTOSAVE_ZSTD_LEVEL, GODOT_MODULAR_MANIFEST_FORMAT, GODOT_MODULAR_MANIFEST_SCHEMA_VERSION,
-    MAX_MODULAR_POLY_TRIANGLES, STUDIO_FORMAT_ID,
+    LegacyConversionOptions, LegacyConversionReport, LinkModuleOptions, LinkModuleReport,
+    LoadedBundle, LocalizeModuleReport, ModularExportFormat, ModularExportOptions,
+    ModularExportReport, ModuleImportOptions, ModuleImportReport, ModuleImportTarget,
+    PreparedModuleImport, ReloadLinkedModulesReport, ReloadedLinkedGroupEntry, SaveBundleOptions,
+    StudioCanonicalManifest, StudioManifestAnimEntry, StudioManifestGroupEntry,
+    StudioManifestItemEntry, StudioManifestLinkedModule, ASSET_FORMAT_ID, BUNDLE_SCHEMA_VERSION,
+    DEFAULT_GODOT_MANIFEST_FILENAME, DEFAULT_ZSTD_LEVEL, FAST_AUTOSAVE_ZSTD_LEVEL,
+    GODOT_MODULAR_MANIFEST_FORMAT, GODOT_MODULAR_MANIFEST_SCHEMA_VERSION,
+    MAX_MODULAR_POLY_TRIANGLES, STUDIO_FORMAT_ID, STUDIO_MANIFEST_FILENAME, STUDIO_MANIFEST_FORMAT,
+    STUDIO_MANIFEST_SCHEMA_VERSION,
 };
 pub use error::IoError;
 pub use gltf::{
@@ -461,7 +469,7 @@ pub(crate) fn prepare_scene_for_export<'a>(
                         node.transform.translation += shift;
                     }
                 }
-                if let Some(rig) = cloned.character_rig.as_mut() {
+                let shift_rig = |rig: &mut tessel_core::CharacterRig| {
                     for bone in &mut rig.bones {
                         if bone.parent.is_none() {
                             bone.rest_local.translation += shift;
@@ -491,6 +499,12 @@ pub(crate) fn prepare_scene_for_export<'a>(
                             tessel_core::BoneConstraint::CopyTransform { .. } => {}
                         }
                     }
+                };
+                if let Some(rig) = cloned.character_rig.as_mut() {
+                    shift_rig(rig);
+                }
+                for scoped in cloned.scoped_rigs.values_mut() {
+                    shift_rig(&mut scoped.rig);
                 }
             }
         }
@@ -511,7 +525,7 @@ pub(crate) fn prepare_scene_for_export<'a>(
                 node.transform.rotation = (rot * node.transform.rotation).normalize();
             }
         }
-        if let Some(rig) = cloned.character_rig.as_mut() {
+        let rotate_rig = |rig: &mut tessel_core::CharacterRig| {
             let root_bones: BTreeSet<_> = rig
                 .bones
                 .iter()
@@ -576,6 +590,12 @@ pub(crate) fn prepare_scene_for_export<'a>(
                     tessel_core::BoneConstraint::CopyTransform { .. } => {}
                 }
             }
+        };
+        if let Some(rig) = cloned.character_rig.as_mut() {
+            rotate_rig(rig);
+        }
+        for scoped in cloned.scoped_rigs.values_mut() {
+            rotate_rig(&mut scoped.rig);
         }
     }
 

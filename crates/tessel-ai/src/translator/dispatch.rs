@@ -99,8 +99,14 @@ pub const GROUPED_TOOL_NAMES: [&str; 17] = [
 /// Complete 1:1 canonical dispatch table covering all 299 legacy tools across the 17 domain tools.
 pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     // -------------------------------------------------------------------------
-    // 1. project (13) — ToolMode::Project
+    // 1. project (18) — ToolMode::Project
     // -------------------------------------------------------------------------
+    GroupedActionEntry {
+        group: "project",
+        action: "describe_tiers",
+        legacy_name: "project_describe_tiers",
+        inner_action_key: None,
+    },
     GroupedActionEntry {
         group: "project",
         action: "new",
@@ -115,6 +121,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "project",
+        action: "studio_doctor",
+        legacy_name: "project_studio_doctor",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "project",
         action: "open",
         legacy_name: "project_open",
         inner_action_key: None,
@@ -123,6 +135,24 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "project",
         action: "import_module",
         legacy_name: "project_import_module",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "project",
+        action: "link_module",
+        legacy_name: "project_link_module",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "project",
+        action: "reload_linked_modules",
+        legacy_name: "project_reload_linked_modules",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "project",
+        action: "localize_module",
+        legacy_name: "project_localize_module",
         inner_action_key: None,
     },
     GroupedActionEntry {
@@ -310,6 +340,30 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "viewport",
+        action: "get_walkthrough_state",
+        legacy_name: "viewport_get_walkthrough_state",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "viewport",
+        action: "walkthrough_teleport",
+        legacy_name: "viewport_walkthrough_teleport",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "viewport",
+        action: "walkthrough_move",
+        legacy_name: "viewport_walkthrough_move",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "viewport",
+        action: "walkthrough_follow_path",
+        legacy_name: "viewport_walkthrough_follow_path",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "viewport",
         action: "set_background",
         legacy_name: "viewport_set_background",
         inner_action_key: None,
@@ -348,6 +402,24 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "viewport",
         action: "render_turntable_gif",
         legacy_name: "viewport_render_turntable_gif",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "viewport",
+        action: "solo_group",
+        legacy_name: "viewport_solo_group",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "viewport",
+        action: "set_section_plane",
+        legacy_name: "viewport_set_section_plane",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "viewport",
+        action: "render_queue",
+        legacy_name: "viewport_render_queue",
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
@@ -450,6 +522,24 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "scene_node",
         action: "set_node_visibility",
         legacy_name: "scene_set_node_visibility",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_node",
+        action: "set_node_locked",
+        legacy_name: "scene_set_node_locked",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_node",
+        action: "set_group_locked",
+        legacy_name: "scene_set_group_locked",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_node",
+        action: "set_group_load_state",
+        legacy_name: "scene_set_group_load_state",
         inner_action_key: None,
     },
     GroupedActionEntry {
@@ -559,12 +649,18 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "scene_lighting",
+        action: "scenario",
+        legacy_name: "scene_scenario",
+        inner_action_key: Some("scenario_action"),
+    },
+    GroupedActionEntry {
+        group: "scene_lighting",
         action: "apply_three_point_lighting",
         legacy_name: "scene_apply_three_point_lighting",
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
-    // 8. scene_spatial (10) — ToolMode::Scene
+    // 8. scene_spatial (18) — ToolMode::Scene
     // -------------------------------------------------------------------------
     GroupedActionEntry {
         group: "scene_spatial",
@@ -594,6 +690,54 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "scene_spatial",
         action: "check_overlaps",
         legacy_name: "scene_check_overlaps",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "measure_distance",
+        legacy_name: "scene_measure_distance",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "check_collision",
+        legacy_name: "scene_check_collision",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "resolve_collision",
+        legacy_name: "scene_resolve_collision",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "measure_angle",
+        legacy_name: "scene_measure_angle",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "align_angle",
+        legacy_name: "scene_align_angle",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "measure_corners",
+        legacy_name: "scene_measure_corners",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "sweep_collision",
+        legacy_name: "scene_sweep_collision",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "measure_geometry",
+        legacy_name: "scene_measure_geometry",
         inner_action_key: None,
     },
     GroupedActionEntry {
@@ -941,6 +1085,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         legacy_name: "voxel_convert_to_lowpoly",
         inner_action_key: None,
     },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "convert_to_poly",
+        legacy_name: "voxel_convert_to_poly",
+        inner_action_key: None,
+    },
     // -------------------------------------------------------------------------
     // 12. mesh_create (16) — ToolMode::Poly
     // -------------------------------------------------------------------------
@@ -1197,6 +1347,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "mesh_edit",
         action: "decimate",
         legacy_name: "mesh_decimate",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "mesh_edit",
+        action: "convert_poly_tier",
+        legacy_name: "mesh_convert_poly_tier",
         inner_action_key: None,
     },
     GroupedActionEntry {
@@ -1649,6 +1805,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         legacy_name: "character_import_rig",
         inner_action_key: None,
     },
+    GroupedActionEntry {
+        group: "character_rig",
+        action: "scope_rig",
+        legacy_name: "character_scope_rig",
+        inner_action_key: Some("rig_action"),
+    },
     // -------------------------------------------------------------------------
     // 16. scene_anim (16) — ToolMode::Scene (`CH-01`)
     // -------------------------------------------------------------------------
@@ -1747,6 +1909,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         action: "remove_event",
         legacy_name: "scene_remove_event",
         inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "sequencer",
+        legacy_name: "scene_sequencer",
+        inner_action_key: Some("sequencer_action"),
     },
     // -------------------------------------------------------------------------
     // 17. character_anim (33) — ToolMode::Character

@@ -18,8 +18,10 @@ mod tests;
 mod turntable;
 
 pub use validation::{
+    plan_render_queue_dry_run_json, plan_render_queue_headless,
     validate_render_bookmarks_args_headless, validate_screenshot_args_headless,
-    validate_screenshot_grid_args_headless, validate_turntable_args_headless,
+    validate_screenshot_grid_args_headless, validate_turntable_args_headless, RenderQueueJobKind,
+    RenderQueueJobSpec, RenderQueuePlan, MAX_RENDER_QUEUE_JOBS,
 };
 
 #[cfg(feature = "gpu-render")]
@@ -34,7 +36,8 @@ pub use gpu_args::{
 pub use gpu_render::{
     encode_live_framebuffer_mcp_content, encode_live_framebuffer_mcp_content_for_owner,
     render_bookmarks_mcp_content, render_bookmarks_mcp_content_cancellable,
-    render_bookmarks_mcp_content_cancellable_in_sandbox, render_screenshot_grid_mcp_content,
+    render_bookmarks_mcp_content_cancellable_in_sandbox,
+    render_queue_mcp_content_cancellable_in_sandbox, render_screenshot_grid_mcp_content,
     render_screenshot_grid_mcp_content_cancellable,
     render_screenshot_grid_mcp_content_cancellable_for_owner,
     render_screenshot_grid_mcp_content_cancellable_with_locked_store,
@@ -89,6 +92,15 @@ pub trait OffscreenRenderer: Send {
 
     /// Renders a 360-degree animated turntable GIF into `allowed_export_dir`.
     fn render_turntable_gif(
+        &mut self,
+        scene: &SceneState,
+        allowed_export_dir: &Path,
+        args: &Value,
+        active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    ) -> Result<Value, AiError>;
+
+    /// Executes a deterministic batch View Renderer review queue (`bookmarks x scenarios x solo turntables`, `TS7`).
+    fn render_queue_content(
         &mut self,
         scene: &SceneState,
         allowed_export_dir: &Path,

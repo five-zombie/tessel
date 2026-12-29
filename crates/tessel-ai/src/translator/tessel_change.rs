@@ -11,12 +11,12 @@ use tessel_core::{
 };
 
 use super::guards::{
-    enforce_type_file_guard, enforce_view_renderer_guard, sync_render_refs_after_tool,
-    validate_dry_run_disk_write,
+    enforce_locked_guard, enforce_type_file_guard, enforce_view_renderer_guard,
+    post_validate_studio_invariants, sync_render_refs_after_tool, validate_dry_run_disk_write,
 };
 use super::helpers::{
-    is_disk_write_tool, parse_opt_bool, parse_opt_usize, resolve_batch_refs,
-    resolve_optional_single_node_id,
+    extract_batch_call_spec, is_disk_write_tool, parse_opt_bool, parse_opt_usize,
+    resolve_batch_refs, resolve_optional_single_node_id,
 };
 use super::scene::collect_scoped_batch_warnings;
 use crate::change_session_store::{TesselChangeSessionStore, MAX_TESSEL_CHANGE_SESSION_TARGETS};
@@ -116,14 +116,13 @@ fn validate_sub_workspace_id(
 /// Returns `true` when a batch/`tessel_change` item (legacy or grouped) can replace the whole
 /// `SceneState` & `HistoryStack`, requiring a full rollback snapshot instead of `DeltaJournal` (`D20-01`).
 pub(super) fn target_replaces_whole_scene(item: &Value) -> bool {
-    let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
+    let Ok((raw_name, raw_args)) = extract_batch_call_spec(item, 0, "targets") else {
         return false;
     };
-    let raw_args = item.get("arguments").unwrap_or(&Value::Null);
-    let resolved = super::dispatch::resolve_grouped_tool_call(raw_name, raw_args);
+    let resolved = super::dispatch::resolve_grouped_tool_call(&raw_name, &raw_args);
     let (eff_name, eff_args): (&str, &Value) = match &resolved {
         Ok(Some((legacy_name, legacy_args))) => (*legacy_name, legacy_args),
-        Ok(None) | Err(_) => (raw_name, raw_args),
+        Ok(None) | Err(_) => (raw_name.as_str(), &raw_args),
     };
     match eff_name {
         "project_new" | "project_open" => true,
@@ -162,6 +161,8 @@ pub(super) fn execute_tessel_change(
     tool_modes: &[ToolMode],
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
     change_sessions: Option<&Mutex<TesselChangeSessionStore>>,
+    walkthrough_sessions: Option<&Mutex<crate::walkthrough_session::WalkthroughSessionStore>>,
+    session_mode: crate::mcp::McpSessionMode,
     mut viewport_render: Option<&mut super::ViewportRenderFn<'_>>,
 ) -> Result<Value, AiError> {
     let owner_ws_id = active_workspace.map(|ws| ws.id.as_str());
@@ -247,6 +248,7 @@ pub(super) fn execute_tessel_change(
     };
     let continue_on_error = parse_opt_bool(args, "continue_on_error")?;
     let compact = parse_opt_bool(args, "compact")?;
+    let include_overlapping_bounds = parse_opt_bool(args, "include_overlapping_bounds")?;
     let total_targets = targets.len();
 
     if cursor >= total_targets {
@@ -289,9 +291,8 @@ pub(super) fn execute_tessel_change(
 
         for (offset, item) in targets[cursor..end_cap].iter().enumerate() {
             let abs_idx = cursor + offset;
-            let sub_name = item.get("name").and_then(Value::as_str).ok_or_else(|| {
-                AiError::InvalidArguments(format!("targets[{abs_idx}] missing 'name'"))
-            })?;
+            let (sub_name_owned, sub_args) = extract_batch_call_spec(item, abs_idx, "targets")?;
+            let sub_name = sub_name_owned.as_str();
             if matches!(
                 sub_name,
                 "tessel_change" | "scene_batch" | "workspace_load_to_gui"
@@ -302,15 +303,6 @@ pub(super) fn execute_tessel_change(
             }
             crate::mcp::check_tool_mode_allowed(sub_name, tool_modes)?;
             let explicit_group = parse_target_group_path(item)?;
-            let sub_args = match item.get("arguments") {
-                None | Some(Value::Null) => json!({}),
-                Some(v @ Value::Object(_)) => v.clone(),
-                Some(_) => {
-                    return Err(AiError::InvalidArguments(format!(
-                        "targets[{abs_idx}] 'arguments' must be a JSON object"
-                    )));
-                }
-            };
             let (sub_name, sub_args) =
                 match super::dispatch::resolve_grouped_tool_call(sub_name, &sub_args)? {
                     Some((legacy_name, legacy_args)) => (legacy_name, legacy_args),
@@ -336,6 +328,7 @@ pub(super) fn execute_tessel_change(
             } else if locked && !super::guards::is_allowed_in_view_renderer(sub_name, &sub_args) {
                 return Err(AiError::Core(CoreError::ViewRendererReadOnly));
             }
+            enforce_locked_guard(sub_name, &sub_args, scene, explicit_group.as_ref())?;
             if is_disk_write_tool(sub_name) {
                 validate_dry_run_disk_write(
                     sub_name,
@@ -473,22 +466,26 @@ pub(super) fn execute_tessel_change(
             break;
         }
 
-        let Some(sub_name) = item.get("name").and_then(Value::as_str) else {
-            if let Err(e) = abort_or_record(
-                abs_idx,
-                "<missing>",
-                AiError::InvalidArguments(format!("targets[{abs_idx}] missing 'name'")),
-                false,
-                &disk_side_effects,
-                &mut results,
-                &mut errors,
-            ) {
-                page_err = Some(e);
-                break;
+        let (sub_name_owned, raw_args) = match extract_batch_call_spec(item, abs_idx, "targets") {
+            Ok(pair) => pair,
+            Err(spec_err) => {
+                if let Err(e) = abort_or_record(
+                    abs_idx,
+                    "<missing>",
+                    spec_err,
+                    false,
+                    &disk_side_effects,
+                    &mut results,
+                    &mut errors,
+                ) {
+                    page_err = Some(e);
+                    break;
+                }
+                next_idx = abs_idx + 1;
+                continue;
             }
-            next_idx = abs_idx + 1;
-            continue;
         };
+        let sub_name = sub_name_owned.as_str();
 
         if matches!(
             sub_name,
@@ -537,29 +534,6 @@ pub(super) fn execute_tessel_change(
                     sub_name,
                     gp_err,
                     true,
-                    &disk_side_effects,
-                    &mut results,
-                    &mut errors,
-                ) {
-                    page_err = Some(e);
-                    break;
-                }
-                next_idx = abs_idx + 1;
-                continue;
-            }
-        };
-
-        let raw_args = match item.get("arguments") {
-            None | Some(Value::Null) => json!({}),
-            Some(v @ Value::Object(_)) => v.clone(),
-            Some(_) => {
-                if let Err(e) = abort_or_record(
-                    abs_idx,
-                    sub_name,
-                    AiError::InvalidArguments(format!(
-                        "targets[{abs_idx}] 'arguments' must be a JSON object"
-                    )),
-                    false,
                     &disk_side_effects,
                     &mut results,
                     &mut errors,
@@ -724,8 +698,10 @@ pub(super) fn execute_tessel_change(
             active_workspace,
             explicit_group.as_ref(),
             super::TranslatorRuntime {
+                walkthrough_sessions,
                 grouped_call_ctx: sub_grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
                 viewport_render: viewport_render.as_deref_mut(),
+                session_mode,
                 ..Default::default()
             },
         ) {
@@ -785,11 +761,13 @@ pub(super) fn execute_tessel_change(
                         | AiError::WorkspaceNotFound
                         | AiError::WorkspaceMismatch
                         | AiError::Core(CoreError::ViewRendererReadOnly)
+                        | AiError::Core(CoreError::LockedNodeOrGroup(_))
                         | AiError::Core(CoreError::GroupTypeMismatch { .. })
                         | AiError::Core(CoreError::InvalidGroupTypeFile(_))
                         | AiError::Core(CoreError::InvalidGroupPath(_))
                         | AiError::Core(CoreError::RenderRefNotFound(_))
                         | AiError::Core(CoreError::StudioHierarchyViolation(_))
+                        | AiError::Core(CoreError::HierarchyCycle { .. })
                         | AiError::Io(tessel_io::IoError::WorkspaceAccessDenied(_))
                         | AiError::Io(tessel_io::IoError::ExportPathDenied(_))
                         | AiError::Io(tessel_io::IoError::UnsupportedNestedStudioImport(_))
@@ -809,6 +787,12 @@ pub(super) fn execute_tessel_change(
                 }
                 next_idx = abs_idx + 1;
             }
+        }
+    }
+
+    if page_err.is_none() {
+        if let Err(inv_err) = post_validate_studio_invariants(scene) {
+            page_err = Some(inv_err);
         }
     }
 
@@ -879,7 +863,7 @@ pub(super) fn execute_tessel_change(
         .iter()
         .filter(|gp| scene.render_refs.get(*gp).is_some_and(|e| e.dirty))
         .count();
-    let warnings = collect_scoped_batch_warnings(scene, &touched_nodes);
+    let (warnings, overlapping_bounds) = collect_scoped_batch_warnings(scene, &touched_nodes);
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let ok = errors.is_empty();
     let partial = !errors.is_empty() && succeeded > 0;
@@ -904,6 +888,9 @@ pub(super) fn execute_tessel_change(
         "created_node_ids": created_node_ids,
         "warnings": warnings,
     });
+    if include_overlapping_bounds {
+        response["overlapping_bounds"] = json!(overlapping_bounds);
+    }
     if let Some(tok) = active_session_token {
         response["session_token"] = json!(tok);
         if let Some(ttl) = session_expires_in_secs {

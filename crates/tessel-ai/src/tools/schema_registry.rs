@@ -126,6 +126,243 @@ fn registry() -> &'static SchemaRegistry {
     })
 }
 
+/// Returns the authoritative JSON document for `tessel://tiers` and `project(action="describe_tiers")` (`DT1`, `#21`).
+pub fn describe_tiers_json(
+    active_tier: Option<GroupTypeFile>,
+    workspace_kind: Option<&str>,
+    filter_tier: Option<GroupTypeFile>,
+) -> Value {
+    let matrix = GroupTypeFile::capability_matrix();
+    let tiers_all: Vec<Value> = matrix
+        .tiers
+        .iter()
+        .filter_map(|spec| serde_json::to_value(spec).ok())
+        .collect();
+    let mut by_type_file = Map::new();
+    for spec in &matrix.tiers {
+        if let Ok(val) = serde_json::to_value(spec) {
+            by_type_file.insert(spec.type_file.as_str().to_string(), val);
+        }
+    }
+
+    let mut out = if let Some(tf) = filter_tier {
+        let spec_val = serde_json::to_value(tf.capability_spec()).unwrap_or_else(|_| json!({}));
+        json!({
+            "ok": true,
+            "uri": "tessel://tiers",
+            "schema_version": matrix.schema_version,
+            "type_file": tf.as_str(),
+            "spec": spec_val,
+            "rejected_type_files": matrix.rejected_type_files,
+        })
+    } else {
+        json!({
+            "ok": true,
+            "uri": "tessel://tiers",
+            "schema_version": matrix.schema_version,
+            "tier_count": matrix.tiers.len(),
+            "poly_entry_tiers": matrix.poly_entry_tiers,
+            "rejected_type_files": matrix.rejected_type_files,
+            "tiers": tiers_all,
+            "by_type_file": Value::Object(by_type_file),
+        })
+    };
+    if let Some(active) = active_tier {
+        out["active_type_file"] = json!(active.as_str());
+    }
+    if let Some(wk) = workspace_kind {
+        out["workspace_kind"] = json!(wk);
+    }
+    crate::translator::sanitize_f32_json_value(&mut out);
+    out
+}
+
+/// Canonical domain label (`pixel | voxel | poly | rig | scene`) for a grouped tool `(group, action)` (`DT1`, `#21`).
+pub fn action_domain(group: &str, _action: &str) -> &'static str {
+    match group {
+        "pixel" => "pixel",
+        "voxel" => "voxel",
+        "mesh_create" | "mesh_edit" | "mesh_material" => "poly",
+        "character_rig" | "character_anim" => "rig",
+        _ => "scene",
+    }
+}
+
+/// Returns the ordered list of [`GroupTypeFile`]s on which `(group, action)` is permitted (`DT1`, `#21`).
+pub fn allowed_type_files_for_action(group: &str, action: &str) -> Vec<GroupTypeFile> {
+    match group {
+        "pixel" => vec![GroupTypeFile::Pixel],
+        "voxel" => vec![GroupTypeFile::Voxel],
+        "mesh_create" | "mesh_edit" | "mesh_material" => {
+            if group == "mesh_material" && action == "preflight" {
+                GroupTypeFile::ALL.to_vec()
+            } else {
+                GroupTypeFile::ALL
+                    .into_iter()
+                    .filter(|tf| tf.is_poly() && is_action_allowed_for_tier(group, action, *tf))
+                    .collect()
+            }
+        }
+        "character_rig" | "character_anim" => {
+            if group == "character_rig" && action == "simulate_rope_whip" {
+                GroupTypeFile::ALL
+                    .into_iter()
+                    .filter(|tf| tf.is_poly())
+                    .collect()
+            } else if group == "character_rig" && action == "create_bone_grid" {
+                GroupTypeFile::ALL
+                    .into_iter()
+                    .filter(|tf| tf.allows_cloth_bone_grid())
+                    .collect()
+            } else if group == "character_anim" && action == "set_morph_weight" {
+                GroupTypeFile::ALL
+                    .into_iter()
+                    .filter(|tf| tf.allows_morph_targets())
+                    .collect()
+            } else {
+                GroupTypeFile::ALL
+                    .into_iter()
+                    .filter(|tf| tf.allows_node_kind(tessel_core::NodeKind::RigRoot))
+                    .collect()
+            }
+        }
+        "scene_lighting"
+            if matches!(
+                action,
+                "add_light"
+                    | "update_light"
+                    | "delete_light"
+                    | "list_lights"
+                    | "apply_three_point_lighting"
+                    | "add_decal"
+                    | "update_decal"
+                    | "delete_decal"
+            ) =>
+        {
+            GroupTypeFile::ALL
+                .into_iter()
+                .filter(|tf| tf.allows_node_kind(tessel_core::NodeKind::Light))
+                .collect()
+        }
+        _ => GroupTypeFile::ALL.to_vec(),
+    }
+}
+
+/// Builds a concise per-tier limit summary for `describe_action` (`DT1`, `#21`).
+fn tier_limits_summary_for_action(
+    group: &str,
+    action: &str,
+    allowed: &[GroupTypeFile],
+    active_tier: Option<GroupTypeFile>,
+) -> Value {
+    let scope: Vec<GroupTypeFile> = match active_tier {
+        Some(t) if allowed.contains(&t) => vec![t],
+        _ => allowed.to_vec(),
+    };
+    let domain = action_domain(group, action);
+    let mut map = Map::new();
+    match domain {
+        "pixel" => {
+            map.insert(
+                "pixel".to_string(),
+                json!({
+                    "max_canvas_dim": tessel_core::MAX_PIXEL_CANVAS_DIM
+                }),
+            );
+        }
+        "voxel" => {
+            map.insert(
+                "voxel".to_string(),
+                json!({
+                    "max_voxel_coord_abs": tessel_core::MAX_VOXEL_COORD_ABS,
+                    "max_vox_export_dim": tessel_core::VOX_MAX_DIM,
+                    "max_greedy_mesh_span": tessel_core::GREEDY_MESH_MAX_SPAN,
+                    "max_skin_influences": GroupTypeFile::Voxel.max_skin_influences()
+                }),
+            );
+        }
+        "poly" => {
+            for tf in scope {
+                if !tf.is_poly() {
+                    map.insert(
+                        tf.as_str().to_string(),
+                        json!({
+                            "preflight_default_max_triangles": tf.preflight_default_max_triangles()
+                        }),
+                    );
+                    continue;
+                }
+                let mut entry = json!({
+                    "max_triangles_per_mesh": tf.max_triangles_per_mesh()
+                });
+                if group == "mesh_edit" && action == "smooth_subdivide" {
+                    entry["max_smooth_subdivide_levels"] = json!(tf.max_smooth_subdivide_levels());
+                } else if group == "mesh_edit" && action == "bridge" {
+                    entry["allows_volumetric_sdf_remesh"] =
+                        json!(tf.allows_volumetric_sdf_remesh());
+                } else if group == "mesh_edit" && action == "set_vertex_weights" {
+                    entry["max_skin_influences"] = json!(tf.max_skin_influences());
+                    entry["allows_advanced_weight_paint"] =
+                        json!(tf.allows_advanced_weight_paint());
+                } else if group == "mesh_edit" && action == "sculpt_stroke" {
+                    entry["allows_dense_sculpt_or_smooth_subdivide"] =
+                        json!(tf.allows_dense_sculpt_or_smooth_subdivide());
+                } else if group == "mesh_edit" && action.starts_with("morph_") {
+                    entry["allows_morph_targets"] = json!(tf.allows_morph_targets());
+                } else {
+                    entry["allows_dense_sculpt_or_smooth_subdivide"] =
+                        json!(tf.allows_dense_sculpt_or_smooth_subdivide());
+                    entry["max_smooth_subdivide_levels"] = json!(tf.max_smooth_subdivide_levels());
+                    entry["allows_volumetric_sdf_remesh"] =
+                        json!(tf.allows_volumetric_sdf_remesh());
+                    entry["allows_morph_targets"] = json!(tf.allows_morph_targets());
+                }
+                map.insert(tf.as_str().to_string(), entry);
+            }
+        }
+        "rig" => {
+            for tf in scope {
+                map.insert(
+                    tf.as_str().to_string(),
+                    json!({
+                        "max_skin_influences": tf.max_skin_influences(),
+                        "allows_advanced_weight_paint": tf.allows_advanced_weight_paint(),
+                        "allows_cloth_bone_grid": tf.allows_cloth_bone_grid(),
+                        "allows_morph_targets": tf.allows_morph_targets()
+                    }),
+                );
+            }
+        }
+        _ => {
+            for tf in scope {
+                if tf.is_poly() {
+                    map.insert(
+                        tf.as_str().to_string(),
+                        json!({
+                            "max_triangles_per_mesh": tf.max_triangles_per_mesh()
+                        }),
+                    );
+                } else if tf == GroupTypeFile::Pixel {
+                    map.insert(
+                        tf.as_str().to_string(),
+                        json!({
+                            "max_canvas_dim": tessel_core::MAX_PIXEL_CANVAS_DIM
+                        }),
+                    );
+                } else {
+                    map.insert(
+                        tf.as_str().to_string(),
+                        json!({
+                            "max_voxel_coord_abs": tessel_core::MAX_VOXEL_COORD_ABS
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    Value::Object(map)
+}
+
 /// Returns `true` if any action in `group` accepts a `node_id` parameter.
 pub fn group_has_node_id(group: &str) -> bool {
     registry().group_has_node_id.contains(group)
@@ -166,10 +403,7 @@ fn apply_action_tier_constraints(
     if !tier.is_poly() {
         return;
     }
-    if !matches!(
-        group,
-        "mesh_create" | "mesh_edit" | "mesh_material" | "voxel"
-    ) {
+    if !matches!(group, "mesh_create" | "mesh_edit" | "mesh_material") {
         return;
     }
     let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
@@ -257,6 +491,17 @@ pub fn describe_action(
     action: &str,
     tier: Option<GroupTypeFile>,
 ) -> Result<Value, AiError> {
+    describe_action_with_options(group, action, tier, false)
+}
+
+/// Extended variant of [`describe_action`] supporting `compact: true` to return a concise
+/// signature and flat parameter type map instead of the full verbose JSON Schema (`ER2`, `#11`).
+pub fn describe_action_with_options(
+    group: &str,
+    action: &str,
+    tier: Option<GroupTypeFile>,
+    compact: bool,
+) -> Result<Value, AiError> {
     let rec = lookup_record(group, action)?;
     if let Some(t) = tier {
         if !is_action_allowed_for_tier(rec.group, rec.action, t) {
@@ -279,15 +524,71 @@ pub fn describe_action(
         .cloned()
         .unwrap_or_else(|| json!([]));
 
-    let mut out = json!({
-        "ok": true,
-        "group": rec.group,
-        "action": rec.action,
-        "legacy_name": rec.legacy_name,
-        "description": rec.description,
-        "required": required,
-        "parameters": parameters
-    });
+    let domain = if group == "mesh_create" && rec.legacy_name == "mesh_simulate_rope_whip" {
+        "poly"
+    } else {
+        action_domain(rec.group, rec.action)
+    };
+    let allowed_tfs = allowed_type_files_for_action(rec.group, rec.action);
+    let allowed_type_files: Vec<&'static str> = allowed_tfs.iter().map(|t| t.as_str()).collect();
+
+    let mut out = if compact {
+        let req_set: BTreeSet<&str> = required
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let mut params_map = Map::new();
+        if let Some(props) = parameters.get("properties").and_then(Value::as_object) {
+            for (k, spec) in props {
+                let mut tag = format_compact_type(spec);
+                if tag.is_empty() {
+                    tag = "any".to_string();
+                }
+                if req_set.contains(k.as_str()) {
+                    tag.push_str(" (required)");
+                }
+                params_map.insert(k.clone(), Value::String(tag));
+            }
+        }
+        let signature = compact_action_signature(rec.group, rec.action, tier)
+            .unwrap_or_else(|| format!("{}(action=\"{}\")", rec.group, rec.action));
+        json!({
+            "ok": true,
+            "compact": true,
+            "group": rec.group,
+            "action": rec.action,
+            "domain": domain,
+            "allowed_type_files": allowed_type_files,
+            "summary": first_sentence(&rec.description, 140),
+            "signature": signature,
+            "required": required,
+            "params": Value::Object(params_map),
+        })
+    } else {
+        let tier_limits = tier_limits_summary_for_action(rec.group, rec.action, &allowed_tfs, tier);
+        json!({
+            "ok": true,
+            "group": rec.group,
+            "action": rec.action,
+            "legacy_name": rec.legacy_name,
+            "domain": domain,
+            "allowed_type_files": allowed_type_files,
+            "tier_limits": tier_limits,
+            "description": rec.description,
+            "required": required,
+            "parameters": parameters
+        })
+    };
+    if group == "voxel" && action == "sdf_cutout" {
+        out["deprecated_alias"] = json!(true);
+        out["canonical_router"] = json!("mesh_edit(action=\"sdf_cutout\")");
+        out["also_accepted_on"] = json!("mesh_create(action=\"sdf_cutout\")");
+    }
+    if rec.legacy_name == "mesh_simulate_rope_whip" {
+        out["routing_note"] = json!(
+            "Generates a PolyMesh swept tube (poly tiers only). Use mesh_create(action=\"simulate_rope_whip\") for static ropes (bake_to_rig=false, default) or character_rig(action=\"simulate_rope_whip\", bake_to_rig=true) to also bake bones and an animation clip into CharacterRig."
+        );
+    }
     if let Some(inner_key) = rec.inner_action_key {
         out["inner_action_key"] = json!(inner_key);
     }
@@ -305,6 +606,16 @@ pub fn describe_actions_batch(
     group: &str,
     actions: &[String],
     tier: Option<GroupTypeFile>,
+) -> Result<Value, AiError> {
+    describe_actions_batch_with_options(group, actions, tier, false)
+}
+
+/// Extended variant of [`describe_actions_batch`] supporting `compact: true` (`ER2`, `#11`).
+pub fn describe_actions_batch_with_options(
+    group: &str,
+    actions: &[String],
+    tier: Option<GroupTypeFile>,
+    compact: bool,
 ) -> Result<Value, AiError> {
     if !is_grouped_tool_name(group) {
         return Err(AiError::InvalidArguments(format!(
@@ -330,7 +641,7 @@ pub fn describe_actions_batch(
         if !seen.insert(act.to_string()) {
             continue;
         }
-        let entry = describe_action(group, act, tier)?;
+        let entry = describe_action_with_options(group, act, tier, compact)?;
         schemas.insert(act.to_string(), entry);
     }
     let mut out = json!({
@@ -339,6 +650,9 @@ pub fn describe_actions_batch(
         "count": schemas.len(),
         "schemas": Value::Object(schemas)
     });
+    if compact {
+        out["compact"] = json!(true);
+    }
     if let Some(t) = tier {
         out["tier"] = json!(t.as_str());
     }
@@ -347,6 +661,15 @@ pub fn describe_actions_batch(
 
 /// Returns a concise summary of all allowed actions in `group` (`GS2`).
 pub fn describe_group(group: &str, tier: Option<GroupTypeFile>) -> Result<Value, AiError> {
+    describe_group_with_options(group, tier, false)
+}
+
+/// Extended variant of [`describe_group`] supporting `compact: true` (`ER2`, `#11`).
+pub fn describe_group_with_options(
+    group: &str,
+    tier: Option<GroupTypeFile>,
+    compact: bool,
+) -> Result<Value, AiError> {
     if !is_grouped_tool_name(group) {
         return Err(AiError::InvalidArguments(format!(
             "unknown tool group '{group}'; valid groups: [{}]",
@@ -365,35 +688,64 @@ pub fn describe_group(group: &str, tier: Option<GroupTypeFile>) -> Result<Value,
                     continue;
                 }
             }
-            let summary = first_sentence(&rec.description, 120);
             let required = rec
                 .input_schema
                 .get("required")
                 .cloned()
                 .unwrap_or_else(|| json!([]));
-            let prop_count = rec
-                .input_schema
-                .get("properties")
-                .and_then(Value::as_object)
-                .map_or(0, Map::len);
-            list.push(json!({
-                "action": rec.action,
-                "legacy_name": rec.legacy_name,
-                "required": required,
-                "param_count": prop_count,
-                "summary": summary
-            }));
+            if compact {
+                let signature = compact_action_signature(rec.group, rec.action, tier)
+                    .unwrap_or_else(|| format!("{}(action=\"{}\")", rec.group, rec.action));
+                list.push(json!({
+                    "action": rec.action,
+                    "required": required,
+                    "signature": signature
+                }));
+            } else {
+                let summary = first_sentence(&rec.description, 120);
+                let prop_count = rec
+                    .input_schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .map_or(0, Map::len);
+                let allowed_type_files: Vec<&'static str> =
+                    allowed_type_files_for_action(rec.group, rec.action)
+                        .into_iter()
+                        .map(|t| t.as_str())
+                        .collect();
+                list.push(json!({
+                    "action": rec.action,
+                    "legacy_name": rec.legacy_name,
+                    "domain": action_domain(rec.group, rec.action),
+                    "allowed_type_files": allowed_type_files,
+                    "required": required,
+                    "param_count": prop_count,
+                    "summary": summary
+                }));
+            }
         }
     }
-    let mut out = json!({
-        "ok": true,
-        "group": group,
-        "action_count": list.len(),
-        "actions": list,
-        "hint": format!(
-            "Call {group}(action=\"describe\", target_action=\"<action>\") or read tessel://tools/{group}/<action> for full parameter schema."
-        )
-    });
+    let mut out = if compact {
+        json!({
+            "ok": true,
+            "compact": true,
+            "group": group,
+            "domain": action_domain(group, ""),
+            "action_count": list.len(),
+            "actions": list
+        })
+    } else {
+        json!({
+            "ok": true,
+            "group": group,
+            "domain": action_domain(group, ""),
+            "action_count": list.len(),
+            "actions": list,
+            "hint": format!(
+                "Call {group}(action=\"describe\", target_action=\"<action>\") or read tessel://tools/{group}/<action> for full parameter schema."
+            )
+        })
+    };
     if let Some(t) = tier {
         out["tier"] = json!(t.as_str());
     }
@@ -745,7 +1097,7 @@ mod tests {
     fn gs2_schema_registry_covers_all_299_dispatch_entries_and_tier_filtering() {
         let reg = registry();
         assert_eq!(reg.records.len(), GROUPED_TOOL_DISPATCH.len());
-        assert_eq!(reg.records.len(), 301);
+        assert_eq!(reg.records.len(), 329);
         assert_eq!(reg.by_group.len(), 17);
 
         for entry in GROUPED_TOOL_DISPATCH {
@@ -1053,5 +1405,103 @@ mod tests {
             mid_enum.contains(&json!("create_bone_grid")),
             "create_bone_grid must remain enabled on low-mid-poly"
         );
+    }
+
+    #[test]
+    fn dt1_describe_metadata_and_tiers_matrix_cover_all_domains_and_tiers() {
+        let matrix = describe_tiers_json(Some(GroupTypeFile::MidPoly), Some("tessel"), None);
+        assert_eq!(matrix["ok"], json!(true));
+        assert_eq!(matrix["uri"], json!("tessel://tiers"));
+        assert_eq!(matrix["tier_count"], json!(6));
+        assert_eq!(matrix["active_type_file"], json!("mid-poly"));
+        assert_eq!(matrix["workspace_kind"], json!("tessel"));
+        assert_eq!(matrix["rejected_type_files"], json!(["high-poly"]));
+        assert_eq!(
+            matrix["by_type_file"]["low-poly"]["max_triangles_per_mesh"],
+            json!(10_000)
+        );
+        assert_eq!(
+            matrix["by_type_file"]["low-mid-poly"]["max_triangles_per_mesh"],
+            json!(30_000)
+        );
+        assert_eq!(
+            matrix["by_type_file"]["mid-poly"]["max_triangles_per_mesh"],
+            json!(100_000)
+        );
+        assert_eq!(
+            matrix["by_type_file"]["mid-high-poly"]["max_triangles_per_mesh"],
+            json!(250_000)
+        );
+        assert_eq!(matrix["by_type_file"]["pixel"]["domain"], json!("pixel"));
+        assert_eq!(matrix["by_type_file"]["voxel"]["domain"], json!("voxel"));
+
+        let single = describe_tiers_json(None, None, Some(GroupTypeFile::Voxel));
+        assert_eq!(single["type_file"], json!("voxel"));
+        assert_eq!(
+            single["spec"]["max_voxel_coord_abs"],
+            json!(tessel_core::MAX_VOXEL_COORD_ABS)
+        );
+
+        // Verify describe_action emits domain, allowed_type_files, and tier_limits across all domains.
+        let px = describe_action("pixel", "create_canvas", None).expect("pixel.create_canvas");
+        assert_eq!(px["domain"], json!("pixel"));
+        assert_eq!(px["allowed_type_files"], json!(["pixel"]));
+        assert_eq!(
+            px["tier_limits"]["pixel"]["max_canvas_dim"],
+            json!(tessel_core::MAX_PIXEL_CANVAS_DIM)
+        );
+
+        let vx = describe_action("voxel", "fill_box", None).expect("voxel.fill_box");
+        assert_eq!(vx["domain"], json!("voxel"));
+        assert_eq!(vx["allowed_type_files"], json!(["voxel"]));
+        assert_eq!(
+            vx["tier_limits"]["voxel"]["max_voxel_coord_abs"],
+            json!(tessel_core::MAX_VOXEL_COORD_ABS)
+        );
+
+        let sculpt = describe_action("mesh_edit", "sculpt_stroke", None).expect("sculpt_stroke");
+        assert_eq!(sculpt["domain"], json!("poly"));
+        assert_eq!(
+            sculpt["allowed_type_files"],
+            json!(["low-mid-poly", "mid-poly", "mid-high-poly"])
+        );
+        assert!(sculpt["tier_limits"].get("low-poly").is_none());
+        assert_eq!(
+            sculpt["tier_limits"]["mid-poly"]["max_triangles_per_mesh"],
+            json!(100_000)
+        );
+
+        let grid = describe_action("character_rig", "create_bone_grid", None)
+            .expect("character_rig.create_bone_grid");
+        assert_eq!(grid["domain"], json!("rig"));
+        assert_eq!(
+            grid["allowed_type_files"],
+            json!(["low-mid-poly", "mid-poly", "mid-high-poly"])
+        );
+
+        let biped = describe_action("character_rig", "apply_biped_rig", None)
+            .expect("character_rig.apply_biped_rig");
+        assert_eq!(biped["domain"], json!("rig"));
+        assert_eq!(
+            biped["allowed_type_files"],
+            json!([
+                "voxel",
+                "low-poly",
+                "low-mid-poly",
+                "mid-poly",
+                "mid-high-poly"
+            ])
+        );
+
+        let proj =
+            describe_action("project", "describe_tiers", None).expect("project.describe_tiers");
+        assert_eq!(proj["domain"], json!("scene"));
+        assert_eq!(proj["allowed_type_files"].as_array().map(Vec::len), Some(6));
+
+        let grp = describe_group("mesh_edit", None).expect("describe_group mesh_edit");
+        assert_eq!(grp["domain"], json!("poly"));
+        let first_act = &grp["actions"][0];
+        assert_eq!(first_act["domain"], json!("poly"));
+        assert!(first_act["allowed_type_files"].is_array());
     }
 }

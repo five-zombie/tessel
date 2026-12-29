@@ -139,6 +139,7 @@ pub(crate) fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoErro
             curr = scene.nodes.get(&id).and_then(|n| n.parent);
         }
     }
+    scene.locked_nodes.retain(|id| scene.nodes.contains_key(id));
     scene.post_process = scene
         .post_process
         .validated()
@@ -159,6 +160,11 @@ pub(crate) fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoErro
         .studio_render_config
         .validated()
         .map_err(|e| IoError::InvalidFormat(format!("invalid studio_render_config: {e}")))?;
+    scene.studio_scenarios = scene
+        .studio_scenarios
+        .clone()
+        .validated()
+        .map_err(|e| IoError::InvalidFormat(format!("invalid studio_scenarios: {e}")))?;
     for (gp, entry) in &scene.render_refs {
         if &entry.group_path != gp {
             return Err(IoError::InvalidFormat(format!(
@@ -270,6 +276,23 @@ pub(crate) fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoErro
         rig.validate_and_sanitize()
             .map_err(|e| IoError::InvalidFormat(format!("invalid character rig: {e}")))?;
     }
+    if scene.scoped_rigs.len() > tessel_core::MAX_SCOPED_RIGS {
+        return Err(IoError::PayloadTooLarge(format!(
+            "scoped rig count {} exceeds limit {}",
+            scene.scoped_rigs.len(),
+            tessel_core::MAX_SCOPED_RIGS
+        )));
+    }
+    for (rig_id, scoped) in &mut scene.scoped_rigs {
+        *scoped = scoped
+            .clone()
+            .validated()
+            .map_err(|e| IoError::InvalidFormat(format!("invalid scoped rig '{rig_id}': {e}")))?;
+    }
+    scene
+        .master_sequencer
+        .validated()
+        .map_err(|e| IoError::InvalidFormat(format!("invalid master_sequencer: {e}")))?;
     for canvas in scene.pixel_canvases.values() {
         if canvas.width == 0
             || canvas.height == 0

@@ -21,6 +21,7 @@ use super::UndoDelta;
 
 fn remove_node_data(scene: &mut SceneState, id: NodeId) {
     scene.nodes.remove(&id);
+    scene.locked_nodes.remove(&id);
     scene.pixel_canvases.remove(&id);
     scene.voxel_volumes.remove(&id);
     scene.voxel_flipbooks.remove(&id);
@@ -116,6 +117,7 @@ impl UndoDelta {
                 previous_decal,
                 previous_render_refs,
                 removed_render_ref,
+                previous_locked,
             } => {
                 if let Some(canvas) = pixel_canvas {
                     scene.pixel_canvases.insert(node.id, (**canvas).clone());
@@ -131,6 +133,11 @@ impl UndoDelta {
                 }
                 let restored_id = node.id;
                 scene.nodes.insert(restored_id, (**node).clone());
+                if *previous_locked {
+                    scene.locked_nodes.insert(restored_id);
+                } else {
+                    scene.locked_nodes.remove(&restored_id);
+                }
                 if let Some(ext) = previous_extras {
                     scene.node_extras.insert(restored_id, ext.clone());
                 }
@@ -205,12 +212,16 @@ impl UndoDelta {
                 node_id,
                 previous,
                 moved_render_refs,
+                previous_name,
             } => {
                 let node = scene
                     .nodes
                     .get_mut(node_id)
                     .ok_or(CoreError::NodeNotFound(*node_id))?;
                 node.parent = *previous;
+                if let Some(old_name) = previous_name {
+                    node.name = old_name.clone();
+                }
                 for (sid, prev_owner, new_owner) in moved_render_refs {
                     if let Some(new_entry) = scene.render_refs.get_mut(new_owner) {
                         new_entry.member_node_ids.remove(sid);
@@ -1092,6 +1103,44 @@ impl UndoDelta {
                 entry.type_file = *previous;
                 entry.dirty = true;
             }
+            Self::RestoreNodeLocked { node_id, previous } => {
+                if !scene.nodes.contains_key(node_id) {
+                    return Err(CoreError::NodeNotFound(*node_id));
+                }
+                if *previous {
+                    scene.locked_nodes.insert(*node_id);
+                } else {
+                    scene.locked_nodes.remove(node_id);
+                }
+            }
+            Self::RestoreGroupLocked {
+                group_path,
+                previous,
+            } => {
+                let entry = scene
+                    .render_refs
+                    .get_mut(group_path)
+                    .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
+                entry.locked = *previous;
+                entry.dirty = true;
+            }
+            Self::RestoreGroupLoadState {
+                group_path,
+                previous,
+            } => {
+                let entry = scene
+                    .render_refs
+                    .get_mut(group_path)
+                    .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
+                entry.load_state = *previous;
+                entry.dirty = true;
+            }
+            Self::RestoreSoloGroup(previous) => {
+                scene.solo_group = previous.clone();
+            }
+            Self::RestoreSectionPlane(previous) => {
+                scene.section_plane = *previous;
+            }
             Self::RemoveImportedModuleGroup {
                 inserted_ids,
                 group_path,
@@ -1102,10 +1151,12 @@ impl UndoDelta {
                 previous_palette,
                 previous_rig,
                 rig_was_modified,
+                previous_studio_workspace,
             } => {
                 for id in inserted_ids.iter().rev() {
                     remove_node_data(scene, *id);
                 }
+                scene.studio_workspace = *previous_studio_workspace;
                 match previous_render_ref {
                     Some(prev_entry) => {
                         scene
@@ -1324,6 +1375,62 @@ impl UndoDelta {
             Self::RestoreSceneAnimation(prev) => {
                 scene.scene_animation = (**prev).clone();
             }
+            Self::RestoreGroupPalette {
+                group_path,
+                previous,
+            } => {
+                match previous {
+                    Some(p) => {
+                        scene.group_palettes.insert(group_path.clone(), p.clone());
+                    }
+                    None => {
+                        scene.group_palettes.remove(group_path);
+                    }
+                }
+                if let Some(rref) = scene.render_refs.get_mut(group_path) {
+                    rref.dirty = true;
+                }
+            }
+            Self::RestoreStudioScenarios(prev) => {
+                scene.studio_scenarios = (**prev).clone();
+            }
+            Self::RestoreScopedRig { rig_id, previous } => {
+                if let Some(existing) = scene.scoped_rigs.get(rig_id) {
+                    let gp = existing.group_path.clone();
+                    if let Some(rref) = scene.render_refs.get_mut(&gp) {
+                        rref.dirty = true;
+                    }
+                }
+                match previous {
+                    Some(sr) => {
+                        let gp = sr.group_path.clone();
+                        scene.scoped_rigs.insert(rig_id.clone(), (**sr).clone());
+                        if let Some(rref) = scene.render_refs.get_mut(&gp) {
+                            rref.dirty = true;
+                        }
+                    }
+                    None => {
+                        scene.scoped_rigs.remove(rig_id);
+                    }
+                }
+            }
+            Self::RestoreMasterSequencer {
+                previous,
+                previous_scoped_rigs,
+                previous_global_rig,
+                previous_scene_anim,
+            } => {
+                scene.master_sequencer = (**previous).clone();
+                if let Some(prev_rigs) = previous_scoped_rigs {
+                    scene.scoped_rigs = prev_rigs.clone();
+                }
+                if let Some(prev_global) = previous_global_rig {
+                    scene.character_rig = prev_global.as_deref().cloned();
+                }
+                if let Some(prev_anim) = previous_scene_anim {
+                    scene.scene_animation = (**prev_anim).clone();
+                }
+            }
             Self::Transaction(deltas) => {
                 for delta in deltas.iter().rev() {
                     delta.revert(scene)?;
@@ -1332,6 +1439,7 @@ impl UndoDelta {
         }
         super::bump_mesh_versions_for_delta(self, scene);
         super::bump_generation_counters_for_delta(self, scene);
+        crate::command::studio_gate::mark_delta_groups_dirty(scene, self);
         scene.mark_command_revision();
         Ok(())
     }

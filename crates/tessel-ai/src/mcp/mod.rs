@@ -19,8 +19,9 @@ use crate::tools::{
 };
 use crate::translator::{
     canonical_export_dir_string, execute_tool_call_with_runtime, palette_summary_json,
-    scene_summary_json, TranslatorRuntime,
+    TranslatorRuntime,
 };
+use crate::walkthrough_session::WalkthroughSessionStore;
 
 pub use http::{LiveMcpRequest, LiveMcpServerHandle, McpProgressUpdate};
 pub use workspace::{
@@ -28,16 +29,34 @@ pub use workspace::{
 };
 
 const MCP_SERVER_INSTRUCTIONS: &str = "\
-Tessel is a 3D & 2D asset creation studio (Pixel, Voxel, Poly, Character) using a Right-Handed +Y Up, +Z Front coordinate system (1 voxel = 0.1m; Left = +X, Right = -X).
+Tessel is a 3D & 2D asset creation studio (Pixel, Voxel, Poly, Character) using a Right-Handed +Y Up, +Z Front coordinate system (1 voxel = 0.1m; Left = +X, Right = -X; all `rotation_deg` use intrinsic Euler XYZ order `Rx * Ry * Rz`, NOT YXZ).
 Recommended workflow:
-0. Progressive Disclosure: `tools/list` exposes 17 compact domain routers. For exact parameter schemas of any action, call `<group>(action=\"describe\", target_action=\"<action>\")` (or batch `actions: [...]`) or read `tessel://tools/{group}/{action}` (all 299 legacy tool names also work directly).
-1. Call `scene_inspect` (supports `group_path`, `limit`/`offset` pagination, `include_bounds: false` to read O(1) `studio/ref` `world_aabb`, `summary_only`, and `include_palette: false`) or read `tessel://scene/summary`, `tessel://palette/current`, and `tessel://recipes/scene_batch` before editing, or call `scene_clear` to start fresh. Add custom colors to slots 1..=255 with `palette_set_color` (`rgb` or `hex` `#RRGGBB`/`#RRGGBBAA`, optional `alpha`/`roughness`/`metallic`/`emissive`). Use `tessel_change` (paginated `max_targets` 250–500, `execution_deadline_ms` 2500ms, `gpu_rebuild_budget <= 32`, `cursor`/`next_cursor`, `dry_run`, zero-clone Delta-Journal rollback) or `scene_batch` (up to 512 calls, `\"$N.field\"` chaining) for fast multi-step builds, `project_import_module` (contextual `.tessel`/`.glb`/`.obj` import rejecting nested `.tesselstudio`), `project_convert_legacy` (legacy v1/v2 `.tessel` converter with `.bak`), `viewport_set_view_renderer` (strict read-only walkthrough lock + `camera_walk_noclip`/`spawn_character_helper`), `scene_select_node` to focus a node, `scene_rename_node` to label parts, `scene_set_node_transform` to pose nodes, `scene_set_parent` to group, `scene_set_lighting` for studio key light, and `scene_add_light` / `scene_update_light` / `scene_list_lights` for multi-light `point` / `spot` / `rim` nodes, and `scene_add_decal` for screen-space depth-projected surface decals (`crack`/`moss`/`stain`/`custom`).
+0. Progressive Disclosure: `tools/list` exposes 17 compact domain routers. For exact parameter schemas of any action (including `domain`, `allowed_type_files`, and `tier_limits`), call `<group>(action=\"describe\", target_action=\"<action>\")` (add `compact: true` for concise signatures, or batch `actions: [...]`) or read `tessel://tools/{group}/{action}` (all legacy tool names also work directly). Read `tessel://tiers` or call `project(action=\"describe_tiers\")` for the authoritative 6-tier domain & poly capability matrix.
+1. Call `scene_inspect` (supports `group_path`, `limit`/`offset` pagination, `include_bounds: false` to read O(1) `studio/ref` `world_aabb`, `summary_only`, and `include_palette: false`) or read `tessel://scene/summary`, `tessel://palette/current`, and `tessel://recipes/scene_batch` before editing, or call `scene_clear` to start fresh. Add custom colors to slots 1..=255 with `palette_set_color` (`rgb` or `hex` `#RRGGBB`/`#RRGGBBAA`, optional `alpha`/`roughness`/`metallic`/`emissive`). Use `tessel_change` (paginated `max_targets` 250–500, `execution_deadline_ms` 2500ms, `gpu_rebuild_budget <= 32`, `cursor`/`next_cursor`, `dry_run`, zero-clone Delta-Journal rollback) or `tessel_change(action=\"batch\")` / `scene_batch` (up to 512 calls, accepts both `{ \"name\", \"arguments\" }` and grouped `{ \"tool\", \"action\", \"arguments\" }`, `\"$N.field\"` chaining, true coplanar `z_fighting` warnings + optional `include_overlapping_bounds: true`) for fast multi-step builds, `project_import_module` (contextual `.tessel`/`.glb`/`.obj` import rejecting nested `.tesselstudio`), `project_convert_legacy` (legacy v1/v2 `.tessel` converter with `.bak`), `viewport_set_view_renderer` (strict read-only walkthrough lock + `camera_walk_noclip`/`spawn_character_helper`), `scene_select_node` to focus a node, `scene_rename_node` to label parts, `scene_set_node_transform` to pose nodes, `scene_set_parent` to group, `scene_set_lighting` for studio key light, and `scene_add_light` / `scene_update_light` / `scene_list_lights` for multi-light `point` / `spot` / `rim` nodes, and `scene_add_decal` for screen-space depth-projected surface decals (`crack`/`moss`/`stain`/`custom`).
 2. Pixel & Voxel modes: in Pixel mode use `pixel_create_canvas` (default 32×32, up to 4096×4096, Top-Left origin), `pixel_resize_canvas`, `pixel_add_layer`, `pixel_set_layer` (`visible`/`opacity`), `pixel_delete_layer`, `pixel_rename_layer`, `pixel_reorder_layer`, `pixel_merge_layer_down`, `pixel_set_onion_skin`, `pixel_draw` (`mirror_x`/`mirror_y`, `palette_index: null` to erase), `pixel_draw_line`, `pixel_draw_rect`, `pixel_draw_circle`, `pixel_draw_ellipse`, `pixel_flood_fill` (contiguous or `global: true`), `pixel_add_frame`, `pixel_set_active_frame`, `pixel_delete_frame`, `pixel_duplicate_frame`, `pixel_reorder_frame`, `pixel_set_fps`, `pixel_inspect`, `pixel_export_sprite_sheet`, and `pixel_convert_to_voxel`. In Voxel mode use `voxel_create_volume`, `voxel_set_voxels`, `voxel_fill_box`, `voxel_fill_ellipsoid` (bounds ±256, `palette_index: null` to carve, `mirror_x`/`mirror_y`/`mirror_z`), `voxel_inspect`, `voxel_import` (`.vox`), and `voxel_convert_to_lowpoly` (blocky `greedy` or organic `dual_contouring`/`laplacian` smooth remesh).
 3. Poly mode (low-poly through mid-high-poly): build rotational shapes (helmets, visors, boots, domes) with `mesh_create_lathe` (`profile`, `segments`, `angle_deg`, `cap_ends`), build flat/extruded silhouettes (neckties, armor plates, buckles, weapons) with `mesh_create_extruded_polygon` (`points`, `depth`), build tapered organic shapes (torsos, limbs, backpacks, stocks) with `mesh_create_loft` (`sections`, `cap_ends`), generate poly heightmap/fBm terrains with `mesh_create_terrain` (`width`, `depth`, `subdiv_x`, `subdiv_z`, `height_scale`, `heights`, `palette_bands`), create bespoke geometry via `mesh_create_raw` (`vertices`, `faces` with per-face `palette_index` & optional `uvs`), compose primitives via `mesh_create_primitive` (`cube`, `plane`, `cylinder`, `cone`, `sphere`, `torus`, `capsule`; `size` accepts scalar >= 0.0005 or `[sx, sy, sz]`; optional `segments`, `smooth_shading`, `auto_smooth_angle_deg`; `anchor`: `\"bottom\"` default, `\"center\"`, or `\"top\"`), generate curved straps/cables with `mesh_create_curve_tube`, create alpha-textured crossed-plane or camera-facing cards (steam, foliage, flame, glow) with `mesh_create_billboard`, join parts with `mesh_join`, run manifold-safe CSG Booleans (`union`/`difference`/`intersection`) with `mesh_boolean`, bridge edge loops or run local SDF smooth-min voxel-remesh unions (`edge_loop`/`voxel_remesh`) with `mesh_bridge`, bake transforms before mirroring/bending via `mesh_apply_transform`, mirror symmetrically with `mesh_mirror`, collapse center seams with `mesh_weld_vertices`, fix inside-out faces with `mesh_flip_normals`, deform with `mesh_taper` / `mesh_bend`, shift pivots with `mesh_set_origin`, subdivide locally with `mesh_subdivide_face`, paint per-face colors with `mesh_set_face_material`, batch-update vertices with `mesh_set_vertices`, inspect with `mesh_inspect`, bevel/inset/extrude (`mesh_inset_face` & `mesh_extrude_face` with `mirror_x: true`, `mesh_bevel`), sculpt (`mesh_sculpt_stroke` with `smooth`/`inflate`/`grab`/`crease`/`flatten`/`pinch`/`draw_sharp`, `mesh_translate_face`, `mesh_move_vertices` with `mirror_x: true` & proportional falloff, `mesh_set_vertex`), author blend shapes (`mesh_morph_delta` with `vertex_ids` or spatial `bounds_min`/`bounds_max`), project UVs (`mesh_project_uvs`), auto-unwrap organic meshes into overlap-free packed islands (`mesh_unwrap_auto` with `angle_limit_deg`, LSCM `conformal`, `island_margin`, `normalize_texel_density`, `write_seams`), bake CPU AO/Curvature/Thickness/Normal & Single-Bounce GI Lightmap / Vertex Bounce maps (`mesh_bake_maps` with `maps: [\"lightmap\"|\"vertex_gi\"]`, `direct_intensity`, `bounce_intensity`, `sky_intensity`, `include_scene_occluders`, auto-attaches glTF `occlusionTexture`/`COLOR_0`/lightmap preview, Polycount Guard protected), generate procedural wear/dirt textures (`mesh_fill_smart_material`), manage non-destructive paint layers (`mesh_layer_add`, `mesh_layer_set`, `mesh_layer_delete`, `mesh_layer_list`), paint 3D textures (`mesh_fill_texture`, `mesh_paint_spot` with soft `falloff`/`hardness`/`opacity`, `mirror_x: true`, `across_seams: true`, `radius_world`, and `camera_pos` visibility culling, `mesh_paint_line`, `mesh_paint_rect`, `mesh_load_texture` & `mesh_load_normal_map` supporting `.png`/`.jpg`/`.tga`/`.tiff`/`.exr`), author NPR data (`mesh_set_vertex_colors` for `COLOR_0`, `mesh_set_crease_edges`, `mesh_validate_topology`), tune PBR/NPR (`mesh_set_material` with `cast_shadow`, `receive_shadow`, `alpha_mode`, `alpha_cutoff`, `unlit`), and smooth (`mesh_smooth_subdivide` with Polycount Guard & structured warnings, `mesh_set_shading`).
 4. Character & Prop Rigging mode: call `character_apply_biped_rig` (`preset: \"starter\"` 7-bone or `preset: \"humanoid\"` 19-bone with built-in Idle & Walk; Left=+X, Right=-X; pass `append: true`, `prefix`, `offset`, `yaw_deg`, `include_default_clips: true` for multi-character scenes), edit bones (`character_add_bone`, `character_rename_bone`, `character_reparent_bone`, `character_set_bone_rest_position`), isolate limbs (`character_set_node_bone_mask`), bind rigid gear (`character_bind_node`), inspect weights (`character_inspect_weights`), pose (`character_set_bone_pose` with `rotation_deg` and/or `translation`, `character_clamp_to_floor` with `surface_node_ids`, `solve_foot_ik`, `align_foot_normal`, `pelvis_tilt`, `step_up_clearance`, `contact_chains`, `character_solve_ik` (`pole_target`, `end_world_rotation_deg`) for 2-bone analytic IK, `character_solve_chain_ik` for 2..=32 multi-bone CCD chains), bake live/IK poses into keyframes (`character_snapshot_pose_to_keyframe` with `interpolation` including `cubic_bezier`), configure stepped playback FPS (`character_set_clip_stepped_fps`), clamp in-between clip frames to floor or terrain (`character_clamp_clip_to_floor`), layer per-character clips (`character_set_clip_layer`) and bake them into one exportable clip (`character_bake_clip_layers`), dynamically switch/detach props or drop weapons mid-clip (`character_set_parent_switch_keyframe`), toggle prop/muzzle visibility over time (`character_set_visibility_keyframe`), scrub live animations (`character_set_playback_time`, `character_reset_pose`), author keyframes (`character_set_keyframe`), and animate blend shapes (`character_set_morph_weight`). Both live viewport rendering and `viewport_screenshot` deform meshes in real time.
-5. Spatial layout, checkpoints & visual verification: use `node_name` (exact or glob like `\"Tree_*\"`) across scene/transform/spatial tools; use `space: \"local\"` + `delta_*` on `scene_set_node_transform`; create linked shared-mesh instances with `scene_instance_node` (`mode: \"instance\"` GPU/glTF instancing or `\"linked_node\"`); ground, snap, align, raycast, and check overlaps with `scene_raycast`, `scene_snap_to_surface`, `scene_ground_node`, `scene_align_to_node`, and `scene_check_overlaps`; bookmark states and diff changes with `project_checkpoint`, `project_restore`, and `scene_diff`; inspect polycount, unique draw calls, texture memory, and top heavy nodes with `mesh_preflight`. Verify visually with `viewport_set_shading_mode` (`pbr` | `npr_sumie` | `silhouette_check` | `luminance_value_check`, plus optional `draft_mode` and `structural_clay_only`), `viewport_set_background` (`solid` | `gradient` | `checkerboard` | `sky` + studio/time-of-day sky presets), `scene_set_lookdev` / `scene_set_environment` (Sky/HDRI IBL reflections & Hemisphere sky-ground bounce light), `scene_set_sumie_settings`, `viewport_screenshot` (`format`: `png|jpeg|webp`, `quality`, `render_scale`, `draft_mode`, `bookmark_name`, `chunked: true` + `viewport_screenshot_read_chunk`), `viewport_screenshot_grid` (2×2 multi-angle contact sheet), `viewport_render_bookmarks`, or `viewport_render_turntable_gif`. Filter tool schemas with `tessel mcp --modes <scene,poly,...>` or `tools/list` `modes`. Manage projects with `project_new` / `project_save` / `project_open` (`.tessel`) and export with `project_export` (`.glb` with `generate_lods`, `merge_texture_atlas`, `preserve_instances`, `split_palette_materials`; `.obj`/`.stl` for 3D; `.vox` for active `VoxelVolume`; `.png`/`.gif` for active `PixelCanvas` ONLY).
+5. Spatial layout, checkpoints & visual verification: use `node_name` (exact or glob like `\"Tree_*\"`) across scene/transform/spatial tools; use `space: \"local\"` + `delta_*` on `scene_set_node_transform`; create linked shared-mesh instances with `scene_instance_node` (`mode: \"instance\"` GPU/glTF instancing or `\"linked_node\"`); ground, snap, align, raycast, check overlaps, and run exact computational geometry queries/resolutions with `scene_raycast`, `scene_snap_to_surface`, `scene_ground_node`, `scene_align_to_node`, `scene_check_overlaps`, `scene_measure_distance`, `scene_check_collision`, `scene_resolve_collision`, `scene_measure_angle`, `scene_align_angle`, `scene_measure_corners`, `scene_sweep_collision`, and `scene_measure_geometry`; bookmark states and diff changes with `project_checkpoint`, `project_restore`, and `scene_diff`; inspect polycount, unique draw calls, texture memory, and top heavy nodes with `mesh_preflight`. Verify visually with `viewport_set_shading_mode` (`pbr` | `npr_sumie` | `silhouette_check` | `luminance_value_check`, plus optional `draft_mode` and `structural_clay_only`), `viewport_set_background` (`solid` | `gradient` | `checkerboard` | `sky` + studio/time-of-day sky presets), `scene_set_lookdev` / `scene_set_environment` (Sky/HDRI IBL reflections & Hemisphere sky-ground bounce light), `scene_set_sumie_settings`, `viewport_screenshot` (`format`: `png|jpeg|webp`, `quality`, `render_scale`, `draft_mode`, `bookmark_name`, `chunked: true` + `viewport_screenshot_read_chunk`), `viewport_screenshot_grid` (2×2 multi-angle contact sheet), `viewport_render_bookmarks`, or `viewport_render_turntable_gif`. Filter tool schemas with `tessel mcp --modes <scene,poly,...>` or `tools/list` `modes`. Manage projects with `project_new` / `project_save` / `project_open` (`.tessel`) and export with `project_export` (`.glb` with `generate_lods`, `merge_texture_atlas`, `preserve_instances`, `split_palette_materials`; `.obj`/`.stl` for 3D; `.vox` for active `VoxelVolume`; `.png`/`.gif` for active `PixelCanvas` ONLY).
 6. Live GUI viewport only: frame subjects smoothly with `camera_get`, `camera_set_pose`, `camera_list_bookmarks`, `camera_apply_bookmark`, `camera_focus`, `camera_look_at`, `camera_zoom`, `camera_orbit`, `camera_pan`, `camera_preset`, `camera_snap`, `camera_reset` (pass `camera: \"viewport\" | \"scene\"`), and `viewport_set_preview`.
 7. Sandboxed MCP Workspaces (optional): when the user provides an opaque `workspace_id`, pass it via the `X-Tessel-Workspace-Id` HTTP header (making body `workspace_id` optional) or in tool arguments. Valid workspaces redirect `project_save`/`project_export` into the workspace root and unlock `workspace_verify`, `workspace_mkdir`, `workspace_move_file`, `workspace_list_files`, and `workspace_load_to_gui` (GUI tab scoped exclusively to that workspace). Without a `workspace_id`, default `exports/` mode applies and workspace organize/load tools return `WORKSPACE_REQUIRED`.";
+
+/// Runtime host mode for an MCP session (`live_gui` vs `headless`) exposed in `scene_inspect`
+/// and `tessel://scene/summary` (`ER3`, `#11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpSessionMode {
+    #[default]
+    Headless,
+    LiveGui,
+}
+
+impl McpSessionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Headless => "headless",
+            Self::LiveGui => "live_gui",
+        }
+    }
+}
 
 /// Optional dispatch configuration for MCP message handling (preview PNG, mode-scoped toolsets,
 /// workspaces, server-side `tessel_change` sessions, and optional SSE progress channel).
@@ -50,6 +69,7 @@ pub struct McpDispatchOptions<'a> {
     pub is_background_tab: bool,
     pub change_sessions: Option<&'a Mutex<TesselChangeSessionStore>>,
     pub progress_tx: Option<&'a mpsc::SyncSender<McpProgressUpdate>>,
+    pub session_mode: McpSessionMode,
 }
 
 /// Emits a rate-limited `tracing::warn!` on workspace authentication/authorization failures
@@ -135,6 +155,11 @@ pub fn dispatch_mcp_message_with_preview(
             is_background_tab: false,
             change_sessions: None,
             progress_tx: None,
+            session_mode: if preview_png.is_some() {
+                McpSessionMode::LiveGui
+            } else {
+                McpSessionMode::Headless
+            },
         },
     )
 }
@@ -159,6 +184,29 @@ pub fn dispatch_mcp_message_with_renderer(
     history: &mut HistoryStack,
     allowed_export_dir: &std::path::Path,
     options: McpDispatchOptions<'_>,
+    viewport_render: Option<&mut crate::translator::ViewportRenderFn<'_>>,
+) -> Option<Value> {
+    dispatch_mcp_message_with_walkthrough(
+        request,
+        scene,
+        history,
+        allowed_export_dir,
+        options,
+        None,
+        viewport_render,
+    )
+}
+
+/// Processes a single JSON-RPC 2.0 MCP request with an optional persistent
+/// [`WalkthroughSessionStore`] (for read-only View Renderer walkthrough telemetry, teleport,
+/// move, and waypoint path validation) and optional offscreen viewport render callback (`WT2`).
+pub fn dispatch_mcp_message_with_walkthrough(
+    request: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    allowed_export_dir: &std::path::Path,
+    options: McpDispatchOptions<'_>,
+    walkthrough_sessions: Option<&Mutex<WalkthroughSessionStore>>,
     viewport_render: Option<&mut crate::translator::ViewportRenderFn<'_>>,
 ) -> Option<Value> {
     let preview_png = options.preview_png;
@@ -349,12 +397,14 @@ pub fn dispatch_mcp_message_with_renderer(
                 None,
                 TranslatorRuntime {
                     change_sessions: options.change_sessions,
+                    walkthrough_sessions,
                     progress_tx: options.progress_tx,
                     grouped_call_ctx: grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
                     viewport_render,
+                    session_mode: options.session_mode,
                 },
             ) {
-                Ok(val) => {
+                Ok(mut val) => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     if elapsed_ms >= 100 {
                         tracing::info!(
@@ -372,8 +422,18 @@ pub fn dispatch_mcp_message_with_renderer(
                             "MCP tool call succeeded"
                         );
                     }
+                    let extra_blocks = val
+                        .as_object_mut()
+                        .and_then(|obj| {
+                            obj.remove(crate::translator::walkthrough::MCP_EXTRA_CONTENT_KEY)
+                        })
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default();
+                    let mut content = Vec::with_capacity(1 + extra_blocks.len());
+                    content.push(json!({ "type": "text", "text": val.to_string() }));
+                    content.extend(extra_blocks);
                     Ok(json!({
-                        "content": [{ "type": "text", "text": val.to_string() }],
+                        "content": content,
                         "isError": false
                     }))
                 }
@@ -419,6 +479,11 @@ pub fn dispatch_mcp_message_with_renderer(
                     "uri": "tessel://tools",
                     "name": "Grouped Tool Schema Catalog",
                     "mimeType": "application/json"
+                },
+                {
+                    "uri": "tessel://tiers",
+                    "name": "Authoritative Domain & Poly Tier Capability Matrix",
+                    "mimeType": "application/json"
                 }
             ]
         })),
@@ -439,13 +504,30 @@ pub fn dispatch_mcp_message_with_renderer(
         "resources/read" => {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
             match uri {
-                "tessel://scene/summary" => Ok(json!({
-                    "contents": [{
-                        "uri": uri,
-                        "mimeType": "application/json",
-                        "text": scene_summary_json(scene).to_string()
-                    }]
-                })),
+                "tessel://scene/summary" => {
+                    let owner_ws = resolved_workspace.map(|w| w.id.as_str());
+                    let walkthrough_summary = walkthrough_sessions.and_then(|store| {
+                        let guard = store
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.summary_json(owner_ws, scene)
+                    });
+                    let summary = crate::translator::scene_summary_json_with_options(
+                        scene,
+                        crate::translator::SceneInspectOptions {
+                            session_mode: options.session_mode,
+                            walkthrough_summary,
+                            ..Default::default()
+                        },
+                    );
+                    Ok(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": summary.to_string()
+                        }]
+                    }))
+                }
                 "tessel://palette/current" => Ok(json!({
                     "contents": [{
                         "uri": uri,
@@ -488,6 +570,25 @@ pub fn dispatch_mcp_message_with_renderer(
                             "uri": uri,
                             "mimeType": "application/json",
                             "text": catalog.to_string()
+                        }]
+                    }))
+                }
+                "tessel://tiers" => {
+                    let wk = if scene.is_studio_workspace() {
+                        "tesselstudio"
+                    } else {
+                        "tessel"
+                    };
+                    let doc = crate::tools::schema_registry::describe_tiers_json(
+                        Some(scene.active_type_file()),
+                        Some(wk),
+                        None,
+                    );
+                    Ok(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": doc.to_string()
                         }]
                     }))
                 }
@@ -770,6 +871,7 @@ pub struct McpServer {
     pub workspaces: Vec<WorkspaceEntry>,
     pub chunk_store: ScreenshotChunkStore,
     pub change_sessions: Mutex<TesselChangeSessionStore>,
+    pub walkthrough_sessions: Mutex<WalkthroughSessionStore>,
     workspace_sessions: BTreeMap<String, (SceneState, HistoryStack)>,
     workspace_loader: Option<Box<dyn Fn() -> Vec<WorkspaceEntry> + Send>>,
     renderer: Option<Box<dyn crate::headless::OffscreenRenderer>>,
@@ -797,6 +899,7 @@ impl McpServer {
             workspaces,
             chunk_store: ScreenshotChunkStore::new(),
             change_sessions: Mutex::new(TesselChangeSessionStore::new()),
+            walkthrough_sessions: Mutex::new(WalkthroughSessionStore::new()),
             workspace_sessions: BTreeMap::new(),
             workspace_loader: None,
             renderer: None,
@@ -869,6 +972,10 @@ impl McpServer {
                 Ok(mut s) => s.purge_owner(&id),
                 Err(poisoned) => poisoned.into_inner().purge_owner(&id),
             }
+            match self.walkthrough_sessions.lock() {
+                Ok(mut s) => s.purge_owner(&id),
+                Err(poisoned) => poisoned.into_inner().purge_owner(&id),
+            }
         }
         self.workspaces = fresh;
     }
@@ -924,6 +1031,7 @@ impl McpServer {
                     "viewport_screenshot"
                         | "viewport_screenshot_grid"
                         | "viewport_render_bookmarks"
+                        | "viewport_render_queue"
                         | "viewport_screenshot_read_chunk"
                         | "viewport_render_turntable_gif"
                 ) {
@@ -963,6 +1071,13 @@ impl McpServer {
                                 ws_ref,
                             ));
                         }
+                        "viewport_render_queue" => {
+                            return Some(self.call_viewport_render_queue(
+                                request,
+                                &effective_dir,
+                                ws_ref,
+                            ));
+                        }
                         "viewport_screenshot_read_chunk" => {
                             return Some(self.call_viewport_screenshot_read_chunk(request, ws_ref));
                         }
@@ -986,15 +1101,72 @@ impl McpServer {
             is_background_tab: false,
             change_sessions: Some(&self.change_sessions),
             progress_tx: None,
+            session_mode: McpSessionMode::Headless,
         };
         let renderer_slot = &mut self.renderer;
+        let chunk_store = &mut self.chunk_store;
         let mut render_hook = |tool_name: &str,
                                tool_args: &Value,
                                scene_ref: &SceneState,
                                export_dir: &std::path::Path,
                                ws_opt: Option<&WorkspaceEntry>|
          -> Result<Value, crate::error::AiError> {
+            let owner_ws = ws_opt.map(|w| w.id.as_str());
             match tool_name {
+                "viewport_screenshot" => {
+                    crate::headless::validate_screenshot_args_headless(scene_ref, tool_args)?;
+                    if renderer_slot.is_none() {
+                        #[cfg(feature = "gpu-render")]
+                        {
+                            *renderer_slot =
+                                Some(Box::new(crate::headless::HeadlessRenderer::new(640, 480)?));
+                        }
+                        #[cfg(not(feature = "gpu-render"))]
+                        {
+                            return Err(crate::error::AiError::RendererUnavailable(
+                                "offscreen GPU renderer unavailable: build tessel-ai with the 'gpu-render' feature or inject a custom OffscreenRenderer".into(),
+                            ));
+                        }
+                    }
+                    let renderer = renderer_slot.as_deref_mut().ok_or_else(|| {
+                        crate::error::AiError::RendererUnavailable(
+                            "offscreen GPU renderer unavailable".into(),
+                        )
+                    })?;
+                    renderer.render_screenshot_content(
+                        scene_ref,
+                        tool_args,
+                        Some(chunk_store),
+                        owner_ws,
+                    )
+                }
+                "viewport_screenshot_grid" => {
+                    crate::headless::validate_screenshot_grid_args_headless(scene_ref, tool_args)?;
+                    if renderer_slot.is_none() {
+                        #[cfg(feature = "gpu-render")]
+                        {
+                            *renderer_slot =
+                                Some(Box::new(crate::headless::HeadlessRenderer::new(640, 480)?));
+                        }
+                        #[cfg(not(feature = "gpu-render"))]
+                        {
+                            return Err(crate::error::AiError::RendererUnavailable(
+                                "offscreen GPU renderer unavailable: build tessel-ai with the 'gpu-render' feature or inject a custom OffscreenRenderer".into(),
+                            ));
+                        }
+                    }
+                    let renderer = renderer_slot.as_deref_mut().ok_or_else(|| {
+                        crate::error::AiError::RendererUnavailable(
+                            "offscreen GPU renderer unavailable".into(),
+                        )
+                    })?;
+                    renderer.render_screenshot_grid_content(
+                        scene_ref,
+                        tool_args,
+                        Some(chunk_store),
+                        owner_ws,
+                    )
+                }
                 "viewport_render_turntable_gif" => {
                     crate::headless::validate_turntable_args_headless(
                         export_dir, tool_args, ws_opt,
@@ -1019,6 +1191,35 @@ impl McpServer {
                     })?;
                     renderer.render_turntable_gif(scene_ref, export_dir, tool_args, ws_opt)
                 }
+                "viewport_render_queue" => {
+                    if tool_args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                        return crate::headless::plan_render_queue_dry_run_json(
+                            scene_ref, export_dir, tool_args, ws_opt,
+                        );
+                    }
+                    let _ = crate::headless::plan_render_queue_headless(
+                        scene_ref, export_dir, tool_args, ws_opt,
+                    )?;
+                    if renderer_slot.is_none() {
+                        #[cfg(feature = "gpu-render")]
+                        {
+                            *renderer_slot =
+                                Some(Box::new(crate::headless::HeadlessRenderer::new(512, 384)?));
+                        }
+                        #[cfg(not(feature = "gpu-render"))]
+                        {
+                            return Err(crate::error::AiError::RendererUnavailable(
+                                "offscreen GPU renderer unavailable: build tessel-ai with the 'gpu-render' feature or inject a custom OffscreenRenderer".into(),
+                            ));
+                        }
+                    }
+                    let renderer = renderer_slot.as_deref_mut().ok_or_else(|| {
+                        crate::error::AiError::RendererUnavailable(
+                            "offscreen GPU renderer unavailable".into(),
+                        )
+                    })?;
+                    renderer.render_queue_content(scene_ref, export_dir, tool_args, ws_opt)
+                }
                 _ => Err(crate::error::AiError::InvalidArguments(format!(
                     "viewport rendering tool '{tool_name}' is not supported inside batch execution"
                 ))),
@@ -1029,21 +1230,23 @@ impl McpServer {
                 .workspace_sessions
                 .entry(ws.id.clone())
                 .or_insert_with(|| (SceneState::new(), HistoryStack::new()));
-            dispatch_mcp_message_with_renderer(
+            dispatch_mcp_message_with_walkthrough(
                 request,
                 ws_scene,
                 ws_history,
                 &self.allowed_export_dir,
                 options,
+                Some(&self.walkthrough_sessions),
                 Some(&mut render_hook),
             )
         } else {
-            dispatch_mcp_message_with_renderer(
+            dispatch_mcp_message_with_walkthrough(
                 request,
                 &mut self.scene,
                 &mut self.history,
                 &self.allowed_export_dir,
                 options,
+                Some(&self.walkthrough_sessions),
                 Some(&mut render_hook),
             )
         }
@@ -1204,6 +1407,43 @@ impl McpServer {
             )?;
             let renderer = self.ensure_renderer(512, 384)?;
             renderer.render_bookmarks_content(&scene_snapshot, export_dir, &args, active_workspace)
+        })();
+        Self::wrap_content_result(id, result)
+    }
+
+    /// Executes a deterministic View Renderer batch review queue (`bookmarks x scenarios x solo
+    /// turntables`, `TS7`), supporting headless `dry_run=true` without initializing a GPU.
+    fn call_viewport_render_queue(
+        &mut self,
+        request: &Value,
+        export_dir: &std::path::Path,
+        active_workspace: Option<&WorkspaceEntry>,
+    ) -> Value {
+        use crate::error::AiError;
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let args = match Self::extract_tool_args(request) {
+            Ok(a) => a,
+            Err(err_resp) => return err_resp,
+        };
+        let scene_snapshot = self.scene_for_workspace(active_workspace).clone();
+        let result = (|| -> Result<Value, AiError> {
+            let plan = crate::headless::plan_render_queue_headless(
+                &scene_snapshot,
+                export_dir,
+                &args,
+                active_workspace,
+            )?;
+            if plan.dry_run {
+                let dry = crate::headless::plan_render_queue_dry_run_json(
+                    &scene_snapshot,
+                    export_dir,
+                    &args,
+                    active_workspace,
+                )?;
+                return Ok(json!([{ "type": "text", "text": dry.to_string() }]));
+            }
+            let renderer = self.ensure_renderer(512, 384)?;
+            renderer.render_queue_content(&scene_snapshot, export_dir, &args, active_workspace)
         })();
         Self::wrap_content_result(id, result)
     }
@@ -2188,7 +2428,12 @@ mod tests {
         let insp_val: Value =
             serde_json::from_str(insp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(insp_val["group_count"], 2);
-        assert_eq!(insp_val["active_turns"], 2);
+        // TS1 unified TesselChangeHistory captures the 4 StudioGlobal CreateStudioGroup setup turns
+        // plus the 2 per-group SceneBurst turns (1 in alpha/props, 1 in beta/props).
+        assert_eq!(insp_val["active_turns"], 6);
+        let groups_arr = insp_val["groups"].as_array().unwrap();
+        assert_eq!(groups_arr.len(), 2);
+        assert!(groups_arr.iter().all(|g| g["active_turns"] == 1));
 
         // Per-group undo on alpha removes AlphaBox while keeping BetaBox intact
         let undo_a = server

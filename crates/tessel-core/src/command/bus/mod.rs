@@ -764,6 +764,56 @@ pub enum Command {
         node_id: NodeId,
         visible: bool,
     },
+    /// Locks or unlocks a specific node (and transitively its descendants) against edits (`TS1`).
+    SetNodeLocked {
+        node_id: NodeId,
+        locked: bool,
+    },
+    /// Locks or unlocks a studio group (`MainGroup` or `ChildGroup`) against edits (`TS1`).
+    SetGroupLocked {
+        group_path: crate::scene::GroupPath,
+        locked: bool,
+    },
+    /// Deterministically repairs structural `.tesselstudio` hierarchy, `render_refs`, `type_file`,
+    /// and duplicate sibling names atomically (`TS2`).
+    RepairStudioScene,
+    /// Attaches, updates non-destructive overrides on, or detaches (`None` = localize) an external
+    /// `.tessel` module link on a studio ChildGroup (`TS3`).
+    SetLinkedModule {
+        group_path: crate::scene::GroupPath,
+        linked_module: Option<crate::scene::LinkedModuleRef>,
+    },
+    /// Atomically reloads a linked `.tessel` ChildGroup from fresh external module payloads while
+    /// preserving local non-destructive overrides (transform, visibility, material tint/shading,
+    /// variant) and studio group policies (`TS3`).
+    ReloadLinkedModuleGroup {
+        group_path: crate::scene::GroupPath,
+        type_file: crate::scene::GroupTypeFile,
+        nodes: Vec<crate::scene::PrefabSubtreeNode>,
+        palette_entries: Vec<(PaletteIndex, PaletteEntry)>,
+        rig: Option<Box<CharacterRig>>,
+        replace_existing_rig: bool,
+        linked_module: crate::scene::LinkedModuleRef,
+    },
+    /// Updates or removes a single slot in a `MainGroup`'s namespaced palette (`TS4`).
+    SetGroupPaletteEntry {
+        group_path: crate::scene::GroupPath,
+        index: PaletteIndex,
+        entry: Option<PaletteEntry>,
+    },
+    /// Replaces or clears an entire `MainGroup` namespaced palette (`TS4`).
+    SetGroupPalette {
+        group_path: crate::scene::GroupPath,
+        palette: Option<crate::palette::Palette>,
+    },
+    /// Saves or updates a named non-destructive Studio Scenario overlay (`TS4`).
+    UpsertStudioScenario(Box<crate::scene::StudioScenario>),
+    /// Removes a saved Studio Scenario overlay by name (`TS4`).
+    RemoveStudioScenario {
+        name: String,
+    },
+    /// Switches the active non-destructive Studio Scenario (`None` = base scene; permitted in View Renderer, `TS4`).
+    SetActiveStudioScenario(Option<String>),
     RenameNode {
         node_id: NodeId,
         name: String,
@@ -1193,6 +1243,52 @@ pub enum Command {
         clip_index: usize,
         event_index: usize,
     },
+    /// Inserts or replaces an isolated group-scoped [`CharacterRig`] (`TS5`).
+    UpsertScopedRig {
+        rig_id: String,
+        group_path: crate::scene::GroupPath,
+        rig: Box<CharacterRig>,
+    },
+    /// Removes a group-scoped [`CharacterRig`] by `rig_id` (`TS5`).
+    RemoveScopedRig {
+        rig_id: String,
+    },
+    /// Updates playback clip/time/playing state on a group-scoped [`CharacterRig`] and evaluates its pose (`TS5`).
+    SetScopedRigPlayback {
+        rig_id: String,
+        clip_index: Option<usize>,
+        time_secs: Option<f32>,
+        playing: Option<bool>,
+    },
+    /// Rotates a bone on a group-scoped [`CharacterRig`] (`TS5`).
+    SetScopedRigBoneRotation {
+        rig_id: String,
+        bone_id: BoneId,
+        rotation: glam::Quat,
+    },
+    /// Upserts a synchronized track on [`crate::scene::MasterSequencerState`] (`TS5`).
+    UpsertMasterSequencerTrack(crate::scene::MasterSequencerTrack),
+    /// Removes a track by `track_id` from [`crate::scene::MasterSequencerState`] (`TS5`).
+    RemoveMasterSequencerTrack {
+        track_id: String,
+    },
+    /// Updates Master Sequencer playback state (`time_secs`, `playing`, `duration_secs`, `looping`)
+    /// and evaluates all synchronized tracks (`TS5`).
+    SetMasterSequencerPlayback {
+        time_secs: Option<f32>,
+        playing: Option<bool>,
+        duration_secs: Option<f32>,
+        looping: Option<bool>,
+    },
+    /// Updates streaming residency state (`loaded` / `proxy_bbox` / `unloaded`) for a studio group (`TS6`).
+    SetGroupLoadState {
+        group_path: crate::scene::GroupPath,
+        load_state: crate::scene::GroupLoadState,
+    },
+    /// Non-destructively isolates a studio `MainGroup` or `ChildGroup` for review, or clears solo when `None` (`TS7`).
+    SetSoloGroup(Option<crate::scene::GroupPath>),
+    /// Configures the real-time world-space GPU section clipping plane (`TS7`).
+    SetSectionPlane(crate::scene::SectionPlaneState),
     Transaction(Vec<Command>),
 }
 
@@ -1223,6 +1319,7 @@ pub enum UndoDelta {
         previous_decal: Option<crate::scene::DecalNode>,
         previous_render_refs: Vec<(crate::scene::GroupPath, bool, bool)>,
         removed_render_ref: Option<(crate::scene::GroupPath, Box<crate::scene::RenderRefEntry>)>,
+        previous_locked: bool,
     },
     RestoreSelection(Option<NodeId>),
     RestoreNodeTransform {
@@ -1237,6 +1334,7 @@ pub enum UndoDelta {
             Option<crate::scene::GroupPath>,
             crate::scene::GroupPath,
         )>,
+        previous_name: Option<String>,
     },
     RestoreLightDirection {
         azimuth: f32,
@@ -1445,6 +1543,14 @@ pub enum UndoDelta {
         node_id: NodeId,
         previous: bool,
     },
+    RestoreNodeLocked {
+        node_id: NodeId,
+        previous: bool,
+    },
+    RestoreGroupLocked {
+        group_path: crate::scene::GroupPath,
+        previous: bool,
+    },
     RestoreNodeName {
         node_id: NodeId,
         previous: String,
@@ -1601,6 +1707,7 @@ pub enum UndoDelta {
         previous_palette: Vec<(PaletteIndex, Option<PaletteEntry>)>,
         previous_rig: Option<Box<CharacterRig>>,
         rig_was_modified: bool,
+        previous_studio_workspace: bool,
     },
     RestoreStudioWorkspace(bool),
     RemoveStudioGroup {
@@ -1610,6 +1717,27 @@ pub enum UndoDelta {
         previous_studio_workspace: bool,
     },
     RestoreSceneAnimation(Box<crate::scene::SceneAnimationState>),
+    RestoreGroupPalette {
+        group_path: crate::scene::GroupPath,
+        previous: Option<crate::palette::Palette>,
+    },
+    RestoreStudioScenarios(Box<crate::scene::StudioScenarioState>),
+    RestoreScopedRig {
+        rig_id: String,
+        previous: Option<Box<crate::scene::ScopedRig>>,
+    },
+    RestoreMasterSequencer {
+        previous: Box<crate::scene::MasterSequencerState>,
+        previous_scoped_rigs: Option<std::collections::BTreeMap<String, crate::scene::ScopedRig>>,
+        previous_global_rig: Option<Option<Box<CharacterRig>>>,
+        previous_scene_anim: Option<Box<crate::scene::SceneAnimationState>>,
+    },
+    RestoreGroupLoadState {
+        group_path: crate::scene::GroupPath,
+        previous: crate::scene::GroupLoadState,
+    },
+    RestoreSoloGroup(Option<crate::scene::GroupPath>),
+    RestoreSectionPlane(crate::scene::SectionPlaneState),
     Transaction(Vec<UndoDelta>),
 }
 
@@ -1620,7 +1748,11 @@ pub(super) fn insert_validated_scene_node(
     parent: Option<NodeId>,
     transform: Transform,
 ) -> Result<(NodeId, Option<NodeId>), CoreError> {
-    let name = crate::scene::validate_node_name(raw_name)?;
+    let name = if scene.is_studio_workspace() && !scene.bypass_studio_create_guard {
+        crate::scene::allocate_unique_sibling_name(scene, parent, raw_name, None)?
+    } else {
+        crate::scene::validate_node_name(raw_name)?
+    };
     let studio_target_child_gp = if scene.is_studio_workspace() && !scene.bypass_studio_create_guard
     {
         let Some(pid) = parent else {
@@ -1686,17 +1818,36 @@ pub(super) fn insert_validated_scene_node(
 impl Command {
     /// Returns `true` when this command is permitted while strict read-only `View Renderer` mode is active.
     pub const fn allowed_in_view_renderer(&self) -> bool {
-        matches!(self, Self::SetViewRenderer { .. })
+        matches!(
+            self,
+            Self::SetViewRenderer { .. }
+                | Self::SetActiveStudioScenario(_)
+                | Self::SetSoloGroup(_)
+                | Self::SetSectionPlane(_)
+        )
     }
 
-    /// Applies this command to `scene`, returning an `UndoDelta` for deterministic undo.
+    /// Applies this command to `scene` through the centralized Studio Invariant Gate (`TS1`),
+    /// returning an `UndoDelta` for deterministic undo and atomically rolling back on violation.
     pub fn apply(&self, scene: &mut SceneState) -> Result<UndoDelta, CoreError> {
-        if scene.view_renderer.active
-            && !self.allowed_in_view_renderer()
-            && !matches!(self, Self::Transaction(_))
-        {
-            return Err(CoreError::ViewRendererReadOnly);
+        crate::command::studio_gate::pre_check_command(self, scene)?;
+        let outer = scene.studio_gate_depth == 0;
+        scene.studio_gate_depth = scene.studio_gate_depth.saturating_add(1);
+        let apply_res = self.apply_inner(scene);
+        scene.studio_gate_depth = scene.studio_gate_depth.saturating_sub(1);
+        let delta = apply_res?;
+        if outer {
+            if let Err(err) = crate::command::studio_gate::post_check_studio_invariants(scene, self)
+            {
+                let _ = delta.revert(scene);
+                return Err(err);
+            }
+            crate::command::studio_gate::mark_affected_groups_dirty(scene, self, &delta);
         }
+        Ok(delta)
+    }
+
+    fn apply_inner(&self, scene: &mut SceneState) -> Result<UndoDelta, CoreError> {
         match self {
             Self::SetMode(..)
             | Self::CreateNode { .. }
@@ -1704,6 +1855,26 @@ impl Command {
             | Self::SelectNode(..)
             | Self::SetNodeTransform { .. }
             | Self::SetNodeParent { .. }
+            | Self::SetNodeLocked { .. }
+            | Self::SetGroupLocked { .. }
+            | Self::SetGroupLoadState { .. }
+            | Self::SetSoloGroup(..)
+            | Self::SetSectionPlane(..)
+            | Self::RepairStudioScene
+            | Self::SetLinkedModule { .. }
+            | Self::ReloadLinkedModuleGroup { .. }
+            | Self::SetGroupPaletteEntry { .. }
+            | Self::SetGroupPalette { .. }
+            | Self::UpsertStudioScenario(..)
+            | Self::RemoveStudioScenario { .. }
+            | Self::SetActiveStudioScenario(..)
+            | Self::UpsertScopedRig { .. }
+            | Self::RemoveScopedRig { .. }
+            | Self::SetScopedRigPlayback { .. }
+            | Self::SetScopedRigBoneRotation { .. }
+            | Self::UpsertMasterSequencerTrack(..)
+            | Self::RemoveMasterSequencerTrack { .. }
+            | Self::SetMasterSequencerPlayback { .. }
             | Self::SetLightDirection { .. }
             | Self::SetShadingMode(..)
             | Self::SetDraftMode(..)
@@ -2020,10 +2191,22 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         | UndoDelta::RestorePostProcess { .. }
         | UndoDelta::RestoreSumieSettings(..)
         | UndoDelta::RestoreViewRenderer(..)
-        | UndoDelta::RestoreStudioRenderConfig(..) => {
+        | UndoDelta::RestoreSectionPlane(..)
+        | UndoDelta::RestoreStudioRenderConfig(..)
+        | UndoDelta::RestoreNodeLocked { .. }
+        | UndoDelta::RestoreGroupLocked { .. } => {
             scene.bump_render_settings_gen();
         }
-        UndoDelta::RestoreRenderRef { .. } | UndoDelta::RestoreGroupTypeFile { .. } => {
+        UndoDelta::RestoreRenderRef { .. }
+        | UndoDelta::RestoreGroupTypeFile { .. }
+        | UndoDelta::RestoreGroupLoadState { .. }
+        | UndoDelta::RestoreSoloGroup(..)
+        | UndoDelta::RestoreGroupPalette { .. } => {
+            scene.bump_render_settings_gen();
+            scene.bump_geometry_gen();
+        }
+        UndoDelta::RestoreStudioScenarios(..) => {
+            scene.bump_lighting_gen();
             scene.bump_render_settings_gen();
             scene.bump_geometry_gen();
         }
@@ -2032,7 +2215,9 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         | UndoDelta::RestoreDecalTexture { .. }
         | UndoDelta::RestoreNodeVisibility { .. }
         | UndoDelta::RestoreAnimationPlayback { .. }
-        | UndoDelta::RestoreSceneAnimation(..) => {
+        | UndoDelta::RestoreSceneAnimation(..)
+        | UndoDelta::RestoreScopedRig { .. }
+        | UndoDelta::RestoreMasterSequencer { .. } => {
             scene.bump_lighting_gen();
             scene.bump_render_settings_gen();
             scene.bump_transform_gen();

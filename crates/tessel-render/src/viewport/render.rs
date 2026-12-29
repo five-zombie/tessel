@@ -46,6 +46,9 @@ struct Render3DContext<'a> {
     scene: &'a SceneState,
     camera_3d: &'a OrbitCamera,
     clear_color: wgpu::Color,
+    eff_lighting: tessel_core::LightingSettings,
+    eff_environment: tessel_core::EnvironmentSettings,
+    eff_post_process: tessel_core::PostProcessSettings,
     uniform: CameraUniform,
     cam_pos: glam::Vec3,
     cam_forward: glam::Vec3,
@@ -131,9 +134,20 @@ impl ViewportRenderer {
         } else {
             hash_camera_3d(camera_3d)
         };
+        let (sc_az, sc_el, _, sc_env, _) = scene.effective_lighting_and_env();
+        let eff_azimuth = if (light_azimuth - scene.light_azimuth).abs() <= 1e-6 {
+            sc_az
+        } else {
+            light_azimuth
+        };
+        let eff_elevation = if (light_elevation - scene.light_elevation).abs() <= 1e-6 {
+            sc_el
+        } else {
+            light_elevation
+        };
         let mut light_hash = 0xcbf2_9ce4_8422_2325u64;
-        light_hash = fnv1a_f32(light_hash, light_azimuth);
-        light_hash = fnv1a_f32(light_hash, light_elevation);
+        light_hash = fnv1a_f32(light_hash, eff_azimuth);
+        light_hash = fnv1a_f32(light_hash, eff_elevation);
 
         let frame_key = ViewportFrameCacheKey {
             size: self.size,
@@ -167,7 +181,7 @@ impl ViewportRenderer {
         self.viewport_render_count
             .set(self.viewport_render_count.get().saturating_add(1));
 
-        let clear_color = srgb_rgb_to_wgpu_clear_color(scene.environment.background_color);
+        let clear_color = srgb_rgb_to_wgpu_clear_color(sc_env.background_color);
         if is_pixel_2d_mode {
             self.render_pixel_2d_frame(
                 queue,
@@ -187,8 +201,8 @@ impl ViewportRenderer {
                 scene,
                 camera_3d,
                 options,
-                light_azimuth,
-                light_elevation,
+                light_azimuth: eff_azimuth,
+                light_elevation: eff_elevation,
                 clear_color,
             },
         );
@@ -256,7 +270,8 @@ impl ViewportRenderer {
         self.skinning_pool.dispatch_if_needed(encoder);
 
         let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
-        let uniform = camera_3d.to_uniform(aspect, light_azimuth, light_elevation);
+        let mut uniform = camera_3d.to_uniform(aspect, light_azimuth, light_elevation);
+        uniform.section_plane = scene.section_plane.plane_equation();
         let cam_pos = glam::Vec3::new(
             uniform.camera_pos[0],
             uniform.camera_pos[1],
@@ -285,20 +300,22 @@ impl ViewportRenderer {
             None
         };
 
-        let draw_3d_bg = scene.environment.background_mode != ViewportBackgroundMode::Solid;
+        let (_, _, eff_lighting, eff_environment, eff_post_process) =
+            scene.effective_lighting_and_env();
+        let draw_3d_bg = eff_environment.background_mode != ViewportBackgroundMode::Solid;
         if draw_3d_bg {
             self.background_pass
-                .update_3d(queue, &uniform, &scene.environment, self.size);
+                .update_3d(queue, &uniform, &eff_environment, self.size);
         }
         self.grid_pass.update_camera(queue, &uniform);
-        self.grid_pass.update_settings(queue, &scene.environment);
+        self.grid_pass.update_settings(queue, &eff_environment);
         self.shadow_pass.update_camera(queue, &uniform);
         self.shadow_pass.update_bounds(
             queue,
             &ShadowUniform::from_bounds_with_env(
                 self.scene_bounds.0,
                 self.scene_bounds.1,
-                &scene.environment,
+                &eff_environment,
             ),
         );
         self.mesh_pass.update_camera(queue, &uniform);
@@ -320,25 +337,25 @@ impl ViewportRenderer {
         };
         let post_process_bypassed = match composite_shading_mode {
             ViewportShadingMode::Pbr => false,
-            ViewportShadingMode::NprSumie => !scene.post_process.allow_post_process_in_npr,
+            ViewportShadingMode::NprSumie => !eff_post_process.allow_post_process_in_npr,
             ViewportShadingMode::SilhouetteCheck | ViewportShadingMode::LuminanceValueCheck => true,
         };
         let run_ssao = !options.draft_mode
             && !structural_clay_only
             && !post_process_bypassed
-            && scene.post_process.ssao_enabled
-            && scene.post_process.ssao_intensity.is_finite()
-            && scene.post_process.ssao_intensity > 0.0;
+            && eff_post_process.ssao_enabled
+            && eff_post_process.ssao_intensity.is_finite()
+            && eff_post_process.ssao_intensity > 0.0;
         let ssao_in_mesh = run_ssao
-            && scene.post_process.ssao_ambient_only
+            && eff_post_process.ssao_ambient_only
             && composite_shading_mode == ViewportShadingMode::Pbr;
         let ssao_in_post = run_ssao && !ssao_in_mesh;
         let run_dof = !options.draft_mode
             && !structural_clay_only
             && !post_process_bypassed
-            && scene.post_process.dof_enabled
-            && scene.post_process.dof_aperture.is_finite()
-            && scene.post_process.dof_aperture > 0.0;
+            && eff_post_process.dof_enabled
+            && eff_post_process.dof_aperture.is_finite()
+            && eff_post_process.dof_aperture > 0.0;
         let active_decals = if !structural_clay_only
             && !scene.decals.is_empty()
             && !matches!(
@@ -357,6 +374,9 @@ impl ViewportRenderer {
             scene,
             camera_3d,
             clear_color,
+            eff_lighting,
+            eff_environment,
+            eff_post_process,
             uniform,
             cam_pos,
             cam_forward,
@@ -404,14 +424,14 @@ impl ViewportRenderer {
         );
         let effective_fog_pp = scene
             .studio_render_config
-            .effective_fog_for_post_process(&scene.post_process);
-        let cascade_split_m = if scene.environment.shadow_cascade_split_m.is_finite() {
-            scene.environment.shadow_cascade_split_m.clamp(2.0, 30.0)
+            .effective_fog_for_post_process(&ctx.eff_post_process);
+        let cascade_split_m = if ctx.eff_environment.shadow_cascade_split_m.is_finite() {
+            ctx.eff_environment.shadow_cascade_split_m.clamp(2.0, 30.0)
         } else {
             10.0
         };
         let (near_cascade_bounds, near_mid_shadow_bounds) =
-            if scene.environment.shadow_cascade_enabled {
+            if ctx.eff_environment.shadow_cascade_enabled {
                 match compute_cascade_shadow_bounds(
                     self.scene_bounds.0,
                     self.scene_bounds.1,
@@ -435,25 +455,24 @@ impl ViewportRenderer {
                 )
             };
         let run_reflection_probe = !ctx.flags.draft_mode
-            && scene.environment.ibl_enabled
-            && scene.environment.reflection_probe_enabled;
+            && ctx.eff_environment.ibl_enabled
+            && ctx.eff_environment.reflection_probe_enabled;
         if run_reflection_probe {
             self.reflection_pass.update_cubemap_if_needed(
                 queue,
                 encoder,
-                &scene.environment,
+                &ctx.eff_environment,
                 light_dir,
             );
         }
-        let plane_h = if scene.environment.planar_reflection_height.is_finite() {
-            scene
-                .environment
+        let plane_h = if ctx.eff_environment.planar_reflection_height.is_finite() {
+            ctx.eff_environment
                 .planar_reflection_height
                 .clamp(-1000.0, 1000.0)
         } else {
             0.0
         };
-        let raw_pn = glam::Vec3::from_array(scene.environment.planar_reflection_normal);
+        let raw_pn = glam::Vec3::from_array(ctx.eff_environment.planar_reflection_normal);
         let plane_n = if raw_pn.is_finite() && raw_pn.length_squared() > 1e-6 {
             raw_pn.normalize()
         } else {
@@ -461,17 +480,17 @@ impl ViewportRenderer {
         };
         let run_planar_reflection = !ctx.flags.draft_mode
             && !ctx.flags.post_process_bypassed
-            && scene.environment.planar_reflection_enabled
-            && scene.environment.planar_reflection_intensity.is_finite()
-            && scene.environment.planar_reflection_intensity > 0.0
+            && ctx.eff_environment.planar_reflection_enabled
+            && ctx.eff_environment.planar_reflection_intensity.is_finite()
+            && ctx.eff_environment.planar_reflection_intensity > 0.0
             && (ctx.cam_pos.dot(plane_n) - plane_h) > 0.01;
         let planar_view_proj = if run_planar_reflection {
             ctx.view_proj * compute_arbitrary_planar_reflection_matrix(plane_n, plane_h)
         } else {
             glam::Mat4::IDENTITY
         };
-        let planar_blur = if scene.environment.planar_reflection_blur.is_finite() {
-            scene.environment.planar_reflection_blur.clamp(0.0, 2.0)
+        let planar_blur = if ctx.eff_environment.planar_reflection_blur.is_finite() {
+            ctx.eff_environment.planar_reflection_blur.clamp(0.0, 2.0)
         } else {
             1.0
         };
@@ -488,8 +507,8 @@ impl ViewportRenderer {
                 scene.shading_mode,
                 &effective_fog_pp,
                 &scene.sumie,
-                &scene.environment,
-                &scene.lighting,
+                &ctx.eff_environment,
+                &ctx.eff_lighting,
                 scene.lookdev_preset,
                 ctx.flags.draft_mode,
                 ctx.culling.as_ref(),
@@ -537,7 +556,7 @@ impl ViewportRenderer {
                 queue,
                 encoder,
                 ctx.camera_3d,
-                &scene.post_process,
+                &ctx.eff_post_process,
                 &self.mesh_pass,
                 ctx.culling.as_ref(),
             );
@@ -603,10 +622,10 @@ impl ViewportRenderer {
             if ctx.flags.draw_3d_bg {
                 self.background_pass.draw_hdr(&mut pass);
             }
-            if !ctx.flags.render_preview && scene.environment.show_grid {
+            if !ctx.flags.render_preview && ctx.eff_environment.show_grid {
                 self.grid_pass.draw(&mut pass);
             }
-            if scene.environment.show_ground_shadow {
+            if ctx.eff_environment.show_ground_shadow {
                 self.shadow_pass.draw(&mut pass);
             }
             if ctx.flags.structural_clay_only {
@@ -818,14 +837,14 @@ impl ViewportRenderer {
         }
 
         let effective_pp = if ctx.flags.draft_mode || ctx.flags.structural_clay_only {
-            let mut pp = scene.post_process;
+            let mut pp = ctx.eff_post_process;
             pp.bloom_enabled = false;
             pp.bloom_intensity = 0.0;
             pp.ssao_enabled = false;
             pp.dof_enabled = false;
             pp
         } else {
-            scene.post_process
+            ctx.eff_post_process
         };
         self.post_process_pass.execute(
             queue,

@@ -3,7 +3,46 @@ use std::collections::HashMap;
 use tessel_core::NodeId;
 
 use crate::skinning::GpuRestSkinVertex;
-use crate::vertex::StudioVertex3D;
+use crate::vertex::{srgb_rgb_to_linear, StudioVertex3D};
+
+fn resolve_namespaced_palette_uv_and_color(
+    palette_index: tessel_core::PaletteIndex,
+    base_vcol: [f32; 4],
+    group_palette: Option<&tessel_core::Palette>,
+    fallback_palette: Option<&tessel_core::Palette>,
+) -> ([f32; 2], [f32; 4]) {
+    if let Some(gpal) = group_palette {
+        let entry = gpal
+            .get(palette_index)
+            .or_else(|| fallback_palette.and_then(|fp| fp.get(palette_index)));
+        let rgba = entry
+            .map(|e| e.color)
+            .unwrap_or(tessel_core::Rgba8::rgb(255, 255, 255));
+        let lin = srgb_rgb_to_linear(
+            [
+                f32::from(rgba.r) / 255.0,
+                f32::from(rgba.g) / 255.0,
+                f32::from(rgba.b) / 255.0,
+            ],
+            [1.0, 1.0, 1.0],
+        );
+        let alpha = f32::from(rgba.a) / 255.0;
+        (
+            [0.5 / 256.0, 0.5],
+            [
+                base_vcol[0] * lin[0],
+                base_vcol[1] * lin[1],
+                base_vcol[2] * lin[2],
+                base_vcol[3] * alpha,
+            ],
+        )
+    } else {
+        (
+            [(f32::from(palette_index.get()) + 0.5) / 256.0, 0.5],
+            base_vcol,
+        )
+    }
+}
 
 fn quantize_outline_key(pos: [f32; 3]) -> Option<[i64; 3]> {
     if !pos.iter().all(|c| c.is_finite()) {
@@ -28,6 +67,8 @@ pub(super) struct LowPolyVertexBuildParams<'a> {
     pub(super) skin: Option<(&'a tessel_core::AutoSkinSolver, &'a [glam::Mat4])>,
     pub(super) has_custom: bool,
     pub(super) need_outline_normals: bool,
+    pub(super) group_palette: Option<&'a tessel_core::Palette>,
+    pub(super) fallback_palette: Option<&'a tessel_core::Palette>,
 }
 
 pub(super) fn build_lowpoly_studio_vertices(
@@ -74,22 +115,27 @@ pub(super) fn build_lowpoly_studio_vertices(
             wp = sp;
             wn = sn;
         }
-        let palette_uv = if params.has_custom && params.active_mesh.texture.is_some() {
-            v.uv
+        let raw_vcol = params
+            .tri
+            .source_indices
+            .get(corner)
+            .and_then(|src| params.active_mesh.vertex_colors.get(src).copied())
+            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        let (palette_uv, vcol) = if params.has_custom && params.active_mesh.texture.is_some() {
+            (v.uv, raw_vcol)
         } else {
-            [(f32::from(v.palette_index.get()) + 0.5) / 256.0, 0.5]
+            resolve_namespaced_palette_uv_and_color(
+                v.palette_index,
+                raw_vcol,
+                params.group_palette,
+                params.fallback_palette,
+            )
         };
         let tangent = if params.has_custom {
             [wt.x, wt.y, wt.z, v.tangent[3]]
         } else {
             [1.0, 0.0, 0.0, 1.0]
         };
-        let vcol = params
-            .tri
-            .source_indices
-            .get(corner)
-            .and_then(|src| params.active_mesh.vertex_colors.get(src).copied())
-            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
         verts.push(StudioVertex3D::new(
             wp.to_array(),
             wn.to_array(),
@@ -114,8 +160,11 @@ pub(super) struct RestSkinBuildParams<'a> {
     pub(super) node_id: NodeId,
     pub(super) rest_node_mat: &'a glam::Mat4,
     pub(super) skin_solver: Option<&'a tessel_core::AutoSkinSolver>,
+    pub(super) bone_offset: u16,
     pub(super) has_custom: bool,
     pub(super) need_outline_normals: bool,
+    pub(super) group_palette: Option<&'a tessel_core::Palette>,
+    pub(super) fallback_palette: Option<&'a tessel_core::Palette>,
 }
 
 pub(super) struct RestSkinBuildOutput {
@@ -142,7 +191,7 @@ pub(super) fn build_lowpoly_rest_skin_vertices(
             bmax[axis] = bmax[axis].max(v.position[axis]);
         }
         sum += glam::Vec3::from_array(v.position);
-        let skin_w = params
+        let mut skin_w = params
             .tri
             .source_indices
             .get(corner)
@@ -164,27 +213,35 @@ pub(super) fn build_lowpoly_rest_skin_vertices(
                     }
                 }
             });
-        for (j, w) in skin_w.joints.iter().zip(skin_w.weights.iter()) {
-            if *w > 1e-6 && !used_bones.contains(j) {
-                used_bones.push(*j);
+        for (j, w) in skin_w.joints.iter_mut().zip(skin_w.weights.iter()) {
+            if *w > 1e-6 {
+                *j = j.saturating_add(params.bone_offset);
+                if !used_bones.contains(j) {
+                    used_bones.push(*j);
+                }
             }
         }
-        let palette_uv = if params.has_custom && params.active_mesh.texture.is_some() {
-            v.uv
+        let raw_vcol = params
+            .tri
+            .source_indices
+            .get(corner)
+            .and_then(|src| params.active_mesh.vertex_colors.get(src).copied())
+            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        let (palette_uv, vcol) = if params.has_custom && params.active_mesh.texture.is_some() {
+            (v.uv, raw_vcol)
         } else {
-            [(f32::from(v.palette_index.get()) + 0.5) / 256.0, 0.5]
+            resolve_namespaced_palette_uv_and_color(
+                v.palette_index,
+                raw_vcol,
+                params.group_palette,
+                params.fallback_palette,
+            )
         };
         let tangent = if params.has_custom {
             v.tangent
         } else {
             [1.0, 0.0, 0.0, 1.0]
         };
-        let vcol = params
-            .tri
-            .source_indices
-            .get(corner)
-            .and_then(|src| params.active_mesh.vertex_colors.get(src).copied())
-            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
         verts.push(GpuRestSkinVertex::new(
             v.position, v.normal, palette_uv, 1.0, tangent, v.normal, v.uv, vcol, skin_w,
         ));

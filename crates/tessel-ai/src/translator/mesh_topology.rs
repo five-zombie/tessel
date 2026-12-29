@@ -124,6 +124,56 @@ pub(super) fn parse_mesh_spatial_filter(
     Ok(Some(filter))
 }
 
+fn spatial_filter_miss_error(
+    scene: &SceneState,
+    node_id: NodeId,
+    mesh: &tessel_core::PolyMesh,
+    filter: &MeshSpatialFilter,
+    element_label: &str,
+) -> AiError {
+    let (lmin, lmax) = mesh.bounds();
+    let local_x = [lmin.x, lmax.x];
+    let local_y = [lmin.y, lmax.y];
+    let local_z = [lmin.z, lmax.z];
+    let world_bounds = scene.node_world_bounds(node_id);
+    let mut details = json!({
+        "node_id": node_id.0,
+        "coordinate_space": "local",
+        "actual_local_x_range": local_x,
+        "actual_local_y_range": local_y,
+        "actual_local_z_range": local_z,
+    });
+    let world_msg = if let Some((wmin, wmax)) = world_bounds {
+        let wx = [wmin.x, wmax.x];
+        let wy = [wmin.y, wmax.y];
+        let wz = [wmin.z, wmax.z];
+        details["actual_world_x_range"] = json!(wx);
+        details["actual_world_y_range"] = json!(wy);
+        details["actual_world_z_range"] = json!(wz);
+        format!(
+            "; actual_world_x_range=[{:.4}, {:.4}], actual_world_y_range=[{:.4}, {:.4}], actual_world_z_range=[{:.4}, {:.4}]",
+            wx[0], wx[1], wy[0], wy[1], wz[0], wz[1]
+        )
+    } else {
+        String::new()
+    };
+    let req_msg = if let Some([ry0, ry1]) = filter.y_range {
+        details["requested_y_range"] = json!([ry0, ry1]);
+        format!(" (requested local y_range=[{ry0:.4}, {ry1:.4}])")
+    } else {
+        String::new()
+    };
+    crate::translator::sanitize_f32_json_value(&mut details);
+    AiError::InvalidArgumentsWithDetails {
+        message: format!(
+            "spatial filter matched 0 {element_label} on node {}{req_msg}; filters use mesh-local space: actual_local_x_range=[{:.4}, {:.4}], actual_local_y_range=[{:.4}, {:.4}], actual_local_z_range=[{:.4}, {:.4}]{world_msg}",
+            node_id.0,
+            local_x[0], local_x[1], local_y[0], local_y[1], local_z[0], local_z[1]
+        ),
+        details,
+    }
+}
+
 /// Resolves face targets from either explicit `face_id` OR spatial filter (`D1d`).
 pub(super) fn resolve_single_or_filtered_faces(
     args: &Value,
@@ -156,8 +206,8 @@ pub(super) fn resolve_single_or_filtered_faces(
     })?;
     let matched = select_faces_by_filter(mesh, &flt)?;
     if matched.is_empty() {
-        return Err(AiError::InvalidArguments(
-            "spatial filter matched 0 faces on target mesh".into(),
+        return Err(spatial_filter_miss_error(
+            scene, node_id, mesh, &flt, "faces",
         ));
     }
     Ok(matched)
@@ -208,8 +258,8 @@ pub(super) fn resolve_multi_or_filtered_faces(
         })?;
         let matched = select_faces_by_filter(mesh, &flt)?;
         if matched.is_empty() {
-            return Err(AiError::InvalidArguments(
-                "spatial filter matched 0 faces on target mesh".into(),
+            return Err(spatial_filter_miss_error(
+                scene, node_id, mesh, &flt, "faces",
             ));
         }
         return Ok(Some(matched));
@@ -729,8 +779,8 @@ pub(super) fn execute_displace_noise(
         })?;
         let matched = select_vertices_by_filter(mesh, &flt)?;
         if matched.is_empty() {
-            return Err(AiError::InvalidArguments(
-                "spatial filter matched 0 vertices on target mesh".into(),
+            return Err(spatial_filter_miss_error(
+                scene, node_id, mesh, &flt, "vertices",
             ));
         }
         Some(matched)
@@ -1006,8 +1056,8 @@ pub(super) fn execute_move_vertices(
         })?;
         let matched = select_vertices_by_filter(mesh, &flt)?;
         if matched.is_empty() {
-            return Err(AiError::InvalidArguments(
-                "spatial filter matched 0 vertices on target mesh".into(),
+            return Err(spatial_filter_miss_error(
+                scene, node_id, mesh, &flt, "vertices",
             ));
         }
         matched

@@ -10863,7 +10863,7 @@ fn d20_guards_enforce_morph_cloth_bone_grid_and_weight_paint_tiers() {
         .unwrap();
     execute_tool_call(
         "mesh_create_primitive",
-        &json!({ "name": "LpActor", "primitive": "cube", "size": 1.0 }),
+        &json!({ "name": "LpActor", "kind": "cube", "size": 1.0 }),
         &mut scene,
         &mut history,
         &dir,
@@ -13395,7 +13395,7 @@ fn issue15_tesselstudio_mcp_parity_and_geometry_regression() {
         "mesh_create",
         &json!({
             "action": "primitive",
-            "primitive": "cube",
+            "kind": "cube",
             "name": "Sakura_Petal_Tmpl",
             "group_path": "group-scenes/courtyard/props",
             "position": [1.6, 0.055, 0.35],
@@ -14964,6 +14964,1763 @@ fn issue_19_tesselstudio_prefab_load_bake_uvs_raw_validation_and_export_ok() {
         );
         assert_eq!(exp["triangles"], 24);
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ts1_studio_invariant_gate_mcp_locks_clear_conversion_and_unified_history() {
+    let dir = std::env::temp_dir().join(format!(
+        "tessel_ts1_gate_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. Create a .tesselstudio project with MainGroup/ChildGroup
+    execute_tool_call(
+        "project",
+        &json!({
+            "action": "new",
+            "workspace_kind": "tesselstudio",
+            "type_file": "low-poly",
+            "group_name": "district",
+            "child_group_name": "towers"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 2. Direct tool creation + duplicate sibling deduplication + unified TesselChangeHistory
+    let c1 = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "Tower", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let id1 = NodeId(c1["node_id"].as_u64().unwrap());
+    let c2 = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "Tower", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let id2 = NodeId(c2["node_id"].as_u64().unwrap());
+    assert_eq!(scene.nodes[&id1].name, "Tower");
+    assert_eq!(scene.nodes[&id2].name, "Tower_2");
+
+    // 3. Node lock blocks direct tool, tessel_change(apply) dry_run/live, tessel_change(batch), and scene_clear
+    let lock_res = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "set_node_locked", "node_id": id1.0, "locked": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(lock_res["locked"], true);
+
+    let err_direct = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "set_node_transform", "node_id": id1.0, "position": [4.0, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(err_direct.structured_code(), "LOCKED_NODE_OR_GROUP");
+
+    let err_dry = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "apply",
+            "dry_run": true,
+            "targets": [{
+                "name": "scene_node",
+                "arguments": { "action": "rename_node", "node_id": id1.0, "name": "Blocked" }
+            }]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(err_dry.structured_code(), "LOCKED_NODE_OR_GROUP");
+
+    let err_batch = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "batch",
+            "calls": [
+                { "name": "scene_node", "arguments": { "action": "set_node_transform", "node_id": id2.0, "position": [9.0, 0.0, 0.0] } },
+                { "name": "scene_node", "arguments": { "action": "delete_node", "node_id": id1.0 } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(err_batch.structured_code(), "LOCKED_NODE_OR_GROUP");
+    // Atomic rollback: id2 was NOT moved!
+    assert_eq!(scene.nodes[&id2].transform.translation.x, 0.0);
+
+    // Unlock node, then lock MainGroup and verify ChildGroup/Leaf are blocked transitively
+    execute_tool_call(
+        "scene_node",
+        &json!({ "action": "set_node_locked", "node_id": id1.0, "locked": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "set_group_locked",
+            "group_path": "group-scenes/district",
+            "locked": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let err_group_lock = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "Blocked", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(err_group_lock.structured_code(), "LOCKED_NODE_OR_GROUP");
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "set_group_locked",
+            "group_path": "group-scenes/district",
+            "locked": false
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 4. Unified TesselChangeHistory captured all turns across direct + batch + apply
+    execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "apply",
+            "targets": [{
+                "group_path": "group-scenes/district/towers",
+                "name": "scene_node",
+                "arguments": { "action": "set_node_transform", "node_id": id1.0, "position": [2.0, 0.0, 0.0] }
+            }]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let hist = execute_tool_call(
+        "tessel_change",
+        &json!({ "action": "history", "history_action": "inspect" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert!(hist["active_turns"].as_u64().unwrap() >= 6);
+    assert!(hist["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["group_path"] == "group-scenes/district/towers"));
+
+    // 5. scene_clear succeeds cleanly in .tesselstudio and project(undo) restores everything
+    let pre_nodes = scene.nodes.len();
+    let cleared = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "clear" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(cleared["ok"], true);
+    assert!(scene.nodes.is_empty());
+    assert!(scene.render_refs.is_empty());
+
+    execute_tool_call(
+        "project",
+        &json!({ "action": "undo" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(scene.nodes.len(), pre_nodes);
+    assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+    assert!(tessel_core::validate_studio_unique_sibling_names(&scene).is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ts2_studio_doctor_mcp_dirty_group_save_and_canonical_manifest() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join(format!(
+        "tessel_ts2_mcp_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    execute_tool_call(
+        "project",
+        &json!({
+            "action": "new",
+            "workspace_kind": "tesselstudio",
+            "type_file": "low-poly",
+            "group_name": "alpha",
+            "child_group_name": "props"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "Crate", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let crate_id = scene.selected_node.unwrap();
+
+    // Create a second MainGroup/ChildGroup to verify dirty-group skipping on MCP project(save).
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "create_studio_group",
+            "main_group_name": "beta",
+            "child_group_name": "props",
+            "type_file": "low-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "Barrel", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    let save1 = execute_tool_call(
+        "project",
+        &json!({ "action": "save", "filename": "city.tesselstudio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(save1["ok"], true);
+    assert_eq!(save1["bundle_kind"], "studio");
+    assert_eq!(save1["written_groups"], 4);
+    assert_eq!(save1["manifest_written"], true);
+    assert!(dir.join("city.tesselstudio/studio/manifest.json").is_file());
+
+    // Mutate only alpha's crate -> incremental save skips clean groups!
+    execute_tool_call(
+        "scene_node",
+        &json!({ "action": "set_node_transform", "node_id": crate_id.0, "position": [4.0, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let save2 = execute_tool_call(
+        "project",
+        &json!({ "action": "save", "filename": "city.tesselstudio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(save2["written_groups"], 1);
+    assert_eq!(save2["skipped_groups"], 3);
+
+    // View Renderer read-only mode allows studio_doctor(repair=false) and blocks repair=true!
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let ro_diag = execute_tool_call(
+        "project",
+        &json!({ "action": "studio_doctor", "repair": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(ro_diag["healthy"], true);
+    let ro_err = execute_tool_call(
+        "project",
+        &json!({ "action": "studio_doctor", "repair": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(ro_err.structured_code(), "VIEW_RENDERER_READ_ONLY");
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // Inject an orphaned root node & missing reference plane -> diagnose then auto-repair via MCP!
+    let orphan_id = scene.allocate_node_id();
+    scene.nodes.insert(
+        orphan_id,
+        tessel_core::SceneNode {
+            id: orphan_id,
+            name: "StrayCube".into(),
+            kind: tessel_core::NodeKind::PolyMesh,
+            visible: true,
+            parent: None,
+            transform: tessel_core::Transform::default(),
+        },
+    );
+    scene.lowpoly_meshes.insert(
+        orphan_id,
+        std::sync::Arc::new(tessel_core::mesh::ops::create_primitive(
+            tessel_core::PrimitiveKind::Cube,
+            1.0,
+            tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+        )),
+    );
+    scene
+        .reference_planes
+        .push(tessel_core::ReferenceImagePlane {
+            name: "MissingRef".into(),
+            path: "refs/does_not_exist.png".into(),
+            position: [0.0, 0.0, 0.0],
+            size: [1.0, 1.0],
+            opacity: 0.5,
+        });
+
+    let diag = execute_tool_call(
+        "project",
+        &json!({ "action": "studio_doctor", "repair": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(diag["healthy"], false);
+    assert!(diag["error_count"].as_u64().unwrap() >= 1);
+    assert!(diag["warning_count"].as_u64().unwrap() >= 1);
+
+    let repaired = execute_tool_call(
+        "project",
+        &json!({ "action": "studio_doctor", "repair": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(repaired["healthy"], true);
+    assert!(repaired["repaired_count"].as_u64().unwrap() >= 1);
+    assert!(scene.nodes.contains_key(&orphan_id));
+    assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+
+    // On-disk bundle doctor via `filename` also works cleanly!
+    std::fs::remove_file(dir.join("city.tesselstudio/studio/manifest.json")).unwrap();
+    let disk_diag = execute_tool_call(
+        "project",
+        &json!({ "action": "studio_doctor", "filename": "city.tesselstudio", "repair": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert!(disk_diag["warning_count"].as_u64().unwrap() >= 1);
+    let disk_fix = execute_tool_call(
+        "project",
+        &json!({ "action": "studio_doctor", "filename": "city.tesselstudio", "repair": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(disk_fix["healthy"], true);
+    assert!(dir.join("city.tesselstudio/studio/manifest.json").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ts3_linked_modules_mcp_link_reload_localize_and_lock_guards() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join(format!(
+        "tessel_ts3_mcp_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    // 1. Author external standalone `.tessel` asset `lamp.tessel`.
+    execute_tool_call(
+        "project",
+        &json!({ "action": "new", "workspace_kind": "tessel", "type_file": "low-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "LampBase", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "project",
+        &json!({ "action": "save", "filename": "lamp.tessel" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 2. Open fresh `.tesselstudio` and link `lamp.tessel` with overrides.
+    execute_tool_call(
+        "project",
+        &json!({
+            "action": "new",
+            "workspace_kind": "tesselstudio",
+            "type_file": "low-poly",
+            "group_name": "street",
+            "child_group_name": "road"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let linked = execute_tool_call(
+        "project",
+        &json!({
+            "action": "link_module",
+            "filename": "lamp.tessel",
+            "placement": "child_of",
+            "parent_group_path": "group-scenes/street",
+            "child_group_name": "lamp_01",
+            "position": [3.0, 0.0, 1.0],
+            "color_tint": [1.2, 0.8, 0.5],
+            "variant": "warm"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(linked["ok"], true);
+    assert_eq!(linked["linked"], true);
+    assert_eq!(linked["group_path"], "group-scenes/street/lamp_01");
+    assert_eq!(linked["variant"], "warm");
+
+    // `scene_inspect` reports linked_module metadata.
+    let inspected = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "inspect", "group_path": "group-scenes/street/lamp_01" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(
+        inspected["scene"]["groups"][0]["linked_module"]["source_path"],
+        "lamp.tessel"
+    );
+
+    // 3. Locking the linked group blocks reload with LOCKED_NODE_OR_GROUP.
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "set_group_locked",
+            "group_path": "group-scenes/street/lamp_01",
+            "locked": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let locked_err = execute_tool_call(
+        "project",
+        &json!({ "action": "reload_linked_modules", "force": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(locked_err.structured_code(), "LOCKED_NODE_OR_GROUP");
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "set_group_locked",
+            "group_path": "group-scenes/street/lamp_01",
+            "locked": false
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 4. Reload with force=true succeeds and preserves overrides.
+    let reloaded = execute_tool_call(
+        "project",
+        &json!({ "action": "reload_linked_modules", "force": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(reloaded["ok"], true);
+    assert_eq!(reloaded["reloaded_count"], 1);
+
+    // 5. Localize detaches link cleanly and preserves nodes.
+    let localized = execute_tool_call(
+        "project",
+        &json!({ "action": "localize_module", "group_path": "group-scenes/street/lamp_01" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(localized["ok"], true);
+    assert_eq!(localized["localized"], true);
+    assert_eq!(localized["previous_source_path"], "lamp.tessel");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ts4_palette_namespacing_and_studio_scenarios_mcp_including_view_renderer() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join(format!(
+        "tessel_ts4_mcp_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    execute_tool_call(
+        "project",
+        &json!({
+            "action": "new",
+            "workspace_kind": "tesselstudio",
+            "type_file": "low-poly",
+            "group_name": "north",
+            "child_group_name": "props"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "create_studio_group",
+            "main_group_name": "south",
+            "child_group_name": "props",
+            "type_file": "low-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 1. Set colliding palette slot #1 independently in MainGroup `north` (red) vs `south` (blue)!
+    let p_north = execute_tool_call(
+        "palette",
+        &json!({
+            "action": "set_color",
+            "group_path": "group-scenes/north",
+            "palette_index": 1,
+            "name": "NorthRed",
+            "rgb": [240, 20, 20]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(p_north["group_path"], "group-scenes/north");
+    let p_south = execute_tool_call(
+        "palette",
+        &json!({
+            "action": "set_color",
+            "group_path": "group-scenes/south",
+            "palette_index": 1,
+            "name": "SouthBlue",
+            "rgb": [20, 40, 245]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(p_south["group_path"], "group-scenes/south");
+    assert_eq!(
+        scene.group_palettes[&tessel_core::GroupPath::studio_group("north").unwrap()]
+            .get(tessel_core::PaletteIndex::new(1).unwrap())
+            .unwrap()
+            .color,
+        tessel_core::Rgba8::rgb(240, 20, 20)
+    );
+    assert_eq!(
+        scene.group_palettes[&tessel_core::GroupPath::studio_group("south").unwrap()]
+            .get(tessel_core::PaletteIndex::new(1).unwrap())
+            .unwrap()
+            .color,
+        tessel_core::Rgba8::rgb(20, 40, 245)
+    );
+
+    // 2. Save & apply non-destructive Studio Scenarios (`Night` and `Day`) via `scene_lighting(action="scenario")`!
+    let saved_night = execute_tool_call(
+        "scene_lighting",
+        &json!({
+            "action": "scenario",
+            "scenario_action": "save",
+            "name": "Night",
+            "preset": "night",
+            "apply": true,
+            "group_visibility": { "group-scenes/south": false },
+            "group_material_overrides": {
+                "group-scenes/north": { "color_tint": [0.5, 0.7, 1.2], "roughness_offset": -0.2 }
+            }
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(saved_night["ok"], true);
+    assert_eq!(saved_night["active_scenario"], "Night");
+
+    let listed = execute_tool_call(
+        "scene_lighting",
+        &json!({ "action": "scenario", "scenario_action": "list" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["active_scenario"], "Night");
+
+    // 3. View Renderer read-only mode allows `list` / `reset` / `apply` and blocks `save` / `delete`!
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let reset_ro = execute_tool_call(
+        "scene_lighting",
+        &json!({ "action": "scenario", "scenario_action": "reset" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(reset_ro["active_scenario"], Value::Null);
+    let apply_ro = execute_tool_call(
+        "scene_lighting",
+        &json!({ "action": "scenario", "scenario_action": "apply", "name": "Night" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(apply_ro["active_scenario"], "Night");
+    let blocked_save = execute_tool_call(
+        "scene_lighting",
+        &json!({ "action": "scenario", "scenario_action": "save", "name": "Day", "preset": "day" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(blocked_save.structured_code(), "VIEW_RENDERER_READ_ONLY");
+
+    // Exit View Renderer and delete scenario cleanly.
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let del = execute_tool_call(
+        "scene_lighting",
+        &json!({ "action": "scenario", "scenario_action": "delete", "name": "Night" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(del["deleted"], "Night");
+    assert_eq!(del["active_scenario"], Value::Null);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ts5_scoped_multi_rig_and_master_sequencer_mcp_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("tessel_ts5_mcp_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    execute_tool_call(
+        "project",
+        &json!({ "action": "new", "workspace_kind": "tesselstudio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    for (main_n, child_n, mesh_n, x) in [
+        ("hero_a", "body", "HeroAMesh", -2.0),
+        ("hero_b", "body", "HeroBMesh", 2.0),
+    ] {
+        execute_tool_call(
+            "scene_node",
+            &json!({
+                "action": "create_studio_group",
+                "main_group_name": main_n,
+                "child_group_name": child_n,
+                "type_file": "low-poly"
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "primitive",
+                "name": mesh_n,
+                "kind": "cube",
+                "size": 1.0,
+                "group_path": format!("group-scenes/{main_n}/{child_n}")
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        let rig = execute_tool_call(
+            "character_rig",
+            &json!({
+                "action": "scope_rig",
+                "rig_action": "create_biped",
+                "rig_id": format!("{main_n}_rig"),
+                "group_path": format!("group-scenes/{main_n}"),
+                "offset": [x, 0.0, 0.0]
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(rig["ok"], true);
+    }
+
+    // List scoped rigs and wire Master Sequencer tracks for both heroes.
+    let listed = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "scope_rig", "rig_action": "list" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(listed["count"], 2);
+
+    execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "sequencer",
+            "sequencer_action": "set_track",
+            "id": "track_a",
+            "target_kind": "scoped_rig",
+            "rig_id": "hero_a_rig",
+            "clip_index": 1
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "sequencer",
+            "sequencer_action": "set_track",
+            "id": "track_b",
+            "target_kind": "scoped_rig",
+            "rig_id": "hero_b_rig",
+            "clip_index": 0,
+            "start_offset_secs": 0.2,
+            "time_scale": 1.5
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    let eval = execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "sequencer",
+            "sequencer_action": "evaluate",
+            "time_secs": 0.6,
+            "duration_secs": 3.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(eval["track_count"], 2);
+    assert!((scene.scoped_rigs["hero_a_rig"].rig.playback_time - 0.6).abs() < 1e-4);
+    assert!((scene.scoped_rigs["hero_b_rig"].rig.playback_time - 0.6).abs() < 1e-4);
+
+    // View Renderer allows read-only list/inspect and blocks mutations.
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(
+        execute_tool_call(
+            "scene_anim",
+            &json!({ "action": "sequencer", "sequencer_action": "inspect" }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap()["track_count"],
+        2
+    );
+    let err = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "scope_rig", "rig_action": "remove", "rig_id": "hero_a_rig" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(err.structured_code(), "VIEW_RENDERER_READ_ONLY");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ts6_group_load_state_streaming_mcp_and_causal_graph_roundtrip() {
+    let dir = std::env::temp_dir().join("tessel_ts6_streaming_mcp");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    execute_tool_call(
+        "project",
+        &json!({ "action": "new", "workspace_kind": "tesselstudio", "name": "stream_city" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "create_studio_group",
+            "main_group_name": "district_a",
+            "child_group_name": "towers",
+            "type_file": "low-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let created = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "primitive",
+            "name": "Skyscraper",
+            "kind": "cube",
+            "size": 2.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let tower_id = created["node_id"].as_u64().unwrap();
+
+    // Save studio bundle before eviction so streaming reload can hydrate back from disk.
+    execute_tool_call(
+        "project",
+        &json!({ "action": "save", "filename": "stream_city.tesselstudio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // Transition district_a -> proxy_bbox with RAM eviction.
+    let proxy_res = execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "set_group_load_state",
+            "group_path": "group-scenes/district_a",
+            "load_state": "proxy_bbox",
+            "evict_payloads": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(proxy_res["load_state"], "proxy_bbox");
+    assert_eq!(proxy_res["effective_load_state"], "proxy_bbox");
+    assert_eq!(proxy_res["evicted_payloads"], 1);
+    assert!(!scene.lowpoly_meshes.contains_key(&NodeId(tower_id)));
+
+    // scene_inspect exposes load_state + effective_load_state on both MainGroup and ChildGroup.
+    let inspect = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "inspect", "include_groups": true, "include_palette": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let groups = inspect["scene"]["groups"].as_array().unwrap();
+    let child_meta = groups
+        .iter()
+        .find(|g| g["group_path"] == "group-scenes/district_a/towers")
+        .unwrap();
+    assert_eq!(child_meta["effective_load_state"], "proxy_bbox");
+    assert_eq!(child_meta["has_evicted_payloads"], true);
+
+    // Causal trace & impact stay 100% intact for evicted proxy/unloaded groups!
+    let trace = execute_tool_call(
+        "scene_spatial",
+        &json!({
+            "action": "causal_trace",
+            "entity": "main_group:group-scenes/district_a",
+            "direction": "out",
+            "max_hops": 3
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(trace["mode"], "trace");
+    let traced_nodes = trace["nodes"].as_array().unwrap();
+    assert!(
+        traced_nodes
+            .iter()
+            .any(|n| n["entity"] == format!("node:{tower_id}")),
+        "causal_trace must keep node:{tower_id} reachable when group is proxy_bbox/evicted"
+    );
+    let impact = execute_tool_call(
+        "scene_spatial",
+        &json!({
+            "action": "causal_impact",
+            "entity": "main_group:group-scenes/district_a"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let dirty_nodes = impact["dirty_nodes"].as_array().unwrap();
+    assert!(
+        dirty_nodes.iter().any(|v| v.as_u64() == Some(tower_id)),
+        "causal_impact must still report evicted member node {tower_id}"
+    );
+
+    // Stream back to loaded from disk bundle!
+    let reload_res = execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "set_group_load_state",
+            "group_path": "group-scenes/district_a",
+            "load_state": "loaded",
+            "bundle_path": "stream_city.tesselstudio"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(reload_res["load_state"], "loaded");
+    assert_eq!(reload_res["streamed_payloads"], 1);
+    assert!(scene.lowpoly_meshes.contains_key(&NodeId(tower_id)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ts7_view_renderer_solo_group_section_plane_and_render_queue_mcp_roundtrip() {
+    let dir = std::env::temp_dir().join("tessel_ts7_review_suite");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    execute_tool_call(
+        "project",
+        &json!({ "action": "new", "workspace_kind": "tesselstudio", "name": "review_studio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    for (mname, cname, x_off) in [("tower_a", "core", -2.0), ("tower_b", "annex", 2.0)] {
+        execute_tool_call(
+            "scene_node",
+            &json!({
+                "action": "create_studio_group",
+                "main_group_name": mname,
+                "child_group_name": cname,
+                "type_file": "low-poly"
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        let created = execute_tool_call(
+            "mesh_create",
+            &json!({
+                "action": "primitive",
+                "name": format!("{mname}_cube"),
+                "kind": "cube",
+                "size": 1.5
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        let nid = created["node_id"].as_u64().unwrap();
+        execute_tool_call(
+            "scene_node",
+            &json!({
+                "action": "set_node_transform",
+                "node_id": nid,
+                "position": [x_off, 0.0, 0.0]
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+    }
+
+    // Save 2 camera bookmarks and 2 Studio Scenarios.
+    execute_tool_call(
+        "scene_lighting",
+        &json!({
+            "action": "set_lookdev",
+            "bookmark_name": "HeroFront",
+            "target": [0.0, 0.8, 0.0],
+            "yaw": 0.0,
+            "pitch": 0.2,
+            "distance": 6.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "scene_lighting",
+        &json!({
+            "action": "set_lookdev",
+            "bookmark_name": "TopPlan",
+            "target": [0.0, 0.8, 0.0],
+            "yaw": 0.5,
+            "pitch": 1.1,
+            "distance": 8.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    for (sc_name, preset) in [("Day", "day"), ("Night", "night")] {
+        execute_tool_call(
+            "scene_lighting",
+            &json!({
+                "action": "scenario",
+                "scenario_action": "save",
+                "name": sc_name,
+                "preset": preset
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+    }
+
+    // Engage strict read-only View Renderer mode.
+    execute_tool_call(
+        "viewport",
+        &json!({
+            "action": "set_view_renderer",
+            "active": true,
+            "helper": "spawn_character_helper"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 1. solo_group works inside ViewRendererReadOnly and leaves node.visible untouched.
+    let solo_res = execute_tool_call(
+        "viewport",
+        &json!({ "action": "solo_group", "group_path": "group-scenes/tower_a" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(solo_res["solo_group"], "group-scenes/tower_a");
+    assert!(scene.nodes.values().all(|n| n.visible));
+
+    // 2. set_section_plane works inside ViewRendererReadOnly and reports normalized plane equation.
+    let plane_res = execute_tool_call(
+        "viewport",
+        &json!({
+            "action": "set_section_plane",
+            "enabled": true,
+            "axis": "-y",
+            "offset": 1.25
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(plane_res["section_plane"]["enabled"], true);
+    assert_eq!(plane_res["plane_equation"], json!([0.0, -1.0, 0.0, 1.25]));
+
+    // scene_inspect exposes solo_group and section_plane cleanly.
+    let inspect = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "inspect", "include_palette": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(inspect["scene"]["solo_group"], "group-scenes/tower_a");
+    assert_eq!(inspect["scene"]["section_plane"]["enabled"], true);
+
+    // Clear solo before running queue so queue bookmarks render full scene cleanly.
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "solo_group", "group_path": null }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 3. render_queue dry_run matrix works inside ViewRendererReadOnly (2 bookmarks x 2 scenarios + 2 MainGroups x 2 scenarios x 2 angles = 12 jobs)!
+    let queue_dry = execute_tool_call(
+        "viewport",
+        &json!({
+            "action": "render_queue",
+            "prefix": "review/pass1",
+            "bookmark_names": ["HeroFront", "TopPlan"],
+            "scenarios": ["*"],
+            "turntable_groups": ["*"],
+            "turntable_angles": 2,
+            "width": 64,
+            "height": 64,
+            "dry_run": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(queue_dry["ok"], true);
+    assert_eq!(queue_dry["dry_run"], true);
+    assert_eq!(queue_dry["total_jobs"], 12);
+    let jobs = queue_dry["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 12);
+    assert!(jobs
+        .iter()
+        .any(|j| j["kind"] == "bookmark" && j["scenario"] == "Day"));
+    assert!(jobs
+        .iter()
+        .any(|j| j["kind"] == "group_turntable" && j["solo_group"] == "group-scenes/tower_b"));
+
+    // Confirm live scene solo_group and active_scenario were not mutated by queue planning.
+    assert!(scene.solo_group.is_none());
+    assert!(scene.studio_scenarios.active_scenario.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn er1_issue11_cyclic_parent_required_kind_spatial_bounds_exclude_and_curve_tube_min() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join("tessel_er1_issue11_test");
+    let _ = std::fs::create_dir_all(&dir);
+
+    // 1. mesh_create_primitive missing 'kind' is rejected both directly and inside batch (no silent cube fallback).
+    let missing_kind_direct = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "NoKind", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(missing_kind_direct.structured_code(), "INVALID_ARGUMENTS");
+    assert!(missing_kind_direct.to_string().contains("kind"));
+
+    let missing_kind_batch = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "batch",
+            "calls": [
+                { "name": "mesh_create_primitive", "arguments": { "name": "BatchNoKind", "size": 1.0 } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(missing_kind_batch.structured_code(), "INVALID_ARGUMENTS");
+    assert!(scene.nodes.is_empty());
+
+    // 2. Cyclic parenting produces a clear HIERARCHY_CYCLE error (never "out of bounds").
+    let grp = execute_tool_call(
+        "scene_create_group",
+        &json!({ "name": "Car_Group" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let grp_id = grp["node_id"].as_u64().unwrap();
+
+    let wheel_a = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Car_Wheel_FL", "kind": "cylinder", "size": 0.6 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let wheel_b = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Car_Wheel_FR", "kind": "cylinder", "size": 0.6 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let spare = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Car_Spare_Exclude", "kind": "cube", "size": 0.4 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+
+    // Explicit self-parenting fails with HIERARCHY_CYCLE.
+    let self_cycle = execute_tool_call(
+        "scene_set_parent",
+        &json!({ "node_id": grp_id, "parent_node_id": grp_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(self_cycle.structured_code(), "HIERARCHY_CYCLE");
+    assert!(self_cycle.to_string().contains("cycle"));
+    assert!(!self_cycle.to_string().contains("out of bounds"));
+
+    // 3. scene_set_parent glob auto-skips parent ('Car_Group'), honors exclude_pattern, and reports matched nodes.
+    let parented = execute_tool_call(
+        "scene_set_parent",
+        &json!({
+            "node_name": "Car_*",
+            "exclude_pattern": "*_Exclude",
+            "parent_node_name": "Car_Group"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(parented["ok"], true);
+    assert_eq!(parented["matched_count"], 2);
+    assert_eq!(parented["matched_node_ids"], json!([wheel_a, wheel_b]));
+    assert_eq!(
+        parented["matched_names"],
+        json!(["Car_Wheel_FL", "Car_Wheel_FR"])
+    );
+    assert_eq!(parented["skipped_parent_node_ids"], json!([grp_id]));
+    assert_eq!(parented["excluded_node_ids"], json!([spare]));
+    assert_eq!(
+        scene.nodes.get(&tessel_core::NodeId(spare)).unwrap().parent,
+        None
+    );
+
+    // Descendant cycle (parenting Car_Group under Car_Wheel_FL) fails with HIERARCHY_CYCLE.
+    let desc_cycle = execute_tool_call(
+        "scene_set_parent",
+        &json!({ "node_id": grp_id, "parent_node_id": wheel_a }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(desc_cycle.structured_code(), "HIERARCHY_CYCLE");
+    assert!(desc_cycle.to_string().contains("descendant"));
+    assert!(!desc_cycle.to_string().contains("out of bounds"));
+
+    // 4. mesh_join honors exclude_pattern and returns matched source IDs, names, and count.
+    let joined = execute_tool_call(
+        "mesh_join",
+        &json!({
+            "target_node_id": wheel_a,
+            "source_node_name": "Car_*",
+            "exclude_pattern": "*_Exclude"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(joined["ok"], true);
+    assert_eq!(joined["matched_count"], 1);
+    assert_eq!(joined["matched_node_ids"], json!([wheel_b]));
+    assert_eq!(joined["matched_names"], json!(["Car_Wheel_FR"]));
+    assert_eq!(joined["excluded_node_ids"], json!([spare]));
+    assert!(scene.nodes.contains_key(&tessel_core::NodeId(spare)));
+
+    // 5. Spatial filter misses on set_face_material and displace_noise include actual local & world ranges.
+    let shifted_id = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "ShiftedBox", "kind": "cube", "size": 1.0, "position": [0.0, 5.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+
+    let mat_miss = execute_tool_call(
+        "mesh_set_face_material",
+        &json!({
+            "node_id": shifted_id,
+            "palette_index": 3,
+            "y_range": [5.0, 6.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(mat_miss.structured_code(), "INVALID_ARGUMENTS");
+    let mat_json = mat_miss.to_structured_json();
+    assert_eq!(mat_json["actual_local_y_range"], json!([0.0, 1.0]));
+    assert_eq!(mat_json["actual_world_y_range"], json!([5.0, 6.0]));
+    assert!(mat_miss.to_string().contains("actual_local_y_range"));
+    assert!(mat_miss.to_string().contains("actual_world_y_range"));
+
+    let disp_miss = execute_tool_call(
+        "mesh_displace_noise",
+        &json!({
+            "node_id": shifted_id,
+            "strength": 0.1,
+            "y_range": [5.0, 6.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(disp_miss.structured_code(), "INVALID_ARGUMENTS");
+    let disp_json = disp_miss.to_structured_json();
+    assert_eq!(disp_json["actual_local_y_range"], json!([0.0, 1.0]));
+    assert_eq!(disp_json["actual_world_y_range"], json!([5.0, 6.0]));
+
+    // 6. mesh_create_curve_tube accepts 0.0005 m across radius, radii, and radius_start/radius_end.
+    let fine_uniform = execute_tool_call(
+        "mesh_create_curve_tube",
+        &json!({
+            "name": "FineWire",
+            "points": [[0.0, 0.0, 0.0], [0.0, 0.05, 0.0]],
+            "radius": 0.0005
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(fine_uniform["ok"], true);
+
+    let fine_taper = execute_tool_call(
+        "mesh_create_curve_tube",
+        &json!({
+            "name": "FineNeedle",
+            "points": [[0.0, 0.0, 0.0], [0.0, 0.02, 0.0], [0.0, 0.05, 0.0]],
+            "radii": [0.002, 0.001, 0.0005]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(fine_taper["ok"], true);
+
+    let fine_start_end = execute_tool_call(
+        "mesh_create_curve_tube",
+        &json!({
+            "name": "FineFilament",
+            "points": [[0.0, 0.0, 0.0], [0.0, 0.05, 0.0]],
+            "radius_start": 0.0005,
+            "radius_end": 0.0015
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(fine_start_end["ok"], true);
+
+    let too_small = execute_tool_call(
+        "mesh_create_curve_tube",
+        &json!({
+            "points": [[0.0, 0.0, 0.0], [0.0, 0.05, 0.0]],
+            "radius": 0.0001
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(too_small.structured_code(), "INVALID_ARGUMENTS");
+
+    let desc =
+        crate::tools::schema_registry::describe_action("mesh_create", "curve_tube", None).unwrap();
+    let props = &desc["parameters"]["properties"];
+    assert_eq!(props["radius"]["minimum"], json!(0.0005));
+    assert_eq!(props["radii"]["items"]["minimum"], json!(0.0005));
+    assert_eq!(props["radius_start"]["minimum"], json!(0.0005));
+    assert_eq!(props["radius_end"]["minimum"], json!(0.0005));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn er2_issue11_coplanar_zfighting_schema_clarity_compact_describe_and_grouped_batch() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join("tessel_er2_issue11_test");
+    let _ = std::fs::create_dir_all(&dir);
+
+    // 1. Grouped calls `{ "tool", "action", "arguments" }` in `tessel_change(action="batch")` with `$N.field` chaining.
+    //    Also test ZERO false-positive `z_fighting` on:
+    //    - Sphere sitting flush on a cube at y=0
+    //    - Two cubes stacked flush face-to-face (opposite normals +Y vs -Y)
+    //    - Two crossed non-coplanar intersecting beams (overlapping AABBs, orthogonal faces)
+    let non_coplanar_batch = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "batch",
+            "include_overlapping_bounds": true,
+            "calls": [
+                {
+                    "tool": "mesh_create",
+                    "action": "primitive",
+                    "arguments": { "name": "FloorBlock", "kind": "cube", "size": [4.0, 1.0, 4.0], "position": [0.0, 0.0, 0.0] }
+                },
+                {
+                    "tool": "mesh_create",
+                    "action": "primitive",
+                    "arguments": { "name": "StackedBlock", "kind": "cube", "size": [1.0, 1.0, 1.0], "position": [0.0, 1.0, 0.0] }
+                },
+                {
+                    "tool": "mesh_create",
+                    "action": "primitive",
+                    "arguments": { "name": "SphereOnFloor", "kind": "sphere", "size": 1.0, "position": [1.2, 1.0, 0.0] }
+                },
+                {
+                    "tool": "mesh_create",
+                    "action": "primitive",
+                    "arguments": { "name": "BeamX", "kind": "cube", "size": [3.0, 0.3, 0.3], "position": [0.0, 3.0, 0.0] }
+                },
+                {
+                    "tool": "mesh_create",
+                    "action": "primitive",
+                    "arguments": { "name": "BeamZ", "kind": "cube", "size": [0.3, 0.5, 3.0], "position": [0.0, 2.9, 0.0] }
+                },
+                {
+                    "tool": "scene_node",
+                    "action": "rename_node",
+                    "arguments": { "node_id": "$0.node_id", "name": "FloorBase" }
+                }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(non_coplanar_batch["ok"], true);
+    assert_eq!(non_coplanar_batch["count"], 6);
+
+    // Zero false-positive z_fighting warnings on non-coplanar overlaps / flush stacked opposite faces!
+    let warn_codes: Vec<&str> = non_coplanar_batch["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["code"].as_str())
+        .collect();
+    assert!(
+        !warn_codes.contains(&"z_fighting"),
+        "non-coplanar overlaps must NOT emit z_fighting warnings, got {warn_codes:?}"
+    );
+    // Intersecting beams appear in optional `overlapping_bounds` info list instead.
+    let overlaps = non_coplanar_batch["overlapping_bounds"].as_array().unwrap();
+    assert!(
+        overlaps.iter().any(|o| {
+            o["code"] == "overlapping_bounds"
+                && o["severity"] == "info"
+                && o["names"]
+                    .as_array()
+                    .is_some_and(|ns| ns.contains(&json!("BeamX")) && ns.contains(&json!("BeamZ")))
+        }),
+        "expected BeamX/BeamZ in overlapping_bounds info, got {overlaps:?}"
+    );
+
+    // By default (without include_overlapping_bounds), overlapping_bounds is omitted to reduce noise.
+    let default_batch = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "batch",
+            "calls": [
+                {
+                    "tool": "mesh_create",
+                    "action": "primitive",
+                    "arguments": { "name": "CoplanarPlate", "kind": "plane", "size": 1.0, "position": [0.0, 1.0, 0.0] }
+                }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert!(default_batch.get("overlapping_bounds").is_none());
+    // CoplanarPlate (+Y normal at y=1.0) vs FloorBase top face (+Y normal at y=1.0) MUST trigger true z_fighting!
+    let coplanar_warns = default_batch["warnings"].as_array().unwrap();
+    assert!(
+        coplanar_warns.iter().any(|w| {
+            w["code"] == "z_fighting"
+                && w["coplanar_face_pairs"].as_u64().unwrap_or(0) >= 1
+                && w["names"].as_array().is_some_and(|ns| {
+                    ns.contains(&json!("FloorBase")) && ns.contains(&json!("CoplanarPlate"))
+                })
+        }),
+        "expected true coplanar z_fighting warning between FloorBase and CoplanarPlate, got {coplanar_warns:?}"
+    );
+
+    // 2. `describe(compact: true)` across single action, batch actions, and group summary.
+    let full_desc = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "describe", "target_action": "primitive" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let compact_desc = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "describe", "target_action": "primitive", "compact": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(compact_desc["ok"], true);
+    assert_eq!(compact_desc["compact"], true);
+    assert!(compact_desc["signature"]
+        .as_str()
+        .unwrap()
+        .contains("mesh_create(action=\"primitive\")"));
+    assert!(compact_desc["params"].is_object());
+    assert!(compact_desc.get("parameters").is_none());
+    assert!(
+        compact_desc.to_string().len() < full_desc.to_string().len(),
+        "compact describe should be smaller than full describe"
+    );
+
+    let compact_batch_desc = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "describe", "actions": ["primitive", "curve_tube"], "compact": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(compact_batch_desc["compact"], true);
+    assert_eq!(compact_batch_desc["schemas"]["primitive"]["compact"], true);
+
+    let compact_group_desc = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "describe", "compact": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(compact_group_desc["compact"], true);
+    assert!(compact_group_desc["actions"][0]["signature"].is_string());
+
+    // 3. Schema clarity checks: canonical axes (torus/capsule/cone), Euler XYZ vs YXZ, local vs world space, mesh_bend sign.
+    let prim_desc_str = full_desc.to_string();
+    assert!(prim_desc_str.contains("torus"));
+    assert!(prim_desc_str.contains("capsule"));
+    assert!(prim_desc_str.contains("cone"));
+    assert!(prim_desc_str.contains("XYZ") && prim_desc_str.contains("YXZ"));
+
+    let bend_desc = execute_tool_call(
+        "mesh_edit",
+        &json!({ "action": "describe", "target_action": "bend" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()
+    .to_string();
+    assert!(bend_desc.contains("+curve_axis") && bend_desc.contains("-curve_axis"));
+
+    let xform_desc = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "describe", "target_action": "set_node_transform" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()
+    .to_string();
+    assert!(xform_desc.contains("XYZ") && xform_desc.contains("YXZ"));
+    assert!(xform_desc.contains("local") && xform_desc.contains("world"));
+
+    // 4. `tessel_change(action="apply")` also supports `{ "tool", "action", "arguments" }` targets.
+    let tc_apply = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "apply",
+            "targets": [
+                {
+                    "tool": "mesh_create",
+                    "action": "primitive",
+                    "arguments": { "name": "ApplyGroupedBox", "kind": "cube", "size": 0.5, "position": [10.0, 0.0, 0.0] }
+                }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(tc_apply["ok"], true);
+    assert_eq!(tc_apply["succeeded"], 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

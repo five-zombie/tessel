@@ -5,6 +5,7 @@ mod palette;
 mod scatter_ref;
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde_json::Value;
 use tessel_core::{GroupPath, HistoryStack, SceneState};
@@ -23,6 +24,9 @@ pub(super) struct SceneTranslateCtx<'a> {
     pub tool_modes: &'a [ToolMode],
     pub active_workspace: Option<&'a tessel_io::WorkspaceEntry>,
     pub target_group: Option<&'a GroupPath>,
+    pub walkthrough_sessions:
+        Option<&'a Mutex<crate::walkthrough_session::WalkthroughSessionStore>>,
+    pub session_mode: crate::mcp::McpSessionMode,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -35,6 +39,8 @@ pub(super) fn execute(
     tool_modes: &[ToolMode],
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
     target_group: Option<&GroupPath>,
+    walkthrough_sessions: Option<&Mutex<crate::walkthrough_session::WalkthroughSessionStore>>,
+    session_mode: crate::mcp::McpSessionMode,
     viewport_render: Option<&mut crate::translator::ViewportRenderFn<'_>>,
 ) -> Result<Value, AiError> {
     let mut ctx = SceneTranslateCtx {
@@ -44,6 +50,8 @@ pub(super) fn execute(
         tool_modes,
         active_workspace,
         target_group,
+        walkthrough_sessions,
+        session_mode,
     };
     match name {
         "palette_set_color"
@@ -67,6 +75,9 @@ pub(super) fn execute(
         | "scene_duplicate_node"
         | "scene_instance_node"
         | "scene_set_node_visibility"
+        | "scene_set_node_locked"
+        | "scene_set_group_locked"
+        | "scene_set_group_load_state"
         | "scene_diff"
         | "camera_list_bookmarks"
         | "history_undo"
@@ -85,9 +96,12 @@ pub(super) fn execute(
         | "viewport_set_grid"
         | "viewport_set_shading_mode"
         | "viewport_set_view_renderer"
+        | "viewport_solo_group"
+        | "viewport_set_section_plane"
         | "scene_set_lookdev"
         | "scene_set_post_process"
-        | "scene_set_sumie_settings" => lighting_env::execute(name, args, &mut ctx),
+        | "scene_set_sumie_settings"
+        | "scene_scenario" => lighting_env::execute(name, args, &mut ctx),
         "scene_scatter" | "scene_add_reference_plane" => scatter_ref::execute(name, args, &mut ctx),
         other => Err(AiError::UnknownTool(other.to_string())),
     }

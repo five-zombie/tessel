@@ -289,7 +289,9 @@ pub fn select_active_scene_lights(
         if !raw_light.enabled || !raw_light.intensity.is_finite() || raw_light.intensity <= 1e-5 {
             continue;
         }
-        if !is_light_node_effectively_visible(scene, node_id) {
+        if !is_light_node_effectively_visible(scene, node_id)
+            || !scene.is_node_payload_loaded(node_id)
+        {
             continue;
         }
         let Ok(light) = raw_light.validated() else {

@@ -558,7 +558,8 @@ pub(super) fn execute(
         "mesh_join" => {
             let target_node_id =
                 resolve_single_node_id(args, "target_node_id", "target_node_name", scene, false)?;
-            let mut source_node_ids = Vec::new();
+            let exclude_pattern = parse_opt_str(args, "exclude_pattern")?;
+            let mut raw_source_node_ids = Vec::new();
             if let Some(src_val) = args.get("source_node_ids") {
                 if !src_val.is_null() {
                     let src_arr = src_val.as_array().ok_or_else(|| {
@@ -569,8 +570,8 @@ pub(super) fn execute(
                             AiError::InvalidArguments("'source_node_ids' must be integers".into())
                         })?;
                         let nid = NodeId(id);
-                        if nid != target_node_id && !source_node_ids.contains(&nid) {
-                            source_node_ids.push(nid);
+                        if nid != target_node_id && !raw_source_node_ids.contains(&nid) {
+                            raw_source_node_ids.push(nid);
                         }
                     }
                 }
@@ -580,17 +581,32 @@ pub(super) fn execute(
                 for nid in matched {
                     if nid != target_node_id
                         && scene.lowpoly_meshes.contains_key(&nid)
-                        && !source_node_ids.contains(&nid)
+                        && !raw_source_node_ids.contains(&nid)
                     {
-                        source_node_ids.push(nid);
+                        raw_source_node_ids.push(nid);
                     }
                 }
             }
+            let (source_node_ids, excluded_ids) =
+                filter_excluded_node_ids(scene, raw_source_node_ids, exclude_pattern)?;
             if source_node_ids.is_empty() {
-                return Err(AiError::InvalidArguments(
-                    "missing 'source_node_ids' or matching 'source_node_name'".into(),
-                ));
+                return Err(AiError::InvalidArguments(if exclude_pattern.is_some() {
+                    "no source Poly mesh nodes remained after applying 'exclude_pattern'".into()
+                } else {
+                    "missing 'source_node_ids' or matching 'source_node_name'".into()
+                }));
             }
+            let matched_ids: Vec<u64> = source_node_ids.iter().map(|id| id.0).collect();
+            let matched_names: Vec<String> = source_node_ids
+                .iter()
+                .map(|id| {
+                    scene
+                        .nodes
+                        .get(id)
+                        .map(|n| n.name.clone())
+                        .unwrap_or_default()
+                })
+                .collect();
             let joined_count = source_node_ids.len();
             history.execute(
                 scene,
@@ -603,13 +619,21 @@ pub(super) fn execute(
                 .lowpoly_meshes
                 .get(&target_node_id)
                 .map_or((0, 0), |m| (m.vertices.len(), m.faces.len()));
-            Ok(json!({
+            let mut out = json!({
                 "ok": true,
                 "target_node_id": target_node_id.0,
                 "joined_sources": joined_count,
+                "matched_count": joined_count,
+                "matched_node_ids": matched_ids,
+                "matched_names": matched_names,
                 "vertices": verts,
                 "faces": faces
-            }))
+            });
+            if !excluded_ids.is_empty() {
+                out["excluded_node_ids"] =
+                    json!(excluded_ids.iter().map(|id| id.0).collect::<Vec<_>>());
+            }
+            Ok(out)
         }
         "mesh_mirror" => {
             let node_id = args
@@ -1004,6 +1028,289 @@ pub(super) fn execute(
                 "vertices": verts,
                 "faces": faces
             }))
+        }
+        "mesh_convert_poly_tier" => {
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .map(NodeId)
+                .or_else(|| scene.active_lowpoly_node())
+                .ok_or_else(|| AiError::InvalidArguments("no poly mesh node found".into()))?;
+            let orig_mesh = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .ok_or_else(|| {
+                    AiError::InvalidArguments(format!(
+                        "poly mesh not found for node_id {}",
+                        node_id.0
+                    ))
+                })?
+                .clone();
+
+            let raw_target_tf = args
+                .get("target_type_file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AiError::InvalidArguments(
+                        "missing required 'target_type_file' (low-poly|low-mid-poly|mid-poly|mid-high-poly)"
+                            .into(),
+                    )
+                })?;
+            let target_tf = tessel_core::GroupTypeFile::parse(raw_target_tf)?;
+            if !target_tf.is_poly() {
+                return Err(AiError::InvalidArguments(format!(
+                    "'target_type_file' must be a polygonal tier (low-poly|low-mid-poly|mid-poly|mid-high-poly), got '{}'",
+                    target_tf.as_str()
+                )));
+            }
+            let target_cap = target_tf.max_triangles_per_mesh();
+            let auto_decimate = parse_opt_bool_default(args, "auto_decimate", false)?;
+            let decimate_ratio = match args.get("decimate_ratio").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => {
+                    let r = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'decimate_ratio' must be a number".into())
+                    })? as f32;
+                    if !r.is_finite() || !(0.05..=0.99).contains(&r) {
+                        return Err(AiError::InvalidArguments(
+                            "'decimate_ratio' must be finite in 0.05..=0.99".into(),
+                        ));
+                    }
+                    Some(r)
+                }
+            };
+            let update_shading = parse_opt_bool_default(args, "update_shading", false)?;
+            let explicit_dest_gp: Option<tessel_core::GroupPath> =
+                match args.get("target_group_path").filter(|v| !v.is_null()) {
+                    None => None,
+                    Some(Value::String(raw)) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return Err(AiError::InvalidArguments(
+                                "'target_group_path' must be a non-empty GroupPath string".into(),
+                            ));
+                        }
+                        let gp = tessel_core::GroupPath::new(trimmed)?;
+                        if !scene.render_refs.contains_key(&gp) {
+                            return Err(AiError::Core(tessel_core::CoreError::RenderRefNotFound(
+                                gp.to_string(),
+                            )));
+                        }
+                        if scene.is_group_effectively_locked(&gp) {
+                            return Err(AiError::Core(tessel_core::CoreError::LockedNodeOrGroup(
+                                format!("target studio group '{}' is locked", gp.as_str()),
+                            )));
+                        }
+                        Some(gp)
+                    }
+                    Some(_) => {
+                        return Err(AiError::InvalidArguments(
+                            "'target_group_path' must be a string".into(),
+                        ));
+                    }
+                };
+
+            let from_tf = scene.resolve_node_type_file(node_id);
+            let source_gp = scene.group_path_for_node(node_id).cloned();
+            let tris_before = orig_mesh.triangle_count();
+            let mut next_mesh = (*orig_mesh).clone();
+            let mut decimated = false;
+
+            if let Some(ratio) = decimate_ratio {
+                next_mesh = tessel_core::decimate_mesh_for_lod(&next_mesh, ratio)?;
+                decimated = true;
+            }
+            if next_mesh.triangle_count() > target_cap {
+                if !auto_decimate {
+                    return Err(AiError::Core(
+                        tessel_core::CoreError::PolycountGuardExceeded {
+                            operation: format!(
+                                "mesh_convert_poly_tier({} -> {})",
+                                from_tf.as_str(),
+                                target_tf.as_str()
+                            ),
+                            estimated: next_mesh.triangle_count() as u64,
+                            limit: target_cap as u64,
+                            reason: format!(
+                                "mesh triangle count exceeds '{}' ceiling ({target_cap}); pass auto_decimate=true to decimate",
+                                target_tf.as_str()
+                            ),
+                        },
+                    ));
+                }
+                for _ in 0..3 {
+                    let cur = next_mesh.triangle_count();
+                    if cur <= target_cap {
+                        break;
+                    }
+                    let desired_ratio = ((target_cap as f32 / cur as f32) * 0.90).clamp(0.10, 0.95);
+                    let reduced = tessel_core::decimate_mesh_for_lod(&next_mesh, desired_ratio)?;
+                    let reduced_tris = reduced.triangle_count();
+                    decimated = true;
+                    next_mesh = reduced;
+                    if reduced_tris >= cur {
+                        break;
+                    }
+                }
+                if next_mesh.triangle_count() > target_cap {
+                    return Err(AiError::Core(
+                        tessel_core::CoreError::PolycountGuardExceeded {
+                            operation: format!(
+                                "mesh_convert_poly_tier({} -> {})",
+                                from_tf.as_str(),
+                                target_tf.as_str()
+                            ),
+                            estimated: next_mesh.triangle_count() as u64,
+                            limit: target_cap as u64,
+                            reason: format!(
+                                "mesh still exceeds '{}' ceiling ({target_cap}) after manifold-safe decimation",
+                                target_tf.as_str()
+                            ),
+                        },
+                    ));
+                }
+            }
+
+            let mut mesh_changed = decimated;
+            if update_shading {
+                if let Some(profile) = target_tf.poly_tier_profile() {
+                    next_mesh.smooth_shading = profile.default_smooth_shading;
+                    next_mesh.auto_smooth_angle_deg = if profile.default_smooth_shading
+                        && profile.default_auto_smooth_angle_deg > 0.0
+                    {
+                        Some(profile.default_auto_smooth_angle_deg)
+                    } else {
+                        None
+                    };
+                    mesh_changed = true;
+                }
+            }
+
+            let topo = tessel_core::validate_mesh_topology(&next_mesh);
+            let tris_after = next_mesh.triangle_count();
+            let mut tx_cmds: Vec<Command> = Vec::new();
+            if mesh_changed {
+                tx_cmds.push(Command::ReplaceLowPolyMesh {
+                    node_id,
+                    mesh: Box::new(next_mesh),
+                });
+            }
+
+            let final_group_path: Option<tessel_core::GroupPath> = if let Some(dest_gp) =
+                explicit_dest_gp
+            {
+                if !scene.is_studio_workspace() {
+                    if dest_gp != tessel_core::GroupPath::single_asset_root() {
+                        return Err(AiError::InvalidArguments(
+                                "'target_group_path' on standalone .tessel must be 'group-scene' or omitted"
+                                    .into(),
+                            ));
+                    }
+                    tx_cmds.push(Command::SetGroupTypeFile {
+                        group_path: dest_gp.clone(),
+                        type_file: target_tf,
+                    });
+                    Some(dest_gp)
+                } else if dest_gp.is_studio_direct_child_group() {
+                    let dest_entry = scene.render_refs.get(&dest_gp).ok_or_else(|| {
+                        AiError::Core(tessel_core::CoreError::RenderRefNotFound(
+                            dest_gp.to_string(),
+                        ))
+                    })?;
+                    if dest_entry.type_file != target_tf {
+                        return Err(AiError::Core(tessel_core::CoreError::GroupTypeMismatch {
+                            group_path: dest_gp.to_string(),
+                            expected: dest_entry.type_file.to_string(),
+                            kind: tessel_core::NodeKind::PolyMesh,
+                        }));
+                    }
+                    let dest_root_id = dest_entry.root_node_id.ok_or_else(|| {
+                        AiError::Core(tessel_core::CoreError::StudioHierarchyViolation(format!(
+                            "destination Child Group '{}' has no root node",
+                            dest_gp.as_str()
+                        )))
+                    })?;
+                    if source_gp.as_ref() != Some(&dest_gp) {
+                        tx_cmds.push(Command::SetNodeParent {
+                            node_id,
+                            parent: Some(dest_root_id),
+                        });
+                    }
+                    Some(dest_gp)
+                } else if dest_gp.is_studio_main_group() {
+                    let node_label = scene
+                        .nodes
+                        .get(&node_id)
+                        .map(|n| n.name.as_str())
+                        .unwrap_or("migrated");
+                    let child_gp = tessel_core::next_unique_studio_group_path(
+                        scene,
+                        Some(&dest_gp),
+                        &format!("{node_label}_{}", target_tf.as_str().replace('-', "_")),
+                    )?;
+                    let predicted_child_root = NodeId(scene.next_node_id());
+                    tx_cmds.push(Command::CreateStudioGroup {
+                        group_path: child_gp.clone(),
+                        name: child_gp.leaf().to_string(),
+                        type_file: target_tf,
+                        transform: tessel_core::Transform::default(),
+                    });
+                    tx_cmds.push(Command::SetNodeParent {
+                        node_id,
+                        parent: Some(predicted_child_root),
+                    });
+                    Some(child_gp)
+                } else {
+                    return Err(AiError::Core(
+                            tessel_core::CoreError::StudioHierarchyViolation(format!(
+                                "target_group_path '{}' must be a registered Child Group ('group-scenes/<main>/<child>') or Main Group ('group-scenes/<main>')",
+                                dest_gp.as_str()
+                            )),
+                        ));
+                }
+            } else if let Some(owning_gp) = source_gp.or_else(|| {
+                scene
+                    .render_refs
+                    .contains_key(&tessel_core::GroupPath::single_asset_root())
+                    .then_some(tessel_core::GroupPath::single_asset_root())
+            }) {
+                if scene.render_refs.get(&owning_gp).map(|e| e.type_file) != Some(target_tf) {
+                    tx_cmds.push(Command::SetGroupTypeFile {
+                        group_path: owning_gp.clone(),
+                        type_file: target_tf,
+                    });
+                }
+                Some(owning_gp)
+            } else {
+                None
+            };
+
+            if tx_cmds.len() == 1 {
+                if let Some(cmd) = tx_cmds.pop() {
+                    history.execute(scene, cmd)?;
+                }
+            } else if tx_cmds.len() > 1 {
+                history.execute(scene, Command::Transaction(tx_cmds))?;
+            }
+
+            let mut out = json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "from_type_file": from_tf.as_str(),
+                "to_type_file": target_tf.as_str(),
+                "triangles_before": tris_before,
+                "triangles_after": tris_after,
+                "max_triangles_per_mesh": target_cap,
+                "decimated": decimated,
+                "is_clean": topo.is_clean,
+                "non_manifold_edges": topo.non_manifold_edges,
+            });
+            if let Some(gp) = final_group_path {
+                out["group_path"] = json!(gp.as_str());
+            }
+            Ok(out)
         }
         "mesh_cleanup" => {
             let node_id = match args.get("node_id") {

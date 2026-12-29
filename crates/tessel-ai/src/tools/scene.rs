@@ -73,6 +73,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "group_path": { "type": "string", "description": "Optional studio MainGroup path ('group-scenes/<main>') to write into a per-MainGroup namespaced palette instead of global palette" },
                     "preset": { "type": "string", "enum": ["stone_weathered", "terracotta", "dark_iron", "organic_matte", "water"], "description": "Optional built-in PBR material preset seeding color, name, and physical PBR/optical properties (explicit fields override preset)" },
                     "name": { "type": "string" },
                     "rgb": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "minItems": 3, "maxItems": 3 },
@@ -100,6 +101,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "group_path": { "type": "string", "description": "Optional studio MainGroup path ('group-scenes/<main>') targeting a per-MainGroup namespaced palette" },
                     "preset": { "type": "string", "enum": ["stone_weathered", "terracotta", "dark_iron", "organic_matte", "water"], "description": "Optional built-in PBR preset applied before explicit field overrides" },
                     "roughness": { "type": "number", "minimum": 0.05, "maximum": 1.0 },
                     "metallic": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
@@ -143,6 +145,28 @@ pub(super) fn scene_tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {}
+            }
+        }),
+        json!({
+            "name": "scene_scenario",
+            "description": "Manage non-destructive Studio Scenarios / Variants (Day, Sunset, Night, Rain, Damaged, Layout_A, custom) capturing lighting, sky/environment, post-process, per-group visibility, and per-group material overrides without duplicating geometry (undoable; list/apply/reset allowed in View Renderer mode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["save", "apply", "list", "delete", "reset"], "description": "Scenario operation (default 'list')" },
+                    "name": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Scenario name (required for save/apply/delete)" },
+                    "preset": { "type": "string", "enum": ["day", "sunset", "night", "rain"], "description": "Optional built-in lighting/sky preset to seed when action='save'" },
+                    "capture_current": { "type": "boolean", "description": "Capture current scene lighting/environment/post-process into the scenario when action='save'" },
+                    "apply": { "type": "boolean", "description": "Activate the scenario immediately after saving (default false)" },
+                    "azimuth_deg": { "type": "number" },
+                    "elevation_deg": { "type": "number" },
+                    "key_intensity": { "type": "number", "minimum": 0.0, "maximum": 3.0 },
+                    "ambient_intensity": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+                    "exposure": { "type": "number", "minimum": 0.1, "maximum": 4.0 },
+                    "fog_enabled": { "type": "boolean" },
+                    "group_visibility": { "type": "object", "description": "Map of GroupPath -> bool visibility overrides" },
+                    "group_material_overrides": { "type": "object", "description": "Map of GroupPath -> { color_tint, roughness_offset, wrap_sss_strength, dissolve_threshold }" }
+                }
             }
         }),
         json!({
@@ -213,7 +237,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_batch",
-            "description": "Execute up to 512 tool calls in one MCP request with automatic scene warnings (z-fighting, negative scale, out-of-bounds). Supports \"$N.field\" placeholders, continue_on_error (partial commit), compact response mode, and dry_run validation + polygon delta preview.",
+            "description": "Execute up to 512 tool calls in one MCP request with automatic scene warnings (true coplanar face-overlap z_fighting, negative_scale, out_of_bounds) and optional AABB overlapping_bounds info. Each call accepts either { \"name\", \"arguments\" } or grouped { \"tool\", \"action\", \"arguments\" }. Supports \"$N.field\" placeholders, continue_on_error (partial commit), compact response mode, and dry_run validation + polygon delta preview.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -224,10 +248,11 @@ pub(super) fn scene_tools() -> Vec<Value> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "name": { "type": "string" },
+                                "name": { "type": "string", "description": "Legacy or grouped tool name (alternative to 'tool')" },
+                                "tool": { "type": "string", "description": "Grouped domain tool name (e.g. 'mesh_create') paired with 'action'" },
+                                "action": { "type": "string", "description": "Action name when using grouped { \"tool\", \"action\", \"arguments\" } format" },
                                 "arguments": { "type": "object" }
-                            },
-                            "required": ["name"]
+                            }
                         }
                     },
                     "continue_on_error": {
@@ -241,6 +266,10 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "dry_run": {
                         "type": "boolean",
                         "description": "When true, validates arguments, \"$N.field\" references, and estimates triangle/node delta on an isolated copy without mutating the scene, undo history, or disk (default false)"
+                    },
+                    "include_overlapping_bounds": {
+                        "type": "boolean",
+                        "description": "When true, also returns non-coplanar AABB overlap pairs in an 'overlapping_bounds' info array separate from coplanar 'z_fighting' warnings (default false)"
                     }
                 },
                 "required": ["calls"]
@@ -248,7 +277,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "tessel_change",
-            "description": "Execute paginated, deadline-bounded, group-aware mutations across a .tessel or .tesselstudio scene with zero-clone Delta-Journal page rollback, strict type_file & View Renderer guards, max_targets (default 250, ceiling 500), execution_deadline_ms (default 2500ms), gpu_rebuild_budget (max 32 dirty refs/page), cursor/next_cursor pagination, server-side session_token for multi-thousand target batches (up to 16384), and dry_run preview.",
+            "description": "Execute paginated, deadline-bounded, group-aware mutations across a .tessel or .tesselstudio scene with zero-clone Delta-Journal page rollback, strict type_file & View Renderer guards, max_targets (default 250, ceiling 500), execution_deadline_ms (default 2500ms), gpu_rebuild_budget (max 32 dirty refs/page), cursor/next_cursor pagination, server-side session_token for multi-thousand target batches (up to 16384), and dry_run preview. Each target accepts { \"name\", \"arguments\" } or grouped { \"tool\", \"action\", \"arguments\" }.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -264,10 +293,11 @@ pub(super) fn scene_tools() -> Vec<Value> {
                                     "type": "string",
                                     "description": "Optional canonical modular GroupPath (e.g. 'group-scene' or 'group-scenes/zona_f/car')"
                                 },
-                                "name": { "type": "string" },
+                                "name": { "type": "string", "description": "Legacy or grouped tool name (alternative to 'tool')" },
+                                "tool": { "type": "string", "description": "Grouped domain tool name paired with 'action'" },
+                                "action": { "type": "string", "description": "Action name when using grouped { \"tool\", \"action\", \"arguments\" } format" },
                                 "arguments": { "type": "object" }
-                            },
-                            "required": ["name"]
+                            }
                         }
                     },
                     "session_token": {
@@ -312,6 +342,10 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "compact": {
                         "type": "boolean",
                         "description": "When true, omits verbose per-target 'results' array (default false)"
+                    },
+                    "include_overlapping_bounds": {
+                        "type": "boolean",
+                        "description": "When true, also returns non-coplanar AABB overlap pairs in an 'overlapping_bounds' info array separate from coplanar 'z_fighting' warnings (default false)"
                     }
                 }
             }
@@ -388,8 +422,8 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target node" },
                     "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
-                    "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Delta offset [dx, dy, dz] added to the node's base position (NOT absolute world coordinates; use [0,0,0] to stay at base position)" },
-                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local delta offset [dx, dy, dz] added to the node's base position (NOT absolute world coordinates; use [0,0,0] to stay at base position)" },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local Euler rotation [rx, ry, rz] in degrees using intrinsic XYZ order (Rx * Ry * Rz, NOT YXZ)" },
                     "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "interpolation": { "type": "string", "enum": ["linear", "step", "ease_in", "ease_out", "ease_in_out", "cubic_bezier"] },
                     "bezier": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4, "description": "Optional [p1x, p1y, p2x, p2y] control points when interpolation is 'cubic_bezier'" },
@@ -433,31 +467,32 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_set_node_transform",
-            "description": "Set local position/rotation_deg/scale or apply relative delta_position/delta_rotation_deg/delta_scale (in 'world' default or 'local' space). Supports node_id or node_name (including * / ? glob for atomic bulk transforms). Pass dry_run=true to preview without mutating.",
+            "description": "Set a node's local position/rotation_deg/scale (relative to its parent; equal to world space for root nodes) OR apply relative delta_position/delta_rotation_deg/delta_scale (in 'world' default or 'local' space). All Euler rotations use intrinsic XYZ order (Rx * Ry * Rz, NOT YXZ) in degrees [pitch_x, yaw_y, roll_z]. Supports node_id or node_name (including * / ? glob for atomic bulk transforms). Pass dry_run=true to preview without mutating.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "node_name": { "type": "string", "description": "Exact node name or glob pattern (e.g. 'House_*') for bulk transform" },
-                    "space": { "type": "string", "enum": ["world", "local"], "description": "Coordinate space for delta_position and delta_rotation_deg (default 'world')" },
-                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "delta_position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative translation offset [dx, dy, dz] applied in 'space'" },
-                    "delta_rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative Euler rotation offset [dpitch, dyaw, droll] applied in 'space'" },
-                    "delta_scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative additive scale offset [dsx, dsy, dsz]" },
+                    "space": { "type": "string", "enum": ["world", "local"], "description": "Coordinate space for relative delta_position and delta_rotation_deg only (default 'world'; absolute position/rotation_deg/scale are always local to parent)" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Absolute local position [x, y, z] relative to parent (world space when unparented)" },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Absolute local Euler rotation [rx, ry, rz] in degrees using intrinsic XYZ order (Rx * Ry * Rz, NOT YXZ)" },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Absolute local non-zero scale [sx, sy, sz]" },
+                    "delta_position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative translation offset [dx, dy, dz] applied in 'space' ('world' default or 'local')" },
+                    "delta_rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative intrinsic XYZ Euler rotation offset [dpitch_x, dyaw_y, droll_z] in degrees applied in 'space'" },
+                    "delta_scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative additive local scale offset [dsx, dsy, dsz]" },
                     "dry_run": { "type": "boolean", "description": "When true, previews resulting transform, orientation vectors, and bounds without mutating the scene or undo history (default false)" }
                 }
             }
         }),
         json!({
             "name": "scene_set_parent",
-            "description": "Parent or group child node(s) (by node_id or node_name/glob) under parent_node_id / parent_node_name (or null to unparent).",
+            "description": "Parent or group child node(s) (by node_id or node_name/glob) under parent_node_id / parent_node_name (or null to unparent). Glob expansion automatically skips the target parent (and its ancestors) to prevent accidental cycles; pass 'exclude_pattern' to omit additional matches. Returns matched node IDs, names, and count.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "node_name": { "type": "string", "description": "Exact node name or glob pattern (e.g. 'Pillar_*')" },
+                    "exclude_pattern": { "type": "string", "description": "Optional exact name or glob pattern (* / ?) excluded from matched nodes" },
                     "parent_node_id": { "type": ["integer", "null"] },
                     "parent_node_name": { "type": ["string", "null"], "description": "Unique name of the parent node" }
                 }
@@ -897,6 +932,159 @@ pub(super) fn scene_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "scene_measure_distance",
+            "description": "Measure exact Euclidean distance, signed_distance (> 0 gap, 0 flush touch, < 0 penetration), closest surface points, FaceId, VertexId, surface normals, and axis delta between two 3D nodes or from a world-space query point to a 3D node (read-only, SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Primary 3D node ID (defaults to selected node)" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the primary 3D node" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Second 3D node ID for node-to-node distance (omit when passing 'point')" },
+                    "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of the second 3D node" },
+                    "point": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional world-space query point [x, y, z] for point-to-mesh signed distance" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_check_collision",
+            "description": "Detect exact OBB (15-axis SAT) or triangle-level BVH collisions between two 3D nodes or across visible scene nodes, eliminating tilted AABB false positives and returning colliding, touching, contact_points, penetration_depth, overlap_volume, and mtv (read-only, SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Primary 3D node ID (pairwise when target_node is given, or filter in scene-wide mode)" },
+                    "node_name": { "type": "string", "description": "Exact name or glob pattern for primary node or scene-wide filter" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Optional second 3D node ID for direct pairwise collision detection" },
+                    "target_node_name": { "type": "string", "description": "Optional exact name or unique glob pattern of the second 3D node" },
+                    "node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Optional node ID filter list for scene-wide collision scan" },
+                    "mode": { "type": "string", "enum": ["triangle_bvh", "obb"], "description": "Collision granularity: 'triangle_bvh' (default, exact triangle-level BVH) or 'obb' (tight PCA OBB SAT)" },
+                    "max_pairs": { "type": "integer", "minimum": 1, "maximum": 256, "description": "Maximum colliding pairs returned in scene-wide mode (default 64)" },
+                    "ignore_parent_child": { "type": "boolean", "description": "Ignore ancestor/descendant pairs in scene-wide mode (default true)" },
+                    "include_touching": { "type": "boolean", "description": "Include flush touching pairs in scene-wide mode (default false)" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_resolve_collision",
+            "description": "Resolve overlap or enforce minimum surface clearance between two 3D nodes along the exact Minimum Translation Vector (MTV) via Command bus (undoable), with optional move_target ('source'|'target'|'split') and dry_run preview (SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Node A ID (moved by default; defaults to selected node)" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of node A" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Node B obstacle/reference ID" },
+                    "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of node B" },
+                    "clearance": { "type": "number", "minimum": 0.0, "maximum": 1000.0, "description": "Minimum surface gap in meters after resolution (default 0.0)" },
+                    "mode": { "type": "string", "enum": ["triangle_bvh", "obb"], "description": "Collision granularity: 'triangle_bvh' (default) or 'obb'" },
+                    "move_target": { "type": "string", "enum": ["source", "target", "split"], "description": "Which node(s) to translate: 'source' (default, node A), 'target' (node B), or 'split' (50/50 atomic transaction)" },
+                    "dry_run": { "type": "boolean", "description": "When true, computes and previews MTV and resulting transform(s) without mutating the scene or undo history (default false)" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_measure_angle",
+            "description": "Measure exact 3D angles in four modes: 'relative_orientation' (geodesic angle & axis between two nodes), 'face_dihedral' (face-to-face dihedral angle from mesh face IDs or normals), 'edge_to_edge' (between two 3D segments or vectors), or 'three_points' (angle A -> B -> C at vertex B) (read-only, SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["relative_orientation", "face_dihedral", "edge_to_edge", "three_points"], "description": "Angle measurement mode" },
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Primary node ID (for relative_orientation or face_dihedral; defaults to selected node)" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the primary node" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Second node ID (required for relative_orientation; optional for face_dihedral when comparing two faces on the same node)" },
+                    "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of the second node" },
+                    "face_id_a": { "type": "integer", "minimum": 0, "description": "Face index on primary node for face_dihedral mode" },
+                    "face_id_b": { "type": "integer", "minimum": 0, "description": "Face index on target node (or primary node if target omitted) for face_dihedral mode" },
+                    "normal_a": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Explicit outward world normal A [nx, ny, nz] for face_dihedral mode" },
+                    "normal_b": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Explicit outward world normal B [nx, ny, nz] for face_dihedral mode" },
+                    "shared_edge_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional shared edge direction for signed dihedral angle" },
+                    "edge_a_start": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Start point of edge A for edge_to_edge mode" },
+                    "edge_a_end": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "End point of edge A for edge_to_edge mode" },
+                    "edge_b_start": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Start point of edge B for edge_to_edge mode" },
+                    "edge_b_end": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "End point of edge B for edge_to_edge mode" },
+                    "vector_a": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Explicit direction vector A [dx, dy, dz] for edge_to_edge mode" },
+                    "vector_b": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Explicit direction vector B [dx, dy, dz] for edge_to_edge mode" },
+                    "point_a": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Point A for three_points angle A -> B -> C" },
+                    "point_b": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Vertex B for three_points angle A -> B -> C" },
+                    "point_c": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Point C for three_points angle A -> B -> C" },
+                    "reference_normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional reference plane normal for signed angle in [-180, 180] deg" }
+                },
+                "required": ["mode"]
+            }
+        }),
+        json!({
+            "name": "scene_align_angle",
+            "description": "Rotate a scene node via Command bus (undoable) to either match a plane/face normal ('match_plane', optional anti_parallel=true for flush mating) or form an exact target_angle_deg ('target_angle') relative to a target node face/axis or world vector, with optional pivot_point and dry_run preview (SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Node ID to rotate (defaults to selected node)" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the node to rotate" },
+                    "mode": { "type": "string", "enum": ["match_plane", "target_angle"], "description": "Alignment mode: 'match_plane' (default) or 'target_angle'" },
+                    "source_face_id": { "type": "integer", "minimum": 0, "description": "Optional face index on source node whose world normal is aligned" },
+                    "source_axis": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "x", "y", "z"], "description": "Optional local axis on source node to align (default '+y')" },
+                    "source_normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional explicit world-space source direction/normal [x, y, z]" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Optional target reference node ID" },
+                    "target_node_name": { "type": "string", "description": "Optional exact name or unique glob pattern of the target reference node" },
+                    "target_face_id": { "type": "integer", "minimum": 0, "description": "Optional face index on target node whose world normal is matched" },
+                    "target_axis": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "x", "y", "z"], "description": "Optional local axis on target node (default '+y' when target_node is given)" },
+                    "target_normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional explicit world-space target direction/normal [x, y, z]" },
+                    "anti_parallel": { "type": "boolean", "description": "In match_plane mode, align source normal to -target_normal for flush face-to-face mating (default false)" },
+                    "target_angle_deg": { "type": "number", "minimum": 0.0, "maximum": 180.0, "description": "Desired angle in degrees [0..=180] in target_angle mode" },
+                    "pivot_axis": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional world-space rotation axis [ax, ay, az] for target_angle mode" },
+                    "pivot_point": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional world-space pivot point [px, py, pz] to rotate around instead of node origin" },
+                    "dry_run": { "type": "boolean", "description": "When true, previews resulting transform and angles without mutating the scene or undo history (default false)" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_measure_corners",
+            "description": "Fit a tight PCA Oriented Bounding Box (OBB) to a 3D node, returning its 8 world-space corners, 12 edges, axes, volume, and—when target_node is also provided—exact closest/farthest corner-to-corner, edge-to-edge, and OBB SAT clearance distances (read-only, SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Primary 3D node ID (defaults to selected node)" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the primary 3D node" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Optional second 3D node ID for corner-to-corner and edge-to-edge pair distances" },
+                    "target_node_name": { "type": "string", "description": "Optional exact name or unique glob pattern of the second 3D node" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_sweep_collision",
+            "description": "Perform continuous translation, rotation, or combined rigid-body sweep collision detection for a moving 3D node against a target node or all visible scene obstacles, returning exact Time of Impact toi in 0.0..=1.0, safe_distance/safe_angle_deg, and first contact point/normal (read-only, SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Moving 3D node ID (defaults to selected node)" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the moving 3D node" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Optional single static obstacle node ID (omit to sweep against all visible 3D scene obstacles)" },
+                    "target_node_name": { "type": "string", "description": "Optional exact name or unique glob pattern of the static obstacle node" },
+                    "target_node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Optional list of obstacle node IDs to test when target_node is omitted" },
+                    "target_node_glob": { "type": "string", "description": "Optional exact name or glob pattern restricting obstacle nodes when target_node is omitted" },
+                    "ignore_node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Optional obstacle node IDs to ignore during scene-wide sweep" },
+                    "ignore_node_name": { "type": "string", "description": "Optional exact name or glob pattern of obstacle nodes to ignore during scene-wide sweep" },
+                    "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Total world-space linear displacement [dx, dy, dz] over t in 0.0..=1.0 (default [0, 0, 0])" },
+                    "rotation_axis": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World-space rotation axis [ax, ay, az] (required when angle_deg is non-zero)" },
+                    "angle_deg": { "type": "number", "minimum": -3600.0, "maximum": 3600.0, "description": "Total signed rotation sweep angle in degrees over t in 0.0..=1.0 (default 0.0)" },
+                    "pivot": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional world-space rotation pivot [px, py, pz] (defaults to moving node world origin)" },
+                    "clearance": { "type": "number", "minimum": 0.0, "maximum": 100.0, "description": "Minimum surface clearance buffer in meters (default 0.0)" },
+                    "tolerance": { "type": "number", "minimum": 0.000001, "maximum": 0.1, "description": "Convergence tolerance in meters (default 0.0001)" },
+                    "max_iterations": { "type": "integer", "minimum": 1, "maximum": 1024, "description": "Maximum conservative advancement iterations (default 256)" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_measure_geometry",
+            "description": "Measure world-space surface_area, signed/unsigned volume, watertightness, center_of_mass, PCA axes/eigenvalues, tight OBB, and XZ ground support-polygon stability check for a 3D node (read-only, SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Target 3D node ID (defaults to selected node)" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target 3D node" },
+                    "support_tolerance": { "type": "number", "minimum": 0.0, "maximum": 10.0, "description": "Optional vertical contact band above min.y in meters for support-polygon hull (defaults to 1% of height clamped to [0.0001, 0.02])" }
+                }
+            }
+        }),
+        json!({
             "name": "scene_diff",
             "description": "Summarize added, removed, and modified scene nodes since a prior revision number (since_revision) or named checkpoint (since_checkpoint) without dumping the full scene.",
             "inputSchema": {
@@ -1285,6 +1473,67 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "event_index": { "type": "integer", "minimum": 0 }
                 },
                 "required": ["event_index"]
+            }
+        }),
+        json!({
+            "name": "scene_set_node_locked",
+            "description": "Lock or unlock a scene node (and transitively its descendants) against edits, transforms, reparenting, and deletion (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact node name or glob pattern" },
+                    "locked": { "type": "boolean", "description": "True to lock against mutations, false to unlock" }
+                },
+                "required": ["locked"]
+            }
+        }),
+        json!({
+            "name": "scene_set_group_locked",
+            "description": "Lock or unlock a modular studio group (MainGroup or ChildGroup) against mutations and member edits (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group_path": { "type": "string", "description": "Canonical GroupPath (e.g. 'group-scenes/city' or 'group-scenes/city/buildings')" },
+                    "locked": { "type": "boolean", "description": "True to lock group and its members, false to unlock" }
+                },
+                "required": ["group_path", "locked"]
+            }
+        }),
+        json!({
+            "name": "scene_set_group_load_state",
+            "description": "Set streaming residency state ('loaded', 'proxy_bbox', 'unloaded') on a studio MainGroup or ChildGroup (TS6). Optionally evicts heavy geometry from RAM or streams payloads back from an existing .tesselstudio bundle while preserving world_aabb and CausalGraph.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group_path": { "type": "string", "description": "Canonical GroupPath (e.g. 'group-scenes/city' or 'group-scenes/city/buildings')" },
+                    "load_state": { "type": "string", "enum": ["loaded", "proxy_bbox", "unloaded"], "description": "Target streaming residency state" },
+                    "evict_payloads": { "type": "boolean", "description": "When true and load_state is 'proxy_bbox' or 'unloaded', also evicts heavy in-memory mesh/voxel/pixel payloads from RAM (default false)" },
+                    "bundle_path": { "type": "string", "description": "Optional relative .tesselstudio bundle directory inside the export sandbox used to stream evicted payloads back when transitioning to 'loaded'" }
+                },
+                "required": ["group_path", "load_state"]
+            }
+        }),
+        json!({
+            "name": "scene_sequencer",
+            "description": "Synchronize playback across multiple group-scoped CharacterRigs, optional global CharacterRig, and standalone SceneClips via the Master Sequencer (TS5). Actions: 'inspect', 'set_track', 'remove_track', 'evaluate', 'set_playback'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["inspect", "set_track", "remove_track", "evaluate", "set_playback"] },
+                    "id": { "type": "string", "description": "Unique track identifier for set_track / remove_track" },
+                    "target_kind": { "type": "string", "enum": ["scoped_rig", "global_rig", "scene_clip"] },
+                    "rig_id": { "type": "string", "description": "Target scoped rig_id when target_kind='scoped_rig'" },
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "start_offset_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "time_scale": { "type": "number", "minimum": 0.05, "maximum": 10.0 },
+                    "looping": { "type": "boolean" },
+                    "muted": { "type": "boolean" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "playing": { "type": "boolean" },
+                    "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 }
+                },
+                "required": ["action"]
             }
         }),
     ]

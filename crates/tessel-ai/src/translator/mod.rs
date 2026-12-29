@@ -15,10 +15,12 @@ mod project;
 mod scene;
 mod scene_anim;
 mod spatial;
+mod spatial_geometry;
 mod tessel_change;
 #[cfg(test)]
 mod tests;
 mod voxel;
+pub(crate) mod walkthrough;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -30,6 +32,7 @@ use tessel_core::{GroupPath, HistoryStack, NodeId, SceneState};
 use crate::change_session_store::TesselChangeSessionStore;
 use crate::error::AiError;
 use crate::mcp::McpProgressUpdate;
+use crate::walkthrough_session::WalkthroughSessionStore;
 
 /// Object-safe renderer callback type passed from MCP servers (`McpServer` headless or live GUI
 /// HTTP worker) so composite batch calls (`scene_batch`, `tessel_change`) can execute
@@ -47,9 +50,11 @@ pub type ViewportRenderFn<'f> = dyn FnMut(
 #[derive(Default)]
 pub(crate) struct TranslatorRuntime<'a, 'r, 'f> {
     pub change_sessions: Option<&'a Mutex<TesselChangeSessionStore>>,
+    pub walkthrough_sessions: Option<&'a Mutex<WalkthroughSessionStore>>,
     pub progress_tx: Option<&'a mpsc::SyncSender<McpProgressUpdate>>,
     pub grouped_call_ctx: Option<(&'a str, &'a str)>,
     pub viewport_render: Option<&'r mut ViewportRenderFn<'f>>,
+    pub session_mode: crate::mcp::McpSessionMode,
 }
 
 pub use dispatch::resolve_grouped_tool_call;
@@ -66,12 +71,21 @@ fn handles_node_name_natively(name: &str) -> bool {
             | "set_node_transform"
             | "scene_delete_node"
             | "scene_set_node_visibility"
+            | "scene_set_node_locked"
             | "scene_set_parent"
             | "scene_raycast"
             | "scene_snap_to_surface"
             | "scene_ground_node"
             | "scene_align_to_node"
             | "scene_check_overlaps"
+            | "scene_measure_distance"
+            | "scene_check_collision"
+            | "scene_resolve_collision"
+            | "scene_measure_angle"
+            | "scene_align_angle"
+            | "scene_measure_corners"
+            | "scene_sweep_collision"
+            | "scene_measure_geometry"
             | "scene_set_node_tint"
             | "scene_set_node_shading"
             | "scene_causal_trace"
@@ -226,20 +240,66 @@ pub(crate) fn execute_tool_call_with_runtime(
     let resolved_buf = maybe_resolve_node_name_arg(name, args, scene)?;
     let args = resolved_buf.as_ref().unwrap_or(args);
 
-    // Centralized MF6 guards: enforce View Renderer strict read-only lock & group `type_file` contracts.
+    // DT2 (#21): Resolve optional direct `group_path` on creation tools (`pixel`, `voxel`,
+    // `mesh_create`, `scene_lighting(add_light)` / `add_decal`) in `.tesselstudio` workspaces.
+    let direct_group_path_buf: Option<GroupPath> =
+        if crate::tools::supports_direct_group_path_arg(name) {
+            match args.get("group_path") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(AiError::InvalidArguments(
+                            "'group_path' must be a non-empty GroupPath string".into(),
+                        ));
+                    }
+                    let parsed = GroupPath::new(trimmed)?;
+                    if let Some(ext) = explicit_group_path {
+                        if ext != &parsed {
+                            return Err(AiError::InvalidArguments(format!(
+                                "conflicting 'group_path': '{}' vs '{}'",
+                                ext.as_str(),
+                                parsed.as_str()
+                            )));
+                        }
+                    }
+                    Some(parsed)
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'group_path' must be a string".into(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+    let effective_explicit_group_path = explicit_group_path.or(direct_group_path_buf.as_ref());
+
+    // Centralized Studio Invariant Gate pre-checks (TS1): View Renderer lock, locked nodes/groups,
+    // and group `type_file` contracts.
     guards::enforce_view_renderer_guard(name, args, scene)?;
-    let target_group = guards::enforce_type_file_guard(name, args, scene, explicit_group_path)?;
+    guards::enforce_locked_guard(name, args, scene, effective_explicit_group_path)?;
+    let target_group =
+        guards::enforce_type_file_guard(name, args, scene, effective_explicit_group_path)?;
 
     let should_sync_refs = !scene.render_refs.is_empty()
         && !guards::is_allowed_in_view_renderer(name, args)
         && !matches!(
             name,
             "project_import_module"
+                | "project_link_module"
+                | "project_reload_linked_modules"
+                | "project_localize_module"
                 | "project_new"
                 | "project_open"
                 | "project_convert_legacy"
                 | "scene_create_studio_group"
                 | "scene_set_group_type_file"
+                | "scene_set_group_locked"
+                | "scene_set_group_load_state"
+                | "viewport_solo_group"
+                | "viewport_set_section_plane"
                 | "tessel_change"
                 | "scene_batch"
         );
@@ -272,7 +332,14 @@ pub(crate) fn execute_tool_call_with_runtime(
                 | "project_restore"
                 | "project_convert_legacy"
         );
+    let use_atomic_mutation_gate = should_mirror_direct_history
+        && !history.is_in_rollback_batch()
+        && !name.starts_with("workspace_")
+        && (!guards::is_allowed_in_view_renderer(name, args) || name == "project_checkpoint");
     let seq_before = history.execute_seq();
+    if use_atomic_mutation_gate {
+        history.begin_rollback_batch(scene)?;
+    }
 
     let result = if name == "tessel_change" {
         tessel_change::execute_tessel_change(
@@ -283,6 +350,8 @@ pub(crate) fn execute_tool_call_with_runtime(
             tool_modes,
             active_workspace,
             runtime.change_sessions,
+            runtime.walkthrough_sessions,
+            runtime.session_mode,
             runtime.viewport_render,
         )
     } else if name == "tessel_change_history" {
@@ -298,6 +367,8 @@ pub(crate) fn execute_tool_call_with_runtime(
             | "scene_check_overlaps"
     ) {
         spatial::execute(name, args, scene, history, effective_dir)
+    } else if spatial_geometry::is_spatial_geometry_tool(name) {
+        spatial_geometry::execute(name, args, scene, history)
     } else if name.starts_with("voxel_") {
         voxel::execute(
             name,
@@ -366,6 +437,16 @@ pub(crate) fn execute_tool_call_with_runtime(
         dynamics::execute_snap_modular_socket(args, scene, history)
     } else if name == "scene_evaluate_environment_dynamics" {
         dynamics::execute_evaluate_environment_dynamics(args)
+    } else if walkthrough::is_walkthrough_tool(name) {
+        walkthrough::execute(
+            name,
+            args,
+            scene,
+            effective_dir,
+            active_workspace,
+            runtime.walkthrough_sessions,
+            runtime.viewport_render,
+        )
     } else if name.starts_with("scene_")
         || name.starts_with("palette_")
         || name.starts_with("history_")
@@ -373,6 +454,8 @@ pub(crate) fn execute_tool_call_with_runtime(
         || name == "viewport_set_grid"
         || name == "viewport_set_background"
         || name == "viewport_set_view_renderer"
+        || name == "viewport_solo_group"
+        || name == "viewport_set_section_plane"
         || name == "set_node_transform"
         || name == "camera_list_bookmarks"
     {
@@ -385,6 +468,8 @@ pub(crate) fn execute_tool_call_with_runtime(
             tool_modes,
             active_workspace,
             target_group.as_ref(),
+            runtime.walkthrough_sessions,
+            runtime.session_mode,
             runtime.viewport_render,
         )
     } else {
@@ -404,6 +489,22 @@ pub(crate) fn execute_tool_call_with_runtime(
                     ))
                 }
             }
+            "viewport_render_queue" => {
+                if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                    crate::headless::plan_render_queue_dry_run_json(
+                        scene,
+                        effective_dir,
+                        args,
+                        active_workspace,
+                    )
+                } else if let Some(hook) = runtime.viewport_render {
+                    hook(name, args, scene, effective_dir, active_workspace)
+                } else {
+                    Err(AiError::InvalidArguments(
+                        "viewport_render_queue requires the MCP server GPU renderer (or pass dry_run=true to plan the queue headlessly)".into(),
+                    ))
+                }
+            }
             "viewport_screenshot"
             | "viewport_screenshot_grid"
             | "viewport_render_bookmarks"
@@ -415,43 +516,100 @@ pub(crate) fn execute_tool_call_with_runtime(
     };
 
     let mut synced_groups = Vec::new();
-    if result.is_ok() && should_sync_refs {
-        synced_groups = guards::sync_render_refs_after_tool(
-            name,
-            scene,
-            &before_ids,
-            target_group.as_ref(),
-            touched_node_hint,
-        );
-    }
-    if let Ok(ref val) = result {
-        if should_mirror_direct_history && !history.is_in_diff_batch() {
-            let seq_after = history.execute_seq();
-            if seq_after > seq_before {
-                history.coalesce_undo_since_seq(seq_before);
-                let inferred_group = target_group
-                    .clone()
-                    .or_else(|| synced_groups.first().cloned())
-                    .or_else(|| {
-                        let nid = val
-                            .get("node_id")
-                            .and_then(Value::as_u64)
-                            .map(NodeId)
-                            .or(touched_node_hint)?;
-                        scene.group_path_for_node(nid).cloned()
-                    });
-                let ts_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as u64);
-                history.record_undo_since_seq_to_tessel_change(
-                    seq_before,
-                    seq_after,
-                    inferred_group,
-                    ts_ms,
+    let result = match result {
+        Ok(mut val) => {
+            if let (Some(gp), Some(obj)) = (
+                direct_group_path_buf.as_ref().or_else(|| {
+                    (scene.is_studio_workspace()
+                        && crate::tools::supports_direct_group_path_arg(name))
+                    .then_some(())
+                    .and(target_group.as_ref())
+                }),
+                val.as_object_mut(),
+            ) {
+                obj.entry("group_path".to_string())
+                    .or_insert_with(|| json!(gp.as_str()));
+            }
+            if should_sync_refs {
+                synced_groups = guards::sync_render_refs_after_tool(
+                    name,
+                    scene,
+                    &before_ids,
+                    target_group.as_ref(),
+                    touched_node_hint,
                 );
             }
+            if use_atomic_mutation_gate {
+                if let Err(inv_err) = guards::post_validate_studio_invariants(scene) {
+                    let _ = history.rollback_batch(scene);
+                    Err(inv_err)
+                } else {
+                    let seq_after = history.execute_seq();
+                    if seq_after > seq_before {
+                        history.coalesce_undo_since_seq(seq_before);
+                    }
+                    history.commit_rollback_batch(scene)?;
+                    if seq_after > seq_before {
+                        let inferred_group = target_group
+                            .clone()
+                            .or_else(|| synced_groups.first().cloned())
+                            .or_else(|| {
+                                let nid = val
+                                    .get("node_id")
+                                    .and_then(Value::as_u64)
+                                    .map(NodeId)
+                                    .or(touched_node_hint)?;
+                                scene.group_path_for_node(nid).cloned()
+                            });
+                        let ts_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        history.record_undo_since_seq_to_tessel_change(
+                            seq_before,
+                            seq_after,
+                            inferred_group,
+                            ts_ms,
+                        );
+                    }
+                    Ok(val)
+                }
+            } else {
+                if should_mirror_direct_history && !history.is_in_diff_batch() {
+                    let seq_after = history.execute_seq();
+                    if seq_after > seq_before {
+                        history.coalesce_undo_since_seq(seq_before);
+                        let inferred_group = target_group
+                            .clone()
+                            .or_else(|| synced_groups.first().cloned())
+                            .or_else(|| {
+                                let nid = val
+                                    .get("node_id")
+                                    .and_then(Value::as_u64)
+                                    .map(NodeId)
+                                    .or(touched_node_hint)?;
+                                scene.group_path_for_node(nid).cloned()
+                            });
+                        let ts_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        history.record_undo_since_seq_to_tessel_change(
+                            seq_before,
+                            seq_after,
+                            inferred_group,
+                            ts_ms,
+                        );
+                    }
+                }
+                Ok(val)
+            }
         }
-    }
+        Err(err) => {
+            if use_atomic_mutation_gate {
+                let _ = history.rollback_batch(scene);
+            }
+            Err(err)
+        }
+    };
 
     // GS4: Self-healing validation errors attach the compact action signature and describe pointer.
     match result {
@@ -484,6 +642,15 @@ pub(crate) fn execute_describe_action(
         Value::Object(m) => dispatch::flatten_grouped_args(m)?,
         _ => serde_json::Map::new(),
     };
+    let compact = match flat.get("compact") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(AiError::InvalidArguments(
+                "'compact' must be a boolean".into(),
+            ));
+        }
+    };
     let tier = match flat.get("tier").or_else(|| flat.get("type_file")) {
         None | Some(Value::Null) => scene.standalone_asset_type_file_lock(),
         Some(Value::String(s)) => Some(tessel_core::GroupTypeFile::parse(s)?),
@@ -505,7 +672,9 @@ pub(crate) fn execute_describe_action(
             })?;
             names.push(s.to_string());
         }
-        return crate::tools::schema_registry::describe_actions_batch(group, &names, tier);
+        return crate::tools::schema_registry::describe_actions_batch_with_options(
+            group, &names, tier, compact,
+        );
     }
 
     if let Some(target_val) = flat.get("target_action").filter(|v| !v.is_null()) {
@@ -516,10 +685,12 @@ pub(crate) fn execute_describe_action(
             .ok_or_else(|| {
                 AiError::InvalidArguments("'target_action' must be a non-empty string".into())
             })?;
-        return crate::tools::schema_registry::describe_action(group, target, tier);
+        return crate::tools::schema_registry::describe_action_with_options(
+            group, target, tier, compact,
+        );
     }
 
-    crate::tools::schema_registry::describe_group(group, tier)
+    crate::tools::schema_registry::describe_group_with_options(group, tier, compact)
 }
 
 /// Filtering, scoping, pagination, and verbosity options for `scene_inspect` / `scene_summary_json_with_options` (`B8`).
@@ -541,6 +712,10 @@ pub struct SceneInspectOptions<'a> {
     pub include_groups: Option<bool>,
     /// When `true`, returns compact per-node summaries and omits verbose scene environment/lighting blocks.
     pub summary_only: bool,
+    /// Active MCP session host mode (`live_gui` vs `headless`) (`ER3`, `#11`).
+    pub session_mode: crate::mcp::McpSessionMode,
+    /// Optional active walkthrough capsule telemetry summary (`WT2`, `#34`).
+    pub walkthrough_summary: Option<Value>,
 }
 
 impl Default for SceneInspectOptions<'_> {
@@ -554,6 +729,8 @@ impl Default for SceneInspectOptions<'_> {
             include_bounds: true,
             include_groups: None,
             summary_only: false,
+            session_mode: crate::mcp::McpSessionMode::Headless,
+            walkthrough_summary: None,
         }
     }
 }
@@ -562,8 +739,9 @@ pub fn scene_summary_json(scene: &SceneState) -> Value {
     scene_summary_json_with_options(scene, SceneInspectOptions::default())
 }
 
-fn render_ref_summary_json(entry: &tessel_core::RenderRefEntry) -> Value {
-    json!({
+fn render_ref_summary_json(scene: &SceneState, entry: &tessel_core::RenderRefEntry) -> Value {
+    let eff_load = scene.effective_group_load_state(&entry.group_path);
+    let mut obj = json!({
         "group_path": entry.group_path.as_str(),
         "type_file": entry.type_file.as_str(),
         "root_node_id": entry.root_node_id.map(|id| id.0),
@@ -583,7 +761,23 @@ fn render_ref_summary_json(entry: &tessel_core::RenderRefEntry) -> Value {
         "batching_mode": entry.batching_mode,
         "collision_profile": entry.collision_profile,
         "dirty": entry.dirty,
-    })
+        "locked": entry.locked,
+        "load_state": entry.load_state.as_str(),
+        "effective_load_state": eff_load.as_str(),
+        "has_evicted_payloads": scene.group_has_evicted_payloads(&entry.group_path),
+    });
+    if let Some(lm) = &entry.linked_module {
+        obj["linked_module"] = json!({
+            "source_path": lm.source_path,
+            "source_hash": format!("{:016x}", lm.source_hash),
+            "source_commit_seq": lm.source_commit_seq,
+            "variant": lm.overrides.variant,
+            "has_transform_override": lm.overrides.transform.is_some(),
+            "visible_override": lm.overrides.visible,
+            "has_material_override": lm.overrides.material_override.is_some(),
+        });
+    }
+    obj
 }
 
 pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOptions<'_>) -> Value {
@@ -645,6 +839,7 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                     "name": n.name,
                     "kind": format!("{:?}", n.kind),
                     "visible": n.visible,
+                    "locked": scene.is_node_locked(n.id),
                     "parent": n.parent.map(|p| p.0),
                 });
                 if let Some(wb) = world_bounds {
@@ -765,13 +960,20 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                 }
                 _ => json!({}),
             };
-            let skinned = scene.character_rig.as_ref().and_then(|rig| {
-                matches!(
-                    n.kind,
-                    tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::PolyMesh
-                )
-                .then(|| rig.should_skin_node_in_scene(scene, n.id))
-            });
+            let (skinned, rig_id) = if matches!(
+                n.kind,
+                tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::PolyMesh
+            ) {
+                match scene.should_skin_node_with_active_rig(n.id) {
+                    Some((rid, _)) => (Some(true), rid),
+                    None if scene.character_rig.is_some() || !scene.scoped_rigs.is_empty() => {
+                        (Some(false), None)
+                    }
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
             let node_tf = scene.resolve_node_type_file(n.id);
             let mut obj = json!({
                 "id": n.id.0,
@@ -779,12 +981,17 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                 "kind": n.kind.entity_label_for_tier(Some(node_tf)),
                 "type_file": node_tf.as_str(),
                 "visible": n.visible,
+                "locked": scene.is_node_locked(n.id),
+                "effectively_locked": scene.is_node_effectively_locked(n.id),
                 "skinned": skinned,
                 "parent": n.parent.map(|p| p.0),
                 "position": n.transform.translation.to_array(),
                 "scale": n.transform.scale.to_array(),
                 "stats": detail
             });
+            if let Some(rid) = rig_id {
+                obj["rig_id"] = json!(rid);
+            }
             if let Some(wb) = world_bounds {
                 obj["world_bounds"] = wb;
             }
@@ -800,12 +1007,12 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         Some(gp) => scene
             .render_refs
             .get(gp)
-            .map(|e| vec![render_ref_summary_json(e)])
+            .map(|e| vec![render_ref_summary_json(scene, e)])
             .unwrap_or_default(),
         None => scene
             .render_refs
             .values()
-            .map(render_ref_summary_json)
+            .map(|e| render_ref_summary_json(scene, e))
             .collect(),
     });
     let is_paginated_or_scoped =
@@ -825,6 +1032,7 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
 
     if opts.summary_only {
         let mut out = json!({
+            "session_mode": opts.session_mode.as_str(),
             "workspace_kind": workspace_kind,
             "active_mode": active_mode_label,
             "type_file": active_tf.as_str(),
@@ -848,6 +1056,9 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         }
         if let Some(groups) = groups_json {
             out["groups"] = json!(groups);
+        }
+        if let Some(wt) = opts.walkthrough_summary {
+            out["walkthrough"] = wt;
         }
         sanitize_f32_json_value(&mut out);
         return out;
@@ -873,6 +1084,7 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         .unwrap_or_default();
 
     let mut out = json!({
+        "session_mode": opts.session_mode.as_str(),
         "workspace_kind": workspace_kind,
         "active_mode": active_mode_label,
         "type_file": active_tf.as_str(),
@@ -882,6 +1094,8 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         "shading_mode": scene.shading_mode,
         "draft_mode": scene.draft_mode,
         "view_renderer": scene.view_renderer,
+        "solo_group": scene.solo_group.as_ref().map(|g| g.as_str()),
+        "section_plane": scene.section_plane,
         "studio_render_config": scene.studio_render_config,
         "light_azimuth_deg": scene.light_azimuth.to_degrees(),
         "light_elevation_deg": scene.light_elevation.to_degrees(),
@@ -909,6 +1123,49 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
     }
     if let Some(groups) = groups_json {
         out["groups"] = json!(groups);
+    }
+    if !scene.group_palettes.is_empty() {
+        let gp_names: Vec<&str> = scene.group_palettes.keys().map(|g| g.as_str()).collect();
+        out["group_palettes"] = json!(gp_names);
+    }
+    if !scene.studio_scenarios.is_empty() {
+        let sc_names: Vec<&str> = scene
+            .studio_scenarios
+            .scenarios
+            .keys()
+            .map(String::as_str)
+            .collect();
+        out["studio_scenarios"] = json!({
+            "active_scenario": scene.studio_scenarios.active_scenario,
+            "scenarios": sc_names
+        });
+    }
+    if !scene.scoped_rigs.is_empty() {
+        let rigs: Vec<Value> = scene
+            .scoped_rigs
+            .values()
+            .map(|sr| {
+                json!({
+                    "rig_id": sr.rig_id,
+                    "group_path": sr.group_path.as_str(),
+                    "bones": sr.rig.bones.len(),
+                    "clips": sr.rig.animations.len(),
+                    "playback_time": sr.rig.playback_time
+                })
+            })
+            .collect();
+        out["scoped_rigs"] = json!(rigs);
+    }
+    if !scene.master_sequencer.is_empty() {
+        out["master_sequencer"] = json!({
+            "playback_time": scene.master_sequencer.playback_time,
+            "playing": scene.master_sequencer.playing,
+            "duration_secs": scene.master_sequencer.duration_secs,
+            "track_count": scene.master_sequencer.tracks.len()
+        });
+    }
+    if let Some(wt) = opts.walkthrough_summary {
+        out["walkthrough"] = wt;
     }
     sanitize_f32_json_value(&mut out);
     out

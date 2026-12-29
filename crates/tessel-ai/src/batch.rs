@@ -407,7 +407,7 @@ mod tests {
             export_preset: ExportPreset::Godot4,
             operations: parse_batch_script(
                 r#"[
-                    {"tool":"mesh_create_primitive","args":{"name":"Pillar","primitive":"cube","size":1.0,"palette_index":1}}
+                    {"tool":"mesh_create_primitive","args":{"name":"Pillar","kind":"cube","size":1.0,"palette_index":1}}
                 ]"#,
             )
             .unwrap(),
@@ -452,7 +452,7 @@ mod tests {
             export_filename: None,
             export_preset: ExportPreset::Godot4,
             operations: parse_batch_script(
-                r#"[{"tool":"mesh_create_primitive","args":{"name":"Prop","primitive":"cube","size":1.0}}]"#,
+                r#"[{"tool":"mesh_create_primitive","args":{"name":"Prop","kind":"cube","size":1.0}}]"#,
             )
             .unwrap(),
         })

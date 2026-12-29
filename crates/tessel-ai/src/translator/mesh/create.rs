@@ -42,7 +42,17 @@ pub(super) fn execute(
     let prim_undo_start = history.undo_len();
     match name {
         "mesh_create_primitive" => {
-            let kind_str = args.get("kind").and_then(Value::as_str).unwrap_or("cube");
+            let kind_str = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AiError::InvalidArguments(
+                        "missing required 'kind'; expected cube|plane|cylinder|cone|sphere|torus|capsule"
+                            .into(),
+                    )
+                })?;
             let kind = match kind_str {
                 "cube" => PrimitiveKind::Cube,
                 "plane" => PrimitiveKind::Plane,

@@ -3,6 +3,7 @@ pub mod diff;
 mod history;
 pub mod journal;
 pub mod memory;
+pub mod studio_gate;
 pub mod tessel_change;
 
 pub use bus::{
@@ -20,6 +21,7 @@ pub use memory::{
     estimate_command_bytes, estimate_mesh_bytes, estimate_scene_state_bytes,
     estimate_undo_delta_bytes, DEFAULT_MAX_HISTORY_BYTES,
 };
+pub use studio_gate::{infer_command_group_path, post_check_studio_invariants, pre_check_command};
 pub use tessel_change::{
     ChangeId, GlobalChangeNode, GroupChangeSummary, LocalTurnRecord, SceneChangeLog,
     TesselChangeBudget, TesselChangeHistory, TesselChangePageResult, TesselChangeTarget,

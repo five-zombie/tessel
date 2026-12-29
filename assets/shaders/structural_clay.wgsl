@@ -60,6 +60,11 @@ fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    if (dot(camera.section_plane.xyz, camera.section_plane.xyz) > 0.25
+        && dot(in.world_pos, camera.section_plane.xyz) + camera.section_plane.w < 0.0)
+    {
+        discard;
+    }
     let raw_n_len = length(in.normal);
     let raw_n = select(
         vec3<f32>(0.0, 1.0, 0.0),

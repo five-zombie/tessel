@@ -234,7 +234,21 @@ pub(super) fn execute(
                 let z = arr[2].as_f64().unwrap_or(0.0) as f32;
                 points.push(glam::Vec3::new(x, y, z));
             }
-            let radius = args.get("radius").and_then(Value::as_f64).unwrap_or(0.06) as f32;
+            let min_radius = tessel_core::mesh::ops::MIN_PRIMITIVE_SIZE;
+            let radius = match args.get("radius").filter(|v| !v.is_null()) {
+                None => 0.06f32,
+                Some(v) => {
+                    let r = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'radius' must be a number".into())
+                    })? as f32;
+                    if !r.is_finite() || r < min_radius {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'radius' must be finite and >= {min_radius}"
+                        )));
+                    }
+                    r
+                }
+            };
             let radii = if let Some(radii_val) = args.get("radii").filter(|v| !v.is_null()) {
                 let arr = radii_val.as_array().ok_or_else(|| {
                     AiError::InvalidArguments("'radii' must be an array of numbers".into())
@@ -251,9 +265,9 @@ pub(super) fn execute(
                     let r = item.as_f64().ok_or_else(|| {
                         AiError::InvalidArguments(format!("'radii[{i}]' must be a number"))
                     })? as f32;
-                    if !r.is_finite() || r <= 0.001 {
+                    if !r.is_finite() || r < min_radius {
                         return Err(AiError::InvalidArguments(format!(
-                            "'radii[{i}]' must be finite and > 0.001"
+                            "'radii[{i}]' must be finite and >= {min_radius}"
                         )));
                     }
                     rs.push(r);
@@ -269,9 +283,9 @@ pub(super) fn execute(
                             let r = v.as_f64().ok_or_else(|| {
                                 AiError::InvalidArguments(format!("'{key}' must be a number"))
                             })? as f32;
-                            if !r.is_finite() || r <= 0.001 {
+                            if !r.is_finite() || r < min_radius {
                                 return Err(AiError::InvalidArguments(format!(
-                                    "'{key}' must be finite and > 0.001"
+                                    "'{key}' must be finite and >= {min_radius}"
                                 )));
                             }
                             Ok(r)

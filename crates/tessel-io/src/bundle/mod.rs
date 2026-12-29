@@ -1,8 +1,11 @@
 pub mod asset;
 pub mod codec;
 pub mod converter;
+pub mod doctor;
 pub mod export;
 pub mod import;
+pub mod link;
+pub mod manifest;
 pub mod schema;
 pub mod studio;
 
@@ -25,6 +28,9 @@ pub use codec::{
 pub use converter::{
     cleanup_legacy_palette, convert_legacy_tessel, LegacyConversionOptions, LegacyConversionReport,
 };
+pub use doctor::{
+    check_external_links_in_scene, diagnose_studio_bundle_on_disk, repair_studio_bundle_on_disk,
+};
 pub use export::{
     export_modular_group_bytes, export_modular_studio, GodotGroupManifestEntry,
     GodotStudioManifest, GodotVisibilityRange, ModularExportFormat, ModularExportOptions,
@@ -36,7 +42,21 @@ pub use import::{
     ModuleImportOptions, ModuleImportReport, ModuleImportTarget, PreparedModuleImport,
     MAX_MODULAR_POLY_TRIANGLES,
 };
-pub use studio::{load_studio_bundle, save_studio_bundle, save_studio_bundle_and_mark_clean};
+pub use link::{
+    compute_asset_bundle_fingerprint, link_module_into_scene, localize_linked_module_in_scene,
+    reload_linked_modules_in_scene, LinkModuleOptions, LinkModuleReport, LocalizeModuleReport,
+    ReloadLinkedModulesReport, ReloadedLinkedGroupEntry,
+};
+pub use manifest::{
+    build_studio_canonical_manifest, decode_studio_manifest_json, encode_studio_manifest_json,
+    StudioCanonicalManifest, StudioManifestAnimEntry, StudioManifestGroupEntry,
+    StudioManifestItemEntry, StudioManifestLinkedModule, STUDIO_MANIFEST_FILENAME,
+    STUDIO_MANIFEST_FORMAT, STUDIO_MANIFEST_SCHEMA_VERSION,
+};
+pub use studio::{
+    load_studio_bundle, load_studio_bundle_streaming, save_studio_bundle,
+    save_studio_bundle_and_mark_clean, stream_reload_studio_group,
+};
 
 /// Distinguishes standalone `.tessel` asset bundles from modular `.tesselstudio` assemblies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -118,6 +138,7 @@ pub struct BundleSaveReport {
     pub removed_files: usize,
     pub total_bytes_written: usize,
     pub commit_seq: u64,
+    pub manifest_written: bool,
 }
 
 /// Result returned by the primary modular v3 bundle loader (`load_modular_bundle`).

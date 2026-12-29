@@ -63,6 +63,17 @@ impl OffscreenRenderer for StubOffscreenRenderer {
         self.calls.push("turntable".into());
         Ok(json!({ "ok": true, "stub": true }))
     }
+
+    fn render_queue_content(
+        &mut self,
+        _scene: &SceneState,
+        _allowed_export_dir: &Path,
+        _args: &Value,
+        _active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    ) -> Result<Value, AiError> {
+        self.calls.push("render_queue".into());
+        Ok(json!([{ "type": "text", "text": "stub-render-queue-ok" }]))
+    }
 }
 
 #[test]
@@ -239,6 +250,112 @@ fn sr7_without_gpu_feature_mcp_fails_closed_with_renderer_unavailable() {
     let err: Value =
         serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(err["code"], "RENDERER_UNAVAILABLE");
+}
+
+#[test]
+fn er3_issue11_session_mode_in_inspect_and_scene_summary() {
+    use crate::mcp::{dispatch_mcp_message_with_options, McpDispatchOptions, McpSessionMode};
+
+    let dir = std::env::temp_dir().join("tessel_er3_session_mode_test");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+
+    for (mode, expected) in [
+        (McpSessionMode::Headless, "headless"),
+        (McpSessionMode::LiveGui, "live_gui"),
+    ] {
+        // 1. scene_node(action="inspect") exposes session_mode at top-level and inside scene.
+        let inspect_resp = dispatch_mcp_message_with_options(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "scene_node",
+                    "arguments": { "action": "inspect", "include_palette": false }
+                }
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+            McpDispatchOptions {
+                session_mode: mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(inspect_resp["result"]["isError"], false);
+        let inspect_body: Value = serde_json::from_str(
+            inspect_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inspect_body["session_mode"], expected);
+        assert_eq!(inspect_body["scene"]["session_mode"], expected);
+
+        // 2. summary_only=true also preserves session_mode.
+        let compact_resp = dispatch_mcp_message_with_options(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "scene_node",
+                    "arguments": { "action": "inspect", "summary_only": true, "include_palette": false }
+                }
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+            McpDispatchOptions {
+                session_mode: mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let compact_body: Value = serde_json::from_str(
+            compact_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compact_body["session_mode"], expected);
+        assert_eq!(compact_body["scene"]["session_mode"], expected);
+
+        // 3. tessel://scene/summary resource includes session_mode.
+        let res_resp = dispatch_mcp_message_with_options(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/read",
+                "params": { "uri": "tessel://scene/summary" }
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+            McpDispatchOptions {
+                session_mode: mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let summary_body: Value =
+            serde_json::from_str(res_resp["result"]["contents"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(summary_body["session_mode"], expected);
+    }
+
+    // 4. Headless validator accepts draw_labels=true and rejects non-boolean draw_labels.
+    assert!(
+        validate_screenshot_grid_args_headless(&scene, &json!({ "draw_labels": true })).is_ok()
+    );
+    assert!(
+        validate_screenshot_grid_args_headless(&scene, &json!({ "draw_labels": "yes" })).is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "gpu-render")]
@@ -455,5 +572,69 @@ mod gpu_tests {
             .decode(&b64)
             .unwrap();
         assert!(decoded.starts_with(b"RIFF") && &decoded[8..12] == b"WEBP");
+    }
+
+    #[test]
+    fn er3_issue11_screenshot_grid_draw_labels_and_resolved_pose_metadata() {
+        let mut scene = SceneState::new();
+        let mut history = tessel_core::HistoryStack::new();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::CreatePrimitiveMesh {
+                    name: "PoseBox".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 2.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        let node_id = scene.selected_node.unwrap();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::SetNodeTransform {
+                    node_id,
+                    transform: tessel_core::Transform {
+                        translation: glam::Vec3::new(3.0, 1.0, -2.0),
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+
+        let parsed = parse_screenshot_grid_args(
+            &scene,
+            &json!({
+                "cell_width": 160,
+                "cell_height": 120,
+                "draw_labels": true
+            }),
+        )
+        .unwrap();
+        assert!(parsed.draw_labels);
+        assert_eq!(parsed.base_target, [3.0, 2.0, -2.0]);
+        assert!(parsed.base_distance > 1.0);
+        let (bmin, bmax) = parsed
+            .world_aabb
+            .expect("visible scene must resolve world_aabb");
+        assert_eq!(bmin, [2.0, 1.0, -3.0]);
+        assert_eq!(bmax, [4.0, 3.0, -1.0]);
+
+        let labels: Vec<String> = parsed.views.iter().map(|v| v.label.clone()).collect();
+        let summary = super::gpu_render::build_screenshot_grid_summary_json(
+            &parsed, 320, 240, 160, 120, false, false, &labels,
+        );
+        assert_eq!(summary["ok"], true);
+        assert_eq!(summary["draw_labels"], true);
+        assert_eq!(summary["target"], json!([3.0, 2.0, -2.0]));
+        assert!(summary["distance"].as_f64().unwrap() > 1.0);
+        assert_eq!(summary["world_aabb"]["min"], json!([2.0, 1.0, -3.0]));
+        assert_eq!(summary["world_aabb"]["max"], json!([4.0, 3.0, -1.0]));
+        let poses = summary["view_poses"].as_array().unwrap();
+        assert_eq!(poses.len(), 4);
+        assert_eq!(poses[0]["label"], "front");
+        assert_eq!(poses[0]["target"], json!([3.0, 2.0, -2.0]));
+        assert!(poses[0]["distance"].as_f64().unwrap() > 1.0);
     }
 }

@@ -96,6 +96,7 @@ pub(super) fn execute(
         | "mesh_bevel"
         | "mesh_smooth_subdivide"
         | "mesh_decimate"
+        | "mesh_convert_poly_tier"
         | "mesh_cleanup"
         | "mesh_add_modifier"
         | "mesh_validate_topology"

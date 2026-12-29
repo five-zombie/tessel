@@ -18,6 +18,11 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
     match name {
         // Explicit View Renderer state/helper toggle (allows exiting read-only lock or switching helper).
         "viewport_set_view_renderer"
+        // Read-only walkthrough physics capsule control & telemetry (Issue #34, WT2).
+        | "viewport_get_walkthrough_state"
+        | "viewport_walkthrough_teleport"
+        | "viewport_walkthrough_move"
+        | "viewport_walkthrough_follow_path"
         // Read-only scene, geometry, voxel, pixel, and character inspection tools.
         | "scene_inspect"
         | "scene_inspect_clip"
@@ -25,6 +30,12 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         | "scene_list_lights"
         | "scene_raycast"
         | "scene_check_overlaps"
+        | "scene_measure_distance"
+        | "scene_check_collision"
+        | "scene_measure_angle"
+        | "scene_measure_corners"
+        | "scene_sweep_collision"
+        | "scene_measure_geometry"
         | "scene_diff"
         | "scene_causal_trace"
         | "scene_causal_impact"
@@ -69,7 +80,11 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         | "viewport_render_bookmarks"
         | "viewport_screenshot_read_chunk"
         | "viewport_render_turntable_gif"
+        | "viewport_solo_group"
+        | "viewport_set_section_plane"
+        | "viewport_render_queue"
         // Non-mutating project/workspace read or export tools.
+        | "project_describe_tiers"
         | "project_save"
         | "project_export"
         | "project_prefab_save"
@@ -94,6 +109,28 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
         }
+        "project_studio_doctor" => !args
+            .get("repair")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "scene_scenario" => matches!(
+            args.get("action")
+                .or_else(|| args.get("scenario_action"))
+                .and_then(Value::as_str),
+            None | Some("list") | Some("apply") | Some("reset")
+        ),
+        "character_scope_rig" => matches!(
+            args.get("action")
+                .or_else(|| args.get("rig_action"))
+                .and_then(Value::as_str),
+            Some("list")
+        ),
+        "scene_sequencer" => matches!(
+            args.get("action")
+                .or_else(|| args.get("sequencer_action"))
+                .and_then(Value::as_str),
+            None | Some("inspect")
+        ),
         _ => false,
     }
 }
@@ -116,6 +153,176 @@ pub(super) fn enforce_view_renderer_guard(
     Err(AiError::Core(CoreError::ViewRendererReadOnly))
 }
 
+/// Centralized locked node/group pre-guard (`TS1`), failing fast before expensive tool
+/// computation when any targeted node, ancestor, or owning studio group is locked.
+pub(super) fn enforce_locked_guard(
+    name: &str,
+    args: &Value,
+    scene: &SceneState,
+    explicit_group_path: Option<&GroupPath>,
+) -> Result<(), AiError> {
+    if !scene.has_any_locked_node_or_group() {
+        return Ok(());
+    }
+    if is_allowed_in_view_renderer(name, args)
+        || matches!(
+            name,
+            "scene_set_node_locked"
+                | "scene_set_group_locked"
+                | "scene_set_group_load_state"
+                | "scene_select_node"
+                | "project_new"
+                | "project_open"
+                | "project_restore"
+                | "project_convert_legacy"
+                | "project_studio_doctor"
+                | "scene_scenario"
+                | "history_undo"
+                | "history_redo"
+                | "tessel_change_history"
+                | "tessel_change"
+                | "scene_batch"
+        )
+    {
+        return Ok(());
+    }
+    if name == "scene_clear" {
+        return Err(AiError::Core(CoreError::LockedNodeOrGroup(
+            "cannot clear scene while locked nodes or studio groups exist".into(),
+        )));
+    }
+    if let Some(gp) = explicit_group_path {
+        if scene.is_group_effectively_locked(gp) {
+            return Err(AiError::Core(CoreError::LockedNodeOrGroup(format!(
+                "studio group '{}' is locked",
+                gp.as_str()
+            ))));
+        }
+    }
+    for key in ["group_path", "parent_group_path", "target_group_path"] {
+        if let Some(raw) = args.get(key).and_then(Value::as_str) {
+            if let Ok(gp) = GroupPath::new(raw.trim()) {
+                if scene.is_group_effectively_locked(&gp) {
+                    return Err(AiError::Core(CoreError::LockedNodeOrGroup(format!(
+                        "studio group '{}' is locked",
+                        gp.as_str()
+                    ))));
+                }
+            }
+        }
+    }
+    if name == "scene_resolve_collision" {
+        if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        let move_target = args
+            .get("move_target")
+            .and_then(Value::as_str)
+            .unwrap_or("source")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(move_target.as_str(), "source" | "split") {
+            let locked_src = resolve_optional_single_node_id(args, "node_id", "node_name", scene)
+                .ok()
+                .flatten()
+                .or(scene.selected_node)
+                .filter(|&nid| scene.is_node_effectively_locked(nid));
+            if let Some(nid) = locked_src {
+                return Err(AiError::Core(CoreError::LockedNodeOrGroup(format!(
+                    "node {} is locked",
+                    nid.0
+                ))));
+            }
+        }
+        if matches!(move_target.as_str(), "target" | "split") {
+            let locked_tgt =
+                resolve_optional_single_node_id(args, "target_node_id", "target_node_name", scene)
+                    .ok()
+                    .flatten()
+                    .filter(|&tid| scene.is_node_effectively_locked(tid));
+            if let Some(tid) = locked_tgt {
+                return Err(AiError::Core(CoreError::LockedNodeOrGroup(format!(
+                    "target node {} is locked",
+                    tid.0
+                ))));
+            }
+        }
+        return Ok(());
+    }
+    if name == "scene_align_angle" && args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    if let Some(nid) = resolve_target_node_for_guard(args, scene) {
+        if scene.is_node_effectively_locked(nid) {
+            return Err(AiError::Core(CoreError::LockedNodeOrGroup(format!(
+                "node {} is locked",
+                nid.0
+            ))));
+        }
+    }
+    if let Ok(Some(pid)) =
+        resolve_optional_single_node_id(args, "parent_node_id", "parent_node_name", scene)
+    {
+        if scene.is_node_effectively_locked(pid) {
+            return Err(AiError::Core(CoreError::LockedNodeOrGroup(format!(
+                "parent node {} is locked",
+                pid.0
+            ))));
+        }
+    }
+    if matches!(
+        name,
+        "scene_delete_node"
+            | "scene_set_node_transform"
+            | "set_node_transform"
+            | "scene_set_parent"
+            | "scene_set_node_visibility"
+    ) {
+        if let Ok(ids) = super::helpers::resolve_multi_node_ids(args, scene, false) {
+            for nid in ids {
+                if scene.is_node_effectively_locked(nid) {
+                    return Err(AiError::Core(CoreError::LockedNodeOrGroup(format!(
+                        "node {} is locked",
+                        nid.0
+                    ))));
+                }
+            }
+        }
+    }
+    // Check default target ChildGroup for creation tools in `.tesselstudio`.
+    let target_node = resolve_target_node_for_guard(args, scene);
+    if matches!(
+        classify_tool_type_requirement(name, target_node.is_some()),
+        ToolTypeRequirement::CreateKind(_)
+    ) && explicit_group_path.is_none()
+        && scene.is_studio_workspace()
+    {
+        if let Some(sel_gp) = scene
+            .selected_node
+            .and_then(|nid| tessel_core::resolve_studio_child_group_for_node(scene, nid))
+        {
+            if scene.is_group_effectively_locked(&sel_gp) {
+                return Err(AiError::Core(CoreError::LockedNodeOrGroup(format!(
+                    "target studio Child Group '{}' is locked",
+                    sel_gp.as_str()
+                ))));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Post-execution studio invariant verifier (`TS1`) run inside the centralized mutation gate
+/// before committing any transaction.
+pub(super) fn post_validate_studio_invariants(scene: &SceneState) -> Result<(), AiError> {
+    if !scene.studio_workspace {
+        return Ok(());
+    }
+    tessel_core::validate_studio_hierarchy(scene)?;
+    tessel_core::validate_studio_unique_sibling_names(scene)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolTypeRequirement {
     None,
@@ -133,7 +340,9 @@ fn classify_tool_type_requirement(name: &str, has_target_node: bool) -> ToolType
             ToolTypeRequirement::CreateKind(NodeKind::VoxelVolume)
         }
         "pixel_convert_to_voxel" => ToolTypeRequirement::CrossMediumConvert(NodeKind::VoxelVolume),
-        "voxel_convert_to_lowpoly" => ToolTypeRequirement::CrossMediumConvert(NodeKind::PolyMesh),
+        "voxel_convert_to_lowpoly" | "voxel_convert_to_poly" => {
+            ToolTypeRequirement::CrossMediumConvert(NodeKind::PolyMesh)
+        }
         "scene_create_group" => ToolTypeRequirement::CreateKind(NodeKind::Group),
         "scene_add_light" | "scene_apply_three_point_lighting" => {
             ToolTypeRequirement::CreateKind(NodeKind::Light)
@@ -797,19 +1006,24 @@ pub(super) fn enforce_type_file_guard(
                 }
             }
             if let Some(gp) = explicit_group_path {
-                if scene.is_studio_workspace() && !gp.is_studio_direct_child_group() {
+                if scene.is_studio_workspace()
+                    && !gp.is_studio_direct_child_group()
+                    && !gp.is_studio_main_group()
+                {
                     return Err(AiError::Core(CoreError::StudioHierarchyViolation(format!(
-                        "cross-medium conversion target '{}' must be a Child Group ('group-scenes/<main>/<child>')",
+                        "cross-medium conversion target '{}' must be a registered Child Group ('group-scenes/<main>/<child>') or Main Group ('group-scenes/<main>')",
                         gp.as_str()
                     ))));
                 }
-                if let Some(entry) = scene.render_refs.get(gp) {
-                    if !entry.type_file.allows_node_kind(dest_kind) {
-                        return Err(AiError::Core(CoreError::GroupTypeMismatch {
-                            group_path: gp.to_string(),
-                            expected: entry.type_file.to_string(),
-                            kind: dest_kind,
-                        }));
+                if gp.is_studio_direct_child_group() || gp.is_single_asset_root() {
+                    if let Some(entry) = scene.render_refs.get(gp) {
+                        if !entry.type_file.allows_node_kind(dest_kind) {
+                            return Err(AiError::Core(CoreError::GroupTypeMismatch {
+                                group_path: gp.to_string(),
+                                expected: entry.type_file.to_string(),
+                                kind: dest_kind,
+                            }));
+                        }
                     }
                 }
             }
@@ -982,7 +1196,7 @@ pub(super) fn wrap_node_creation_command(
         })
         .ok_or_else(|| {
             AiError::Core(CoreError::StudioHierarchyViolation(
-                "TesselStudio requires creating objects inside a registered Child Group ('group-scenes/<main>/<child>'); select a Child Group or pass group_path via tessel_change".into(),
+                "TesselStudio requires creating objects inside a registered Child Group ('group-scenes/<main>/<child>'); select a Child Group or pass group_path directly (or via tessel_change)".into(),
             ))
         })?;
     Ok(tessel_core::Command::CreateInStudioChildGroup {
@@ -1032,8 +1246,28 @@ pub(super) fn execute_studio_conversion(
         )?;
         return Ok(());
     }
+    if let Some(main_gp) = target_group.filter(|gp| gp.is_studio_main_group()) {
+        let child_gp = tessel_core::next_unique_studio_group_path(scene, Some(main_gp), base_name)?;
+        history.execute(
+            scene,
+            tessel_core::Command::Transaction(vec![
+                tessel_core::Command::CreateStudioGroup {
+                    group_path: child_gp.clone(),
+                    name: child_gp.leaf().to_string(),
+                    type_file: dest_type_file,
+                    transform: tessel_core::Transform::default(),
+                },
+                tessel_core::Command::CreateInStudioChildGroup {
+                    child_group_path: child_gp,
+                    parent_node: None,
+                    command: Box::new(cmd),
+                },
+            ]),
+        )?;
+        return Ok(());
+    }
     let main_gp = tessel_core::next_unique_studio_group_path(scene, None, base_name)?;
-    let child_gp = main_gp.join("items")?;
+    let child_gp = tessel_core::next_unique_studio_group_path(scene, Some(&main_gp), "items")?;
     history.execute(
         scene,
         tessel_core::Command::Transaction(vec![
@@ -1045,7 +1279,7 @@ pub(super) fn execute_studio_conversion(
             },
             tessel_core::Command::CreateStudioGroup {
                 group_path: child_gp.clone(),
-                name: "items".to_string(),
+                name: child_gp.leaf().to_string(),
                 type_file: dest_type_file,
                 transform: tessel_core::Transform::default(),
             },

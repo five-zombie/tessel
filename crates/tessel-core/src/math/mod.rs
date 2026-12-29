@@ -24,6 +24,7 @@ pub mod ray;
 pub mod sdf_cutout;
 pub mod spatial2d;
 pub mod spatial3d;
+pub mod spatial_geometry;
 pub mod surface_deform;
 pub mod surface_relief;
 pub mod terrain;
@@ -141,6 +142,24 @@ pub use spatial3d::{
     transform_aabb_finite, voxel_occupancy_ratio, Aabb3, AutoFrameCamera, BoundingSphere,
     ClearanceReport, Frustum3, MeshVolumeReport, NearestNeighborReport, Obb3,
     SpatialDistributionClass, SpatialHashGrid3D,
+};
+pub use spatial_geometry::{
+    check_mesh_collision, check_obb_collision, closest_point_on_triangle_detailed,
+    closest_points_segments_3d, closest_points_triangles_3d, compute_align_angle_rotation,
+    compute_collision_resolution, compute_match_plane_rotation, compute_pca_mesh,
+    compute_pca_points, fit_tight_obb_mesh, fit_tight_obb_points, measure_angle_segments,
+    measure_angle_three_points, measure_angle_vectors, measure_dihedral_angle,
+    measure_mesh_distance, measure_mesh_faces_dihedral, measure_mesh_geometry,
+    measure_obb_pair_corners_and_edges, measure_point_to_mesh_distance, measure_poly_mesh_geometry,
+    measure_relative_orientation, obb_corners, obb_edges, obb_overlap_volume, point_in_closed_mesh,
+    sweep_mesh_collision, sweep_mesh_collision_with_options, triangle_triangle_intersection_3d,
+    winding_number_mesh, AngleReport, CollisionContact, CollisionMode, CollisionReport,
+    CollisionResolutionReport, DihedralAngleReport, GeometryMetricsReport, MeshDistanceReport,
+    ObbCornerPairDistance, ObbEdge, ObbEdgePairDistance, ObbPairMeasurements, PcaBasis3D,
+    PointMeshDistanceReport, RelativeOrientationReport, SpatialMesh, SpatialRelation,
+    SpatialTriangle, SupportPolygonReport, SweepCollisionReport, SweepMotion, SweepOptions,
+    TightObbReport, TriangleClosestPoint, TriangleFeature, TriangleIntersection3D,
+    TrianglePairClosest, OBB_EDGE_INDICES,
 };
 pub use surface_deform::{
     bevel_cube_normal, bevel_cube_normal_with_k, bevel_cube_point, beveled_cube_triangle_count,

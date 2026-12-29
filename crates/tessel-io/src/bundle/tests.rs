@@ -15,9 +15,11 @@ use zip::{CompressionMethod, DateTime, ZipWriter};
 
 use crate::bundle::codec::{compress_zstd, decompress_zstd_bounded, encode_msgpack_named};
 use crate::bundle::{
-    convert_legacy_tessel, inspect_bundle_kind, load_asset_bundle, load_modular_bundle,
-    load_studio_bundle, save_asset_bundle, save_modular_bundle, save_studio_bundle,
+    convert_legacy_tessel, decode_studio_manifest_json, diagnose_studio_bundle_on_disk,
+    inspect_bundle_kind, load_asset_bundle, load_modular_bundle, load_studio_bundle,
+    repair_studio_bundle_on_disk, save_asset_bundle, save_modular_bundle, save_studio_bundle,
     save_studio_bundle_and_mark_clean, BundleKind, LegacyConversionOptions, SaveBundleOptions,
+    STUDIO_MANIFEST_FILENAME,
 };
 use crate::error::IoError;
 use crate::project::{save_tessel_project_atomic, save_tessel_project_with_thumbnail};
@@ -2405,6 +2407,897 @@ fn pn2_bundle_canonical_poly_write_and_legacy_msgpack_alias_roundtrip() {
     assert_eq!(loaded.scene.active_mode, tessel_core::AppMode::Poly);
     assert_eq!(loaded.scene.nodes[&mesh_id].kind, NodeKind::PolyMesh);
     assert!(loaded.scene.lowpoly_meshes.contains_key(&mesh_id));
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn ts2_canonical_manifest_determinism_dirty_group_save_locks_and_on_disk_doctor() {
+    use tessel_core::{Command, GroupPath, GroupTypeFile, HistoryStack, PrimitiveKind, Transform};
+
+    let work_dir = unique_test_dir("ts2_doctor_manifest");
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    history
+        .execute(&mut scene, Command::SetStudioWorkspace(true))
+        .unwrap();
+
+    let main_a = GroupPath::studio_group("zone_a").unwrap();
+    let child_a = main_a.join("props").unwrap();
+    let main_b = GroupPath::studio_group("zone_b").unwrap();
+    let child_b = main_b.join("props").unwrap();
+    for (gp, name) in [
+        (&main_a, "ZoneA"),
+        (&child_a, "PropsA"),
+        (&main_b, "ZoneB"),
+        (&child_b, "PropsB"),
+    ] {
+        history
+            .execute(
+                &mut scene,
+                Command::CreateStudioGroup {
+                    group_path: gp.clone(),
+                    name: name.into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+    }
+
+    history
+        .execute(
+            &mut scene,
+            Command::CreateInStudioChildGroup {
+                child_group_path: child_a.clone(),
+                parent_node: None,
+                command: Box::new(Command::CreatePrimitiveMesh {
+                    name: "CrateA".into(),
+                    kind: PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: PaletteIndex::DEFAULT_ACTIVE,
+                }),
+            },
+        )
+        .unwrap();
+    let crate_a_id = scene.selected_node.unwrap();
+
+    history
+        .execute(
+            &mut scene,
+            Command::CreateInStudioChildGroup {
+                child_group_path: child_b.clone(),
+                parent_node: None,
+                command: Box::new(Command::CreatePrimitiveMesh {
+                    name: "CrateB".into(),
+                    kind: PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: PaletteIndex::DEFAULT_ACTIVE,
+                }),
+            },
+        )
+        .unwrap();
+    let crate_b_id = scene.selected_node.unwrap();
+
+    // Lock crate_a and main_a to verify lock persistence across save/load and canonical manifest.
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeLocked {
+                node_id: crate_a_id,
+                locked: true,
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::SetGroupLocked {
+                group_path: main_a.clone(),
+                locked: true,
+            },
+        )
+        .unwrap();
+
+    // 1. Byte-for-byte deterministic `studio/manifest.json` across two independent saves.
+    let bundle_1 = work_dir.join("det_1.tesselstudio");
+    let bundle_2 = work_dir.join("det_2.tesselstudio");
+    let rep1 = save_studio_bundle(&bundle_1, &scene, &SaveBundleOptions::default()).unwrap();
+    let rep2 = save_studio_bundle(&bundle_2, &scene, &SaveBundleOptions::default()).unwrap();
+    assert!(rep1.manifest_written && rep2.manifest_written);
+    let m1 = fs::read(bundle_1.join("studio").join(STUDIO_MANIFEST_FILENAME)).unwrap();
+    let m2 = fs::read(bundle_2.join("studio").join(STUDIO_MANIFEST_FILENAME)).unwrap();
+    assert_eq!(
+        m1, m2,
+        "studio/manifest.json must be byte-for-byte deterministic"
+    );
+    assert!(m1.ends_with(b"\n"));
+    let parsed = decode_studio_manifest_json(&m1).unwrap();
+    assert_eq!(parsed.group_count, 4);
+    assert!(parsed.locked_nodes.contains(&crate_a_id.0));
+    assert!(parsed.groups["group-scenes/zone_a"].locked);
+
+    // Reload preserves `locked_nodes` and `RenderRefEntry::locked`.
+    let loaded = load_studio_bundle(&bundle_1).unwrap();
+    assert!(loaded.scene.is_node_locked(crate_a_id));
+    assert!(loaded.scene.render_refs[&main_a].locked);
+
+    // 2. Atomic incremental dirty-group save skips clean groups in O(1) and writes only dirty group.
+    let bundle_inc = work_dir.join("incremental.tesselstudio");
+    let first = save_studio_bundle_and_mark_clean(
+        &bundle_inc,
+        &mut scene,
+        &SaveBundleOptions::incremental_dirty_only(),
+    )
+    .unwrap();
+    assert_eq!(first.written_groups, 4);
+
+    // Modify ONLY `crate_b` inside `zone_b/props`.
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeTransform {
+                node_id: crate_b_id,
+                transform: Transform {
+                    translation: Vec3::new(3.0, 0.0, 0.0),
+                    ..Transform::default()
+                },
+            },
+        )
+        .unwrap();
+    let second = save_studio_bundle_and_mark_clean(
+        &bundle_inc,
+        &mut scene,
+        &SaveBundleOptions::incremental_dirty_only(),
+    )
+    .unwrap();
+    assert_eq!(second.written_groups, 1);
+    assert_eq!(second.skipped_groups, 3);
+    assert_eq!(second.written_items, 1);
+    assert_eq!(second.commit_seq, 2);
+
+    // 3. On-disk bundle doctor detects missing manifest, corrupt type_file, and repairs atomically.
+    let manifest_p = bundle_inc.join("studio").join(STUDIO_MANIFEST_FILENAME);
+    fs::remove_file(&manifest_p).unwrap();
+    let tf_p = bundle_inc
+        .join("group-scenes")
+        .join("zone_b")
+        .join("props")
+        .join("type_file");
+    fs::write(&tf_p, "pixel\n").unwrap();
+
+    let diag = diagnose_studio_bundle_on_disk(&bundle_inc, Some(&work_dir)).unwrap();
+    assert!(!diag.healthy);
+    assert!(diag
+        .issues
+        .iter()
+        .any(|i| i.kind == tessel_core::StudioDoctorIssueKind::ManifestDrift));
+    assert!(diag
+        .issues
+        .iter()
+        .any(|i| i.kind == tessel_core::StudioDoctorIssueKind::GroupTypeMismatch));
+
+    let (repaired, saved_opt) = repair_studio_bundle_on_disk(&bundle_inc, Some(&work_dir)).unwrap();
+    assert!(repaired.healthy, "issues: {:?}", repaired.issues);
+    assert!(repaired.repaired_count >= 2);
+    assert!(saved_opt.is_some());
+    assert!(manifest_p.is_file());
+    assert!(load_studio_bundle(&bundle_inc).is_ok());
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn ts3_linked_module_non_destructive_overrides_reload_localize_and_doctor() {
+    use crate::bundle::{
+        link_module_into_scene, localize_linked_module_in_scene, reload_linked_modules_in_scene,
+        LinkModuleOptions, ModuleImportOptions, ModuleImportTarget,
+    };
+    use tessel_core::{
+        Command, GroupPath, GroupTypeFile, HistoryStack, LinkedModuleOverride,
+        NodeMaterialOverride, PrimitiveKind, Transform,
+    };
+
+    let work_dir = unique_test_dir("ts3_linked_modules");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. Author standalone external `.tessel` (v3) bundle `chair.tessel`.
+    let chair_dir = work_dir.join("chair.tessel");
+    let mut chair_scene = SceneState::new();
+    Command::CreatePrimitiveMesh {
+        name: "ChairSeat".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::DEFAULT_ACTIVE,
+    }
+    .apply(&mut chair_scene)
+    .unwrap();
+    save_asset_bundle(
+        &chair_dir,
+        &chair_scene,
+        &SaveBundleOptions::default().with_asset_type_file(GroupTypeFile::LowPoly),
+    )
+    .unwrap();
+    let original_chair_meta = fs::read(chair_dir.join("meta")).unwrap();
+
+    // 2. Link `chair.tessel` into a fresh `.tesselstudio` scene with non-destructive overrides.
+    let mut studio = SceneState::new();
+    let mut history = HistoryStack::new();
+    history
+        .execute(&mut studio, Command::SetStudioWorkspace(true))
+        .unwrap();
+
+    let override_tr = Transform {
+        translation: Vec3::new(5.0, 0.0, 2.0),
+        ..Transform::default()
+    };
+    let override_mat = NodeMaterialOverride {
+        color_tint: [1.5, 0.4, 0.2],
+        roughness_offset: 0.2,
+        ..NodeMaterialOverride::default()
+    };
+    let link_rep = link_module_into_scene(
+        &mut studio,
+        Some(&mut history),
+        &chair_dir,
+        &LinkModuleOptions {
+            import: ModuleImportOptions {
+                target: ModuleImportTarget::Studio,
+                group_name_override: Some("lobby".into()),
+                child_group_name_override: Some("chair_a".into()),
+                ..Default::default()
+            },
+            relative_source_path: "chair.tessel".into(),
+            overrides: LinkedModuleOverride {
+                transform: Some(override_tr),
+                visible: Some(false),
+                material_override: Some(override_mat),
+                variant: Some("oak".into()),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(link_rep.group_path, "group-scenes/lobby/chair_a");
+    assert_eq!(link_rep.variant.as_deref(), Some("oak"));
+    // Source `.tessel` must never be mutated by linking.
+    assert_eq!(
+        fs::read(chair_dir.join("meta")).unwrap(),
+        original_chair_meta
+    );
+
+    let child_gp = GroupPath::new(&link_rep.group_path).unwrap();
+    let root_id = studio.render_refs[&child_gp].root_node_id.unwrap();
+    assert_eq!(
+        studio.nodes[&root_id].transform.translation,
+        Vec3::new(5.0, 0.0, 2.0)
+    );
+    assert!(!studio.nodes[&root_id].visible);
+    assert_eq!(
+        studio.node_extras[&root_id]
+            .get("linked_variant")
+            .map(String::as_str),
+        Some("oak")
+    );
+    let mesh_id = studio.render_refs[&child_gp]
+        .member_node_ids
+        .iter()
+        .copied()
+        .find(|id| studio.lowpoly_meshes.contains_key(id))
+        .unwrap();
+    assert_eq!(studio.node_material_overrides[&mesh_id], override_mat);
+
+    // 3. Save & reload `.tesselstudio` -> `linked_module` persists in `studio/ref` and `studio/manifest.json`!
+    let studio_dir = work_dir.join("assembly.tesselstudio");
+    save_studio_bundle(&studio_dir, &studio, &SaveBundleOptions::default()).unwrap();
+    let manifest_bytes =
+        fs::read(studio_dir.join("studio").join(STUDIO_MANIFEST_FILENAME)).unwrap();
+    let manifest = decode_studio_manifest_json(&manifest_bytes).unwrap();
+    assert_eq!(
+        manifest.groups["group-scenes/lobby/chair_a"]
+            .linked_module
+            .as_ref()
+            .map(|m| m.source_path.as_str()),
+        Some("chair.tessel")
+    );
+    let mut reloaded_studio = load_studio_bundle(&studio_dir).unwrap().scene;
+    assert!(reloaded_studio.render_refs[&child_gp]
+        .linked_module
+        .is_some());
+
+    // 4. Reload when source is unchanged -> O(1) skip (`unchanged_count == 1`).
+    let noop = reload_linked_modules_in_scene(
+        &mut reloaded_studio,
+        Some(&mut history),
+        &work_dir,
+        false,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(noop.unchanged_count, 1);
+    assert_eq!(noop.reloaded_count, 0);
+
+    // 5. Modify external `chair.tessel` (add a backrest mesh) and reload -> fresh geometry + overrides preserved!
+    Command::CreatePrimitiveMesh {
+        name: "ChairBackrest".into(),
+        kind: PrimitiveKind::Cube,
+        size: 0.8,
+        material: PaletteIndex::DEFAULT_ACTIVE,
+    }
+    .apply(&mut chair_scene)
+    .unwrap();
+    save_asset_bundle(
+        &chair_dir,
+        &chair_scene,
+        &SaveBundleOptions::default().with_asset_type_file(GroupTypeFile::LowPoly),
+    )
+    .unwrap();
+
+    let mut studio_hist = HistoryStack::new();
+    let rel_rep = reload_linked_modules_in_scene(
+        &mut reloaded_studio,
+        Some(&mut studio_hist),
+        &work_dir,
+        false,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(rel_rep.reloaded_count, 1);
+    assert_eq!(rel_rep.unchanged_count, 0);
+    let new_root = reloaded_studio.render_refs[&child_gp].root_node_id.unwrap();
+    assert_eq!(
+        reloaded_studio.nodes[&new_root].transform.translation,
+        Vec3::new(5.0, 0.0, 2.0)
+    );
+    assert!(!reloaded_studio.nodes[&new_root].visible);
+    let reloaded_meshes: Vec<_> = reloaded_studio.render_refs[&child_gp]
+        .member_node_ids
+        .iter()
+        .copied()
+        .filter(|id| reloaded_studio.lowpoly_meshes.contains_key(id))
+        .collect();
+    assert_eq!(reloaded_meshes.len(), 2);
+    for mid in &reloaded_meshes {
+        assert_eq!(reloaded_studio.node_material_overrides[mid], override_mat);
+    }
+
+    // Undo restores exact 1-mesh state; Redo restores 2-mesh state!
+    studio_hist.undo(&mut reloaded_studio).unwrap();
+    let undone_meshes = reloaded_studio.render_refs[&child_gp]
+        .member_node_ids
+        .iter()
+        .filter(|id| reloaded_studio.lowpoly_meshes.contains_key(id))
+        .count();
+    assert_eq!(undone_meshes, 1);
+    studio_hist.redo(&mut reloaded_studio).unwrap();
+    let redone_meshes = reloaded_studio.render_refs[&child_gp]
+        .member_node_ids
+        .iter()
+        .filter(|id| reloaded_studio.lowpoly_meshes.contains_key(id))
+        .count();
+    assert_eq!(redone_meshes, 2);
+
+    // 6. Localize detaches the link while preserving all 2 meshes & overrides!
+    let loc_rep =
+        localize_linked_module_in_scene(&mut reloaded_studio, Some(&mut studio_hist), &child_gp)
+            .unwrap();
+    assert_eq!(loc_rep.previous_source_path, "chair.tessel");
+    assert!(reloaded_studio.render_refs[&child_gp]
+        .linked_module
+        .is_none());
+    assert_eq!(
+        reloaded_studio.render_refs[&child_gp]
+            .member_node_ids
+            .iter()
+            .filter(|id| reloaded_studio.lowpoly_meshes.contains_key(id))
+            .count(),
+        2
+    );
+    // Undo localize re-attaches the link!
+    studio_hist.undo(&mut reloaded_studio).unwrap();
+    assert!(reloaded_studio.render_refs[&child_gp]
+        .linked_module
+        .is_some());
+
+    // 7. Missing external `.tessel` link is flagged by `studio_doctor` (`MissingExternalLink`).
+    fs::remove_dir_all(&chair_dir).unwrap();
+    let mut doc_report = tessel_core::diagnose_studio_scene(&reloaded_studio);
+    crate::bundle::check_external_links_in_scene(&reloaded_studio, &[&work_dir], &mut doc_report);
+    assert!(doc_report
+        .issues
+        .iter()
+        .any(|i| i.kind == tessel_core::StudioDoctorIssueKind::MissingExternalLink));
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn ts4_group_palette_namespacing_overflow_import_and_scenarios_bundle_roundtrip() {
+    use crate::bundle::{import_module_into_scene, ModuleImportOptions, ModuleImportTarget};
+    use tessel_core::{
+        Command, GroupPath, GroupTypeFile, HistoryStack, PaletteEntry, PrimitiveKind,
+        StudioScenario,
+    };
+
+    let work_dir = unique_test_dir("ts4_pal_scenario");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. Author external `.tessel` with a unique neon cyan color not present in the saturated studio palette.
+    let prop_dir = work_dir.join("neon_prop.tessel");
+    let mut prop_scene = SceneState::new();
+    let neon_color = Rgba8::rgb(12, 244, 233);
+    prop_scene.palette.set(
+        PaletteIndex::new(1).unwrap(),
+        PaletteEntry::matte("NeonCyan", neon_color),
+    );
+    Command::CreatePrimitiveMesh {
+        name: "NeonSign".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::new(1).unwrap(),
+    }
+    .apply(&mut prop_scene)
+    .unwrap();
+    save_asset_bundle(
+        &prop_dir,
+        &prop_scene,
+        &SaveBundleOptions::default().with_asset_type_file(GroupTypeFile::LowPoly),
+    )
+    .unwrap();
+
+    // 2. Saturate global studio palette to ALL 255 slots with warm shades!
+    let mut studio = SceneState::new();
+    let mut history = HistoryStack::new();
+    history
+        .execute(&mut studio, Command::SetStudioWorkspace(true))
+        .unwrap();
+    for raw in 1u8..=255 {
+        studio.palette.set(
+            PaletteIndex::new(raw).unwrap(),
+            PaletteEntry::matte(format!("Warm_{raw}"), Rgba8::rgb(200, raw, 10)),
+        );
+    }
+    assert_eq!(studio.palette.len(), 255);
+
+    // 3. Import `neon_prop.tessel` into `.tesselstudio` -> auto-namespaces into MainGroup palette with ZERO color loss!
+    let rep = import_module_into_scene(
+        &mut studio,
+        Some(&mut history),
+        &prop_dir,
+        &ModuleImportOptions {
+            target: ModuleImportTarget::Studio,
+            group_name_override: Some("cyber_zone".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let main_gp = GroupPath::studio_group("cyber_zone").unwrap();
+    assert!(studio.group_palettes.contains_key(&main_gp));
+    let imported_mesh_id = rep
+        .allocated_node_ids
+        .iter()
+        .copied()
+        .find(|id| studio.lowpoly_meshes.contains_key(id))
+        .unwrap();
+    let used_idx = studio.lowpoly_meshes[&imported_mesh_id].faces[0].material;
+    assert_eq!(
+        studio
+            .palette_entry_for_node(imported_mesh_id, used_idx)
+            .unwrap()
+            .color,
+        neon_color
+    );
+
+    // 4. Add Studio Scenario (`Sunset`), save `.tesselstudio`, reload, and verify manifest + roundtrip!
+    let mut sunset = StudioScenario::preset("sunset").unwrap();
+    sunset.group_visibility.insert(main_gp.clone(), false);
+    history
+        .execute(&mut studio, Command::UpsertStudioScenario(Box::new(sunset)))
+        .unwrap();
+    history
+        .execute(
+            &mut studio,
+            Command::SetActiveStudioScenario(Some("Sunset".into())),
+        )
+        .unwrap();
+
+    let studio_dir = work_dir.join("cyber_city.tesselstudio");
+    save_studio_bundle(&studio_dir, &studio, &SaveBundleOptions::default()).unwrap();
+    let manifest_bytes =
+        fs::read(studio_dir.join("studio").join(STUDIO_MANIFEST_FILENAME)).unwrap();
+    let manifest = decode_studio_manifest_json(&manifest_bytes).unwrap();
+    assert!(manifest
+        .group_palette_namespaces
+        .contains("group-scenes/cyber_zone"));
+    assert_eq!(manifest.active_scenario.as_deref(), Some("Sunset"));
+    assert!(manifest.scenarios.contains("Sunset"));
+
+    let reloaded = load_studio_bundle(&studio_dir).unwrap().scene;
+    assert_eq!(
+        reloaded
+            .palette_entry_for_node(imported_mesh_id, used_idx)
+            .unwrap()
+            .color,
+        neon_color
+    );
+    assert_eq!(
+        reloaded.studio_scenarios.active_scenario.as_deref(),
+        Some("Sunset")
+    );
+    assert_eq!(
+        reloaded.effective_scenario_visibility_for_node(imported_mesh_id),
+        Some(false)
+    );
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn ts5_multi_rig_studio_bundle_roundtrip_and_multi_skin_glb_parseback() {
+    use crate::bundle::{decode_studio_manifest_json, STUDIO_MANIFEST_FILENAME};
+    use crate::gltf::export_glb_bytes;
+    use crate::ExportPreset;
+    use tessel_core::{
+        CharacterRig, Command, GroupPath, GroupTypeFile, HistoryStack, MasterSequencerTarget,
+        MasterSequencerTrack, PaletteIndex, PrimitiveKind, SceneState, Transform,
+    };
+
+    let work_dir = unique_test_dir("ts5_multi_rig_bundle_glb");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let mut studio = SceneState::new();
+    let mut history = HistoryStack::new();
+    history
+        .execute(&mut studio, Command::SetStudioWorkspace(true))
+        .unwrap();
+
+    let main_a = GroupPath::studio_group("hero_a").unwrap();
+    let child_a = main_a.join("body").unwrap();
+    let main_b = GroupPath::studio_group("hero_b").unwrap();
+    let child_b = main_b.join("body").unwrap();
+    let main_stage = GroupPath::studio_group("stage").unwrap();
+    let child_stage = main_stage.join("floor").unwrap();
+
+    for (gp, label, x) in [
+        (&main_a, "HeroA", -2.0),
+        (&child_a, "BodyA", 0.0),
+        (&main_b, "HeroB", 2.0),
+        (&child_b, "BodyB", 0.0),
+        (&main_stage, "Stage", 0.0),
+        (&child_stage, "Floor", 0.0),
+    ] {
+        history
+            .execute(
+                &mut studio,
+                Command::CreateStudioGroup {
+                    group_path: gp.clone(),
+                    name: label.into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform {
+                        translation: glam::Vec3::new(x, 0.0, 0.0),
+                        ..Transform::default()
+                    },
+                },
+            )
+            .unwrap();
+    }
+
+    for (child, name) in [
+        (&child_a, "HeroAMesh"),
+        (&child_b, "HeroBMesh"),
+        (&child_stage, "StageFloor"),
+    ] {
+        history
+            .execute(
+                &mut studio,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: child.clone(),
+                    parent_node: None,
+                    command: Box::new(Command::CreatePrimitiveMesh {
+                        name: name.into(),
+                        kind: PrimitiveKind::Cube,
+                        size: 1.2,
+                        material: PaletteIndex::DEFAULT_ACTIVE,
+                    }),
+                },
+            )
+            .unwrap();
+    }
+
+    // Attach 2 independent scoped rigs + Master Sequencer tracks.
+    let mut rig_a = CharacterRig::biped_template();
+    for bone in &mut rig_a.bones {
+        if bone.parent.is_none() {
+            bone.rest_local.translation.x = -2.0;
+        }
+    }
+    let mut rig_b = CharacterRig::biped_template();
+    for bone in &mut rig_b.bones {
+        if bone.parent.is_none() {
+            bone.rest_local.translation.x = 2.0;
+        }
+    }
+    history
+        .execute(
+            &mut studio,
+            Command::UpsertScopedRig {
+                rig_id: "hero_a_rig".into(),
+                group_path: main_a.clone(),
+                rig: Box::new(rig_a),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut studio,
+            Command::UpsertScopedRig {
+                rig_id: "hero_b_rig".into(),
+                group_path: main_b.clone(),
+                rig: Box::new(rig_b),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut studio,
+            Command::UpsertMasterSequencerTrack(MasterSequencerTrack::new(
+                "lane_a",
+                MasterSequencerTarget::ScopedRig {
+                    rig_id: "hero_a_rig".into(),
+                    clip_index: 1,
+                },
+            )),
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut studio,
+            Command::UpsertMasterSequencerTrack(MasterSequencerTrack::new(
+                "lane_b",
+                MasterSequencerTarget::ScopedRig {
+                    rig_id: "hero_b_rig".into(),
+                    clip_index: 0,
+                },
+            )),
+        )
+        .unwrap();
+
+    // 1. `.tesselstudio` multi-rig bundle save, manifest inspection, and full load roundtrip.
+    let bundle_dir = work_dir.join("multi_rig_scene.tesselstudio");
+    save_studio_bundle(&bundle_dir, &studio, &SaveBundleOptions::default()).unwrap();
+    let manifest_bytes =
+        fs::read(bundle_dir.join("studio").join(STUDIO_MANIFEST_FILENAME)).unwrap();
+    let manifest = decode_studio_manifest_json(&manifest_bytes).unwrap();
+    assert_eq!(manifest.scoped_rig_count, 2);
+    assert_eq!(manifest.master_sequencer_tracks, 2);
+    assert_eq!(
+        manifest.groups["group-scenes/hero_a"].rig_id.as_deref(),
+        Some("hero_a_rig")
+    );
+    assert_eq!(
+        manifest.groups["group-scenes/hero_b"].rig_id.as_deref(),
+        Some("hero_b_rig")
+    );
+
+    let reloaded = load_studio_bundle(&bundle_dir).unwrap().scene;
+    assert_eq!(reloaded.scoped_rigs.len(), 2);
+    assert_eq!(reloaded.master_sequencer.tracks.len(), 2);
+    assert!(reloaded.scoped_rigs.contains_key("hero_a_rig"));
+    assert!(reloaded.scoped_rigs.contains_key("hero_b_rig"));
+
+    // 2. `.glb` export parse-back verifies 2 isolated glTF skins with disjoint joint indices!
+    let (glb_bytes, tri_count) = export_glb_bytes(&reloaded, ExportPreset::default()).unwrap();
+    assert!(
+        tri_count >= 36,
+        "expected 3 cubes (36 tris), got {tri_count}"
+    );
+    let gltf_doc = gltf::Gltf::from_slice(&glb_bytes).expect("multi-rig GLB must parse cleanly");
+    assert_eq!(
+        gltf_doc.skins().count(),
+        2,
+        "expected exactly 2 isolated glTF skins for 2 scoped rigs"
+    );
+    let skin_joints: Vec<std::collections::BTreeSet<usize>> = gltf_doc
+        .skins()
+        .map(|s| s.joints().map(|j| j.index()).collect())
+        .collect();
+    assert!(
+        skin_joints[0].is_disjoint(&skin_joints[1]),
+        "scoped rig skins must have strictly disjoint joint node indices"
+    );
+    assert!(
+        gltf_doc.animations().count() >= 4,
+        "expected namespaced animation clips from both scoped rigs"
+    );
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn ts6_group_streaming_load_eviction_incremental_save_and_reload_roundtrip() {
+    use crate::bundle::{
+        decode_studio_manifest_json, load_studio_bundle_streaming, stream_reload_studio_group,
+        STUDIO_MANIFEST_FILENAME,
+    };
+    use tessel_core::{GroupLoadState, HistoryStack};
+
+    let work_dir = unique_test_dir("ts6_group_streaming");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let mut studio = SceneState::new();
+    let mut history = HistoryStack::new();
+    history
+        .execute(&mut studio, Command::SetStudioWorkspace(true))
+        .unwrap();
+
+    let mut created_meshes = Vec::new();
+    for (main_name, child_name, mesh_name, x_off, state) in [
+        (
+            "loaded_zone",
+            "hall",
+            "HallCube",
+            -4.0,
+            GroupLoadState::Loaded,
+        ),
+        (
+            "proxy_zone",
+            "tower",
+            "TowerCube",
+            0.0,
+            GroupLoadState::ProxyBbox,
+        ),
+        (
+            "unloaded_zone",
+            "depot",
+            "DepotCube",
+            4.0,
+            GroupLoadState::Unloaded,
+        ),
+    ] {
+        let main_gp = GroupPath::studio_group(main_name).unwrap();
+        let child_gp = main_gp.join(child_name).unwrap();
+        history
+            .execute(
+                &mut studio,
+                Command::CreateStudioGroup {
+                    group_path: main_gp.clone(),
+                    name: main_name.into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut studio,
+                Command::CreateStudioGroup {
+                    group_path: child_gp.clone(),
+                    name: child_name.into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut studio,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: child_gp.clone(),
+                    parent_node: None,
+                    command: Box::new(Command::CreatePrimitiveMesh {
+                        name: mesh_name.into(),
+                        kind: PrimitiveKind::Cube,
+                        size: 2.0,
+                        material: PaletteIndex::DEFAULT_ACTIVE,
+                    }),
+                },
+            )
+            .unwrap();
+        let mesh_id = studio.selected_node.unwrap();
+        history
+            .execute(
+                &mut studio,
+                Command::SetNodeTransform {
+                    node_id: mesh_id,
+                    transform: Transform {
+                        translation: Vec3::new(x_off, 0.0, 0.0),
+                        ..Transform::default()
+                    },
+                },
+            )
+            .unwrap();
+        let _ = studio.recompute_render_ref_bounds(&child_gp);
+        let _ = studio.recompute_render_ref_bounds(&main_gp);
+        history
+            .execute(
+                &mut studio,
+                Command::SetGroupLoadState {
+                    group_path: main_gp.clone(),
+                    load_state: state,
+                },
+            )
+            .unwrap();
+        created_meshes.push((main_gp, child_gp, mesh_id));
+    }
+
+    let bundle_dir = work_dir.join("city_stream.tesselstudio");
+    save_studio_bundle(&bundle_dir, &studio, &SaveBundleOptions::default()).unwrap();
+
+    // 1. Canonical manifest records load_state accurately.
+    let manifest_bytes =
+        fs::read(bundle_dir.join("studio").join(STUDIO_MANIFEST_FILENAME)).unwrap();
+    let manifest = decode_studio_manifest_json(&manifest_bytes).unwrap();
+    assert_eq!(
+        manifest.groups["group-scenes/loaded_zone"].load_state,
+        GroupLoadState::Loaded
+    );
+    assert_eq!(
+        manifest.groups["group-scenes/proxy_zone"].load_state,
+        GroupLoadState::ProxyBbox
+    );
+    assert_eq!(
+        manifest.groups["group-scenes/unloaded_zone"].load_state,
+        GroupLoadState::Unloaded
+    );
+
+    // 2. Streaming load hydrates ONLY `loaded_zone` heavy mesh into RAM, keeping stubs & world_aabb for proxy/unloaded!
+    let mut streamed = load_studio_bundle_streaming(&bundle_dir).unwrap().scene;
+    let (loaded_main, _, loaded_mesh) = &created_meshes[0];
+    let (proxy_main, proxy_child, proxy_mesh) = &created_meshes[1];
+    let (unloaded_main, unloaded_child, unloaded_mesh) = &created_meshes[2];
+
+    assert_eq!(streamed.lowpoly_meshes.len(), 1);
+    assert!(streamed.lowpoly_meshes.contains_key(loaded_mesh));
+    assert!(!streamed.lowpoly_meshes.contains_key(proxy_mesh));
+    assert!(!streamed.lowpoly_meshes.contains_key(unloaded_mesh));
+    assert!(streamed.nodes.contains_key(proxy_mesh));
+    assert!(streamed.nodes.contains_key(unloaded_mesh));
+    assert!(streamed.group_has_evicted_payloads(proxy_child));
+    assert!(streamed.group_has_evicted_payloads(unloaded_child));
+    // World AABB proxy bounds survive streaming load cleanly.
+    let (pmin, pmax) = streamed.render_refs[proxy_child].world_aabb_vecs();
+    assert!((pmax - pmin).length() > 1.0);
+    assert!(tessel_core::validate_studio_hierarchy(&streamed).is_ok());
+
+    // 3. Incremental save while proxy/unloaded groups are evicted preserves their on-disk item files!
+    let mut sh = HistoryStack::new();
+    sh.execute(
+        &mut streamed,
+        Command::SetNodeTransform {
+            node_id: *loaded_mesh,
+            transform: Transform {
+                translation: Vec3::new(-5.0, 0.0, 0.0),
+                ..Transform::default()
+            },
+        },
+    )
+    .unwrap();
+    let _ = streamed.recompute_render_ref_bounds(loaded_main);
+    save_studio_bundle(&bundle_dir, &streamed, &SaveBundleOptions::default()).unwrap();
+
+    // 4. Transition proxy & unloaded groups back to Loaded and stream them back from disk!
+    for mgp in [proxy_main, unloaded_main] {
+        sh.execute(
+            &mut streamed,
+            Command::SetGroupLoadState {
+                group_path: mgp.clone(),
+                load_state: GroupLoadState::Loaded,
+            },
+        )
+        .unwrap();
+        let restored = stream_reload_studio_group(&bundle_dir, &mut streamed, mgp).unwrap();
+        assert_eq!(restored, 1);
+    }
+    assert_eq!(streamed.lowpoly_meshes.len(), 3);
+    assert_eq!(
+        streamed.lowpoly_meshes[proxy_mesh].triangle_count(),
+        studio.lowpoly_meshes[proxy_mesh].triangle_count()
+    );
+    assert_eq!(
+        streamed.lowpoly_meshes[unloaded_mesh].triangle_count(),
+        studio.lowpoly_meshes[unloaded_mesh].triangle_count()
+    );
 
     let _ = fs::remove_dir_all(&work_dir);
 }

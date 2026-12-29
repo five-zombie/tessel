@@ -12,18 +12,16 @@ pub const MAX_TOOL_TURNS: usize = 8;
 pub enum AiProviderKind {
     #[default]
     OpenAi,
-    Ollama,
     Gemini,
     Anthropic,
 }
 
 impl AiProviderKind {
-    pub const ALL: [Self; 4] = [Self::OpenAi, Self::Ollama, Self::Gemini, Self::Anthropic];
+    pub const ALL: [Self; 3] = [Self::OpenAi, Self::Gemini, Self::Anthropic];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::OpenAi => "OpenAI",
-            Self::Ollama => "Ollama (Local)",
             Self::Gemini => "Gemini",
             Self::Anthropic => "Claude",
         }
@@ -32,7 +30,6 @@ impl AiProviderKind {
     pub const fn default_model(self) -> &'static str {
         match self {
             Self::OpenAi => "gpt-4o-mini",
-            Self::Ollama => "llama3.2",
             Self::Gemini => "gemini-2.5-flash",
             Self::Anthropic => "claude-3-5-sonnet-latest",
         }
@@ -41,7 +38,6 @@ impl AiProviderKind {
     pub const fn default_base_url(self) -> &'static str {
         match self {
             Self::OpenAi => "https://api.openai.com/v1/chat/completions",
-            Self::Ollama => "http://127.0.0.1:11434/v1/chat/completions",
             Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
             Self::Anthropic => "https://api.anthropic.com/v1/messages",
         }
@@ -77,9 +73,9 @@ impl std::fmt::Debug for DirectAiConfig {
 impl Default for DirectAiConfig {
     fn default() -> Self {
         Self {
-            provider: AiProviderKind::Ollama,
-            model: AiProviderKind::Ollama.default_model().into(),
-            base_url: "http://127.0.0.1:11434/v1/chat/completions".into(),
+            provider: AiProviderKind::OpenAi,
+            model: AiProviderKind::OpenAi.default_model().into(),
+            base_url: AiProviderKind::OpenAi.default_base_url().into(),
             api_key: String::new(),
         }
     }
@@ -515,9 +511,7 @@ pub fn resolve_endpoint(config: &DirectAiConfig) -> String {
     };
 
     match config.provider {
-        AiProviderKind::OpenAi | AiProviderKind::Ollama | AiProviderKind::Anthropic => {
-            base.to_string()
-        }
+        AiProviderKind::OpenAi | AiProviderKind::Anthropic => base.to_string(),
         AiProviderKind::Gemini => {
             format!("{base}/models/{}:generateContent", config.model.trim())
         }
@@ -739,7 +733,7 @@ pub async fn send_prompt(
     scene: &SceneState,
     user_prompt: &str,
 ) -> Result<DirectAiResponse, AiError> {
-    if config.provider != AiProviderKind::Ollama && config.api_key.trim().is_empty() {
+    if config.api_key.trim().is_empty() {
         return Err(AiError::MissingApiKey);
     }
     validate_direct_ai_config(config)?;
@@ -753,7 +747,7 @@ pub async fn send_prompt(
         .build()?;
 
     match config.provider {
-        AiProviderKind::OpenAi | AiProviderKind::Ollama => {
+        AiProviderKind::OpenAi => {
             let tools = openai_tools_payload(scene);
             let mut messages = vec![
                 json!({ "role": "system", "content": system_prompt }),
@@ -776,7 +770,7 @@ pub async fn send_prompt(
                     .and_then(|c| c.get("message"))
                 else {
                     return Err(AiError::InvalidArguments(
-                        "malformed OpenAI/Ollama response: missing choices[0].message".into(),
+                        "malformed OpenAI response: missing choices[0].message".into(),
                     ));
                 };
                 let reply = msg
@@ -1082,8 +1076,9 @@ mod tests {
         };
         assert!(!tool_call_requires_confirmation(&batch_safe));
 
-        let local_ollama = DirectAiConfig::default();
-        assert!(validate_direct_ai_config(&local_ollama).is_ok());
+        let default_cfg = DirectAiConfig::default();
+        assert_eq!(default_cfg.provider, AiProviderKind::OpenAi);
+        assert!(validate_direct_ai_config(&default_cfg).is_ok());
     }
 
     #[test]

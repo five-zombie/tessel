@@ -47,6 +47,9 @@ pub enum CoreError {
     #[error("scene is locked read-only while View Renderer mode is active")]
     ViewRendererReadOnly,
 
+    #[error("node or studio group is locked against mutations: {0}")]
+    LockedNodeOrGroup(String),
+
     #[error("invalid group path: {0}")]
     InvalidGroupPath(String),
 
@@ -82,4 +85,13 @@ pub enum CoreError {
 
     #[error("invalid geometry for '{operation}': {reason}")]
     InvalidGeometry { operation: String, reason: String },
+
+    #[error(
+        "hierarchy cycle detected: cannot parent node {node_id:?} under {parent_id:?} ({reason})"
+    )]
+    HierarchyCycle {
+        node_id: NodeId,
+        parent_id: NodeId,
+        reason: String,
+    },
 }
