@@ -20,11 +20,13 @@ pub mod virtual_studio;
 pub use animation::{CameraKeyframe, CameraTrack, SceneAnimationState, SceneClip};
 pub use bvh::{BvhColliderCandidate, TwoLevelBvh};
 pub use character_physics::{
+    probe_headroom_clearance, run_walkthrough_path, simulate_walkthrough_move,
     spawn_walkthrough_character, step_walkthrough_character, WalkthroughCharacterConfig,
-    WalkthroughCharacterState, WalkthroughInput, DEFAULT_CHARACTER_HEIGHT_M,
-    DEFAULT_CHARACTER_RADIUS_M, DEFAULT_GRAVITY_MPS2, DEFAULT_HUMAN_EYE_HEIGHT_M,
+    WalkthroughCharacterState, WalkthroughInput, WalkthroughMoveReport, WalkthroughPathReport,
+    WalkthroughPathSegmentReport, DEFAULT_CHARACTER_HEIGHT_M, DEFAULT_CHARACTER_RADIUS_M,
+    DEFAULT_GRAVITY_MPS2, DEFAULT_HEADROOM_PROBE_DISTANCE_M, DEFAULT_HUMAN_EYE_HEIGHT_M,
     DEFAULT_JUMP_VELOCITY_MPS, DEFAULT_MAX_SLOPE_DEG, DEFAULT_SPRINT_MULTIPLIER,
-    DEFAULT_STEP_UP_HEIGHT_M, DEFAULT_WALK_SPEED_MPS,
+    DEFAULT_STEP_UP_HEIGHT_M, DEFAULT_VOID_DROP_THRESHOLD_M, DEFAULT_WALK_SPEED_MPS,
 };
 pub use culling::{
     compute_cascade_shadow_bounds, compute_near_mid_shadow_bounds, evaluate_unified_culling,

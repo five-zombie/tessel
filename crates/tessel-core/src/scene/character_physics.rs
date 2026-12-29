@@ -1,7 +1,7 @@
 use glam::{Mat4, Vec3};
 
 use crate::mesh::MeshBvhTriangle;
-use crate::scene::{BvhColliderCandidate, CollisionProfile, SceneState, TwoLevelBvh};
+use crate::scene::{BvhColliderCandidate, CollisionProfile, NodeId, SceneState, TwoLevelBvh};
 use crate::voxel::VoxelCoord;
 
 /// Default standing human test character height in meters (`§5.1`).
@@ -22,9 +22,14 @@ pub const DEFAULT_SPRINT_MULTIPLIER: f32 = 1.75;
 pub const DEFAULT_JUMP_VELOCITY_MPS: f32 = 5.0;
 /// Default downward gravitational acceleration in meters per second squared.
 pub const DEFAULT_GRAVITY_MPS2: f32 = 9.81;
+/// Default upward probe distance when measuring overhead headroom clearance in meters.
+pub const DEFAULT_HEADROOM_PROBE_DISTANCE_M: f32 = 10.0;
+/// Default ungrounded vertical drop distance from start position flagged as `fell_into_void`.
+pub const DEFAULT_VOID_DROP_THRESHOLD_M: f32 = 3.0;
 
 const MAX_PHYSICS_SUBSTEP_SECS: f32 = 1.0 / 60.0;
 const MAX_FRAME_DT_SECS: f32 = 0.1;
+const MAX_SIMULATED_DURATION_SECS: f32 = 60.0;
 const MAX_DEPENETRATION_ITERS: usize = 8;
 const MAX_VOXEL_CELLS_PER_QUERY: usize = 4096;
 const CONTACT_SKIN_EPS: f32 = 1e-4;
@@ -192,6 +197,12 @@ pub struct WalkthroughCharacterState {
     pub last_step_height: f32,
     /// `true` if a solid wall, steep slope (`> max_slope_deg`), or overly tall step blocked movement.
     pub blocked_by_wall: bool,
+    /// Scene node currently supporting the character when grounded (`None` on virtual grid or airborne).
+    pub standing_on_node_id: Option<NodeId>,
+    /// Scene node that blocked movement during the most recent step (`None` when unblocked).
+    pub blocked_by_node_id: Option<NodeId>,
+    /// Vertical clearance in meters from `feet_position.y` to the lowest overhead ceiling/lintel hit.
+    pub headroom_clearance_m: Option<f32>,
     pub config: WalkthroughCharacterConfig,
 }
 
@@ -212,6 +223,9 @@ impl WalkthroughCharacterState {
             ground_normal: Vec3::Y,
             last_step_height: 0.0,
             blocked_by_wall: false,
+            standing_on_node_id: None,
+            blocked_by_node_id: None,
+            headroom_clearance_m: None,
             config: cfg,
         }
     }
@@ -219,6 +233,14 @@ impl WalkthroughCharacterState {
     /// World-space eye position of the character (`feet_position + height * eye_height_ratio`).
     pub fn eye_position(&self) -> Vec3 {
         self.feet_position + Vec3::Y * (self.config.height * self.config.eye_height_ratio)
+    }
+
+    /// Slope angle in degrees of the ground surface supporting the character (`0.0` when airborne).
+    pub fn ground_slope_deg(&self) -> f32 {
+        if !self.grounded {
+            return 0.0;
+        }
+        self.ground_normal.y.clamp(-1.0, 1.0).acos().to_degrees()
     }
 
     /// World-space vertical segment `(bottom_sphere_center, top_sphere_center)` defining the capsule.
@@ -232,10 +254,52 @@ impl WalkthroughCharacterState {
     }
 }
 
+/// Summary report returned by [`simulate_walkthrough_move`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WalkthroughMoveReport {
+    pub start_position: Vec3,
+    pub end_position: Vec3,
+    pub distance_traveled_m: f32,
+    pub simulated_duration_secs: f32,
+    pub was_blocked: bool,
+    pub blocked_by_node_id: Option<NodeId>,
+    pub max_step_climbed_m: f32,
+    pub fell_into_void: bool,
+    pub headroom_clearance_m: Option<f32>,
+}
+
+/// Diagnostic report for a single segment in [`run_walkthrough_path`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WalkthroughPathSegmentReport {
+    pub segment_index: usize,
+    pub start: Vec3,
+    pub target: Vec3,
+    pub reached: Vec3,
+    pub passed: bool,
+    pub stuck_position: Option<Vec3>,
+    pub blocking_node_id: Option<NodeId>,
+    pub blocking_node_name: Option<String>,
+    pub riser_exceeds_step_limit: bool,
+    pub headroom_clearance_m: Option<f32>,
+    pub headroom_below_capsule: bool,
+    pub max_step_climbed_m: f32,
+    pub fell_into_void: bool,
+    pub failure_reason: Option<String>,
+}
+
+/// Aggregate report returned by [`run_walkthrough_path`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WalkthroughPathReport {
+    pub passed: bool,
+    pub segments: Vec<WalkthroughPathSegmentReport>,
+    pub final_position: Vec3,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct CapsuleContact {
     normal: Vec3,
     penetration: f32,
+    node_id: NodeId,
 }
 
 #[inline]
@@ -299,23 +363,73 @@ pub fn spawn_walkthrough_character(
         strict,
     );
 
-    let (feet_y, grounded, ground_normal) = match landed {
-        Some((hit_y, normal)) => (hit_y, true, normal),
-        None if scene.environment.show_grid => (0.0, true, Vec3::Y),
+    let (feet_y, grounded, ground_normal, standing_on_node_id) = match landed {
+        Some((hit_y, normal, node_id)) => (hit_y, true, normal, Some(node_id)),
+        None if scene.environment.show_grid => (0.0, true, Vec3::Y, None),
         None => {
             let fallback_y = if start_y.is_finite() {
                 start_y.max(0.0)
             } else {
                 0.0
             };
-            (fallback_y, false, Vec3::Y)
+            (fallback_y, false, Vec3::Y, None)
         }
     };
 
     let mut state = WalkthroughCharacterState::new(Vec3::new(x, feet_y, z), yaw, cfg);
     state.grounded = grounded;
     state.ground_normal = ground_normal;
+    state.standing_on_node_id = standing_on_node_id;
+    state.headroom_clearance_m =
+        probe_headroom_clearance(&state, scene, bvh, DEFAULT_HEADROOM_PROBE_DISTANCE_M);
     state
+}
+
+/// Measures vertical headroom clearance (meters) from `state.feet_position.y` to the lowest
+/// overhead downward-facing ceiling or lintel hit across the character's capsule footprint.
+pub fn probe_headroom_clearance(
+    state: &WalkthroughCharacterState,
+    scene: &SceneState,
+    bvh: &TwoLevelBvh,
+    max_distance: f32,
+) -> Option<f32> {
+    probe_headroom_hit(state, scene, bvh, max_distance).map(|(h, _)| h)
+}
+
+fn probe_headroom_hit(
+    state: &WalkthroughCharacterState,
+    scene: &SceneState,
+    bvh: &TwoLevelBvh,
+    max_distance: f32,
+) -> Option<(f32, NodeId)> {
+    if !max_distance.is_finite() || max_distance <= 0.05 {
+        return None;
+    }
+    let cfg = state.config.sanitized();
+    let strict = cfg.effective_require_collision_profile(scene);
+    let base_y = state.feet_position.y + 0.05;
+    let probe_radius = (cfg.radius * 0.75).max(0.05);
+    let qmin = Vec3::new(
+        state.feet_position.x - probe_radius - 0.05,
+        base_y - 0.05,
+        state.feet_position.z - probe_radius - 0.05,
+    );
+    let qmax = Vec3::new(
+        state.feet_position.x + probe_radius + 0.05,
+        state.feet_position.y + max_distance + 0.05,
+        state.feet_position.z + probe_radius + 0.05,
+    );
+    let colliders = bvh.query_colliders_aabb(qmin, qmax, strict);
+    let mut tri_scratch = Vec::with_capacity(32);
+    probe_headroom_in_colliders(
+        scene,
+        &colliders,
+        Vec3::new(state.feet_position.x, base_y, state.feet_position.z),
+        state.feet_position.y,
+        max_distance,
+        probe_radius,
+        &mut tri_scratch,
+    )
 }
 
 /// Advances the `Spawn Character Helper` physics simulation by `dt_secs` with deterministic
@@ -348,6 +462,7 @@ pub fn step_walkthrough_character(
 
     let mut jump_pending = input.jump_pressed;
     state.blocked_by_wall = false;
+    state.blocked_by_node_id = None;
     state.last_step_height = 0.0;
 
     for _ in 0..substeps {
@@ -357,6 +472,297 @@ pub fn step_walkthrough_character(
         };
         jump_pending = false;
         step_single_substep(state, scene, bvh, sub_input, sub_dt);
+    }
+
+    state.headroom_clearance_m =
+        probe_headroom_clearance(state, scene, bvh, DEFAULT_HEADROOM_PROBE_DISTANCE_M);
+}
+
+/// Runs a deterministic multi-tick walkthrough move for `duration_secs` using fixed `1/60 s`
+/// substeps (capped at `60.0 s`) and returns telemetry summarizing the movement.
+pub fn simulate_walkthrough_move(
+    state: &mut WalkthroughCharacterState,
+    scene: &SceneState,
+    bvh: &TwoLevelBvh,
+    input: WalkthroughInput,
+    duration_secs: f32,
+) -> WalkthroughMoveReport {
+    let start_position = state.feet_position;
+    let clamped_duration = if duration_secs.is_finite() && duration_secs > 0.0 {
+        duration_secs.min(MAX_SIMULATED_DURATION_SECS)
+    } else {
+        0.0
+    };
+    let mut remaining = clamped_duration;
+    let mut first_tick = true;
+    let mut was_blocked = false;
+    let mut blocked_by_node_id: Option<NodeId> = None;
+    let mut max_step_climbed_m = 0.0f32;
+
+    while remaining > 1e-6 {
+        let dt = remaining.min(MAX_PHYSICS_SUBSTEP_SECS);
+        let tick_input = WalkthroughInput {
+            jump_pressed: first_tick && input.jump_pressed,
+            ..input
+        };
+        first_tick = false;
+        step_walkthrough_character(state, scene, bvh, tick_input, dt);
+        if state.blocked_by_wall {
+            was_blocked = true;
+            if state.blocked_by_node_id.is_some() {
+                blocked_by_node_id = state.blocked_by_node_id;
+            }
+        }
+        if state.last_step_height > max_step_climbed_m {
+            max_step_climbed_m = state.last_step_height;
+        }
+        remaining -= dt;
+    }
+
+    let headroom_clearance_m =
+        probe_headroom_clearance(state, scene, bvh, DEFAULT_HEADROOM_PROBE_DISTANCE_M);
+    state.headroom_clearance_m = headroom_clearance_m;
+
+    let end_position = state.feet_position;
+    let fell_into_void =
+        !state.grounded && (start_position.y - end_position.y >= DEFAULT_VOID_DROP_THRESHOLD_M);
+
+    WalkthroughMoveReport {
+        start_position,
+        end_position,
+        distance_traveled_m: start_position.distance(end_position),
+        simulated_duration_secs: clamped_duration,
+        was_blocked,
+        blocked_by_node_id,
+        max_step_climbed_m,
+        fell_into_void,
+        headroom_clearance_m,
+    }
+}
+
+/// Walks the character sequentially across `waypoints` in headless simulation, recording
+/// per-segment diagnostics (blocking collider, riser exceeding `step_up_height`, low headroom
+/// below capsule height, and void falls).
+pub fn run_walkthrough_path(
+    state: &mut WalkthroughCharacterState,
+    scene: &SceneState,
+    bvh: &TwoLevelBvh,
+    waypoints: &[Vec3],
+) -> WalkthroughPathReport {
+    let mut segments = Vec::with_capacity(waypoints.len());
+    let mut all_passed = true;
+
+    for (segment_index, &raw_target) in waypoints.iter().enumerate() {
+        let target = if raw_target.is_finite() {
+            raw_target
+        } else {
+            state.feet_position
+        };
+        let start = state.feet_position;
+        let cfg = state.config.sanitized();
+        let arrival_tol_xz = (cfg.radius * 0.85).max(0.25);
+        let init_dx = target.x - start.x;
+        let init_dz = target.z - start.z;
+        let init_dist_xz = (init_dx * init_dx + init_dz * init_dz).sqrt();
+        let max_ticks = (((init_dist_xz / cfg.walk_speed) * 2.5 + 1.0) / MAX_PHYSICS_SUBSTEP_SECS)
+            .ceil() as usize;
+        let max_ticks = max_ticks.clamp(60, 3600);
+
+        let mut reached_xz = init_dist_xz <= arrival_tol_xz;
+        let mut max_step_climbed_m = 0.0f32;
+        let mut blocking_node_id: Option<NodeId> = None;
+        let mut was_blocked = false;
+        let mut min_headroom: Option<(f32, Option<NodeId>)> =
+            probe_headroom_hit(state, scene, bvh, DEFAULT_HEADROOM_PROBE_DISTANCE_M)
+                .map(|(h, nid)| (h, Some(nid)));
+
+        let mut best_dist_xz = init_dist_xz;
+        let mut stale_ticks = 0usize;
+        let mut last_yaw = state.yaw;
+
+        for _ in 0..max_ticks {
+            let dx = target.x - state.feet_position.x;
+            let dz = target.z - state.feet_position.z;
+            let dist_xz = (dx * dx + dz * dz).sqrt();
+            if dist_xz <= arrival_tol_xz {
+                reached_xz = true;
+                break;
+            }
+
+            let yaw = (-dx).atan2(-dz);
+            last_yaw = yaw;
+            step_walkthrough_character(
+                state,
+                scene,
+                bvh,
+                WalkthroughInput {
+                    move_forward: 1.0,
+                    move_right: 0.0,
+                    sprint: false,
+                    jump_pressed: false,
+                    yaw,
+                },
+                MAX_PHYSICS_SUBSTEP_SECS,
+            );
+
+            if state.blocked_by_wall {
+                was_blocked = true;
+                if state.blocked_by_node_id.is_some() {
+                    blocking_node_id = state.blocked_by_node_id;
+                }
+            }
+            if state.last_step_height > max_step_climbed_m {
+                max_step_climbed_m = state.last_step_height;
+            }
+            if let Some((h, nid)) =
+                probe_headroom_hit(state, scene, bvh, DEFAULT_HEADROOM_PROBE_DISTANCE_M)
+            {
+                if min_headroom.is_none_or(|(prev_h, _)| h < prev_h) {
+                    min_headroom = Some((h, Some(nid)));
+                }
+            }
+
+            let new_dx = target.x - state.feet_position.x;
+            let new_dz = target.z - state.feet_position.z;
+            let new_dist_xz = (new_dx * new_dx + new_dz * new_dz).sqrt();
+            if new_dist_xz <= arrival_tol_xz {
+                reached_xz = true;
+                break;
+            }
+            if !state.grounded && start.y - state.feet_position.y >= DEFAULT_VOID_DROP_THRESHOLD_M {
+                break;
+            }
+            if new_dist_xz + 0.005 < best_dist_xz {
+                best_dist_xz = new_dist_xz;
+                stale_ticks = 0;
+            } else {
+                stale_ticks += 1;
+                if stale_ticks >= 20 {
+                    break;
+                }
+            }
+        }
+
+        let fell_into_void =
+            !state.grounded && start.y - state.feet_position.y >= DEFAULT_VOID_DROP_THRESHOLD_M;
+        let mut headroom_clearance_m = min_headroom.map(|(h, _)| h);
+        let mut headroom_below_capsule =
+            headroom_clearance_m.is_some_and(|h| h + 1e-3 < cfg.height);
+        let mut headroom_blocker_node_id = if headroom_below_capsule {
+            min_headroom.and_then(|(_, nid)| nid)
+        } else {
+            None
+        };
+
+        let mut riser_exceeds_step_limit = false;
+        if !reached_xz && was_blocked {
+            let fwd = Vec3::new(-last_yaw.sin(), 0.0, -last_yaw.cos()).normalize_or_zero();
+            if fwd.length_squared() > 1e-6 {
+                let strict = cfg.effective_require_collision_profile(scene);
+                // Check for a low lintel / doorway header directly ahead that blocked the upper capsule.
+                if !headroom_below_capsule {
+                    let ahead_origin =
+                        state.feet_position + fwd * (cfg.radius + 0.15) + Vec3::Y * 0.05;
+                    let probe_r = (cfg.radius * 0.5).max(0.05);
+                    let qmin = Vec3::new(
+                        ahead_origin.x - probe_r - 0.05,
+                        ahead_origin.y - 0.05,
+                        ahead_origin.z - probe_r - 0.05,
+                    );
+                    let qmax = Vec3::new(
+                        ahead_origin.x + probe_r + 0.05,
+                        state.feet_position.y + cfg.height + 0.1,
+                        ahead_origin.z + probe_r + 0.05,
+                    );
+                    let ahead_colliders = bvh.query_colliders_aabb(qmin, qmax, strict);
+                    let mut tri_scratch = Vec::with_capacity(32);
+                    if let Some((h, nid)) = probe_headroom_in_colliders(
+                        scene,
+                        &ahead_colliders,
+                        ahead_origin,
+                        state.feet_position.y,
+                        cfg.height + 0.05,
+                        probe_r,
+                        &mut tri_scratch,
+                    ) {
+                        if h + 1e-3 < cfg.height {
+                            headroom_clearance_m =
+                                Some(headroom_clearance_m.map_or(h, |prev| prev.min(h)));
+                            headroom_below_capsule = true;
+                            headroom_blocker_node_id = Some(nid);
+                        }
+                    }
+                }
+                let probe_pos =
+                    state.feet_position + fwd * (cfg.radius + 0.15) + Vec3::Y * cfg.height;
+                if let Some((ahead_y, _, ahead_nid)) = probe_floor_height(
+                    scene,
+                    bvh,
+                    probe_pos,
+                    cfg.height + 0.5,
+                    cfg.radius * 0.5,
+                    cfg.min_floor_normal_y(),
+                    strict,
+                ) {
+                    let delta_y = ahead_y - state.feet_position.y;
+                    if delta_y > cfg.step_up_height + 0.01 && delta_y <= cfg.height {
+                        riser_exceeds_step_limit = true;
+                        if blocking_node_id.is_none() {
+                            blocking_node_id = Some(ahead_nid);
+                        }
+                    }
+                }
+            }
+        }
+
+        if blocking_node_id.is_none() && headroom_below_capsule {
+            blocking_node_id = headroom_blocker_node_id;
+        }
+        let blocking_node_name =
+            blocking_node_id.and_then(|nid| scene.nodes.get(&nid).map(|n| n.name.clone()));
+
+        let failure_reason = if fell_into_void {
+            Some("fell_into_void".to_string())
+        } else if headroom_below_capsule {
+            Some("headroom_below_capsule".to_string())
+        } else if riser_exceeds_step_limit {
+            Some("riser_exceeds_step_limit".to_string())
+        } else if !reached_xz && was_blocked {
+            Some("blocked_by_collider".to_string())
+        } else if !reached_xz {
+            Some("did_not_reach_waypoint".to_string())
+        } else {
+            None
+        };
+
+        let passed = failure_reason.is_none();
+        if !passed {
+            all_passed = false;
+        }
+        let stuck_position = (!passed).then_some(state.feet_position);
+
+        segments.push(WalkthroughPathSegmentReport {
+            segment_index,
+            start,
+            target,
+            reached: state.feet_position,
+            passed,
+            stuck_position,
+            blocking_node_id,
+            blocking_node_name,
+            riser_exceeds_step_limit,
+            headroom_clearance_m,
+            headroom_below_capsule,
+            max_step_climbed_m,
+            fell_into_void,
+            failure_reason,
+        });
+    }
+
+    WalkthroughPathReport {
+        passed: all_passed,
+        segments,
+        final_position: state.feet_position,
     }
 }
 
@@ -437,9 +843,10 @@ fn step_single_substep(
 
     // 1. Horizontal movement + wall sliding + automatic stair step-up.
     let mut stepped_up_this_substep = false;
+    let mut stepped_on_node_id: Option<NodeId> = None;
     if move_xz.length_squared() > 1e-10 {
         let start_feet = state.feet_position;
-        let (direct_feet, direct_wall_hit) = resolve_horizontal_move(
+        let (direct_feet, direct_wall_hit, direct_blocker) = resolve_horizontal_move(
             start_feet,
             move_xz,
             cfg,
@@ -454,6 +861,7 @@ fn step_single_substep(
 
         let mut chosen_feet = direct_feet;
         let mut wall_blocked = direct_wall_hit;
+        let mut wall_blocker = direct_blocker;
 
         if was_grounded
             && !jumped_this_step
@@ -461,7 +869,7 @@ fn step_single_substep(
             && cfg.step_up_height > 1e-3
             && direct_progress + 1e-3 < desired_progress
         {
-            if let Some((step_feet, step_delta)) = try_stair_step_up(
+            if let Some((step_feet, step_delta, step_node_id)) = try_stair_step_up(
                 start_feet,
                 move_xz,
                 cfg,
@@ -474,7 +882,9 @@ fn step_single_substep(
                 if step_progress > direct_progress + 1e-3 {
                     chosen_feet = step_feet;
                     wall_blocked = false;
+                    wall_blocker = None;
                     stepped_up_this_substep = true;
+                    stepped_on_node_id = Some(step_node_id);
                     state.last_step_height = step_delta;
                 }
             }
@@ -483,6 +893,9 @@ fn step_single_substep(
         state.feet_position = chosen_feet;
         if wall_blocked {
             state.blocked_by_wall = true;
+            if wall_blocker.is_some() {
+                state.blocked_by_node_id = wall_blocker;
+            }
         }
     }
 
@@ -490,6 +903,7 @@ fn step_single_substep(
         state.velocity.y = 0.0;
         state.grounded = true;
         state.ground_normal = Vec3::Y;
+        state.standing_on_node_id = stepped_on_node_id;
         return;
     }
 
@@ -499,6 +913,7 @@ fn step_single_substep(
     let mut trial_feet = prev_feet + Vec3::Y * (state.velocity.y * dt);
     let mut landed_ground = false;
     let mut landed_normal = Vec3::Y;
+    let mut landed_node_id: Option<NodeId> = None;
 
     for _ in 0..MAX_DEPENETRATION_ITERS {
         let contacts = collect_capsule_contacts(
@@ -524,6 +939,7 @@ fn step_single_substep(
                 state.velocity.y = 0.0;
                 landed_ground = true;
                 landed_normal = deepest.normal;
+                landed_node_id = Some(deepest.node_id);
             }
         } else if deepest.normal.y <= -0.5 {
             // Ceiling: push downward and cancel upward jump velocity.
@@ -540,6 +956,7 @@ fn step_single_substep(
                     state.velocity -= deepest.normal * vn;
                 }
                 state.blocked_by_wall = true;
+                state.blocked_by_node_id = Some(deepest.node_id);
             }
         }
     }
@@ -548,13 +965,14 @@ fn step_single_substep(
     if landed_ground {
         state.grounded = true;
         state.ground_normal = landed_normal;
+        state.standing_on_node_id = landed_node_id;
         return;
     }
 
     // 3. Step-down / downhill ramp grounding when walking off stairs without jumping.
     if was_grounded && !jumped_this_step && state.velocity.y <= 0.0 {
         let max_snap = cfg.step_up_height + FLOOR_SNAP_MARGIN_M;
-        if let Some((floor_y, normal)) = probe_floor_height_in_colliders(
+        if let Some((floor_y, normal, node_id)) = probe_floor_height_in_colliders(
             scene,
             &colliders,
             state.feet_position + Vec3::Y * 0.08,
@@ -569,6 +987,7 @@ fn step_single_substep(
                 state.velocity.y = 0.0;
                 state.grounded = true;
                 state.ground_normal = normal;
+                state.standing_on_node_id = Some(node_id);
                 return;
             }
         }
@@ -576,7 +995,7 @@ fn step_single_substep(
 
     // 4. Static ground check (for zero-vertical-velocity contact resting on a floor or stair lip).
     if !jumped_this_step && state.velocity.y <= 0.0 {
-        if let Some((floor_y, normal)) = probe_floor_height_in_colliders(
+        if let Some((floor_y, normal, node_id)) = probe_floor_height_in_colliders(
             scene,
             &colliders,
             state.feet_position + Vec3::Y * 0.05,
@@ -590,6 +1009,7 @@ fn step_single_substep(
                 state.velocity.y = 0.0;
                 state.grounded = true;
                 state.ground_normal = normal;
+                state.standing_on_node_id = Some(node_id);
                 return;
             }
         }
@@ -607,11 +1027,13 @@ fn step_single_substep(
         state.velocity.y = 0.0;
         state.grounded = true;
         state.ground_normal = Vec3::Y;
+        state.standing_on_node_id = None;
         return;
     }
 
     state.grounded = false;
     state.ground_normal = Vec3::Y;
+    state.standing_on_node_id = None;
 }
 
 #[inline]
@@ -628,9 +1050,10 @@ fn resolve_horizontal_move(
     scene: &SceneState,
     colliders: &[BvhColliderCandidate],
     tri_scratch: &mut Vec<MeshBvhTriangle>,
-) -> (Vec3, bool) {
+) -> (Vec3, bool, Option<NodeId>) {
     let mut pos = start_feet + move_xz;
     let mut hit_wall = false;
+    let mut blocker_node_id: Option<NodeId> = None;
 
     // Iterative deepest-contact depenetration avoids summing identical pushes across multi-triangle
     // or multi-voxel wall cells while converging cleanly in corners and ramps.
@@ -657,9 +1080,11 @@ fn resolve_horizontal_move(
                 let push = (deepest.penetration / denom).min(deepest.penetration * 2.0);
                 pos += horiz_n * push;
                 hit_wall = true;
+                blocker_node_id = Some(deepest.node_id);
             } else {
                 pos += deepest.normal * deepest.penetration;
                 hit_wall = true;
+                blocker_node_id = Some(deepest.node_id);
             }
         } else {
             // Ceiling contact while moving horizontally.
@@ -667,7 +1092,7 @@ fn resolve_horizontal_move(
         }
     }
 
-    (pos, hit_wall)
+    (pos, hit_wall, blocker_node_id)
 }
 
 fn try_stair_step_up(
@@ -678,7 +1103,7 @@ fn try_stair_step_up(
     scene: &SceneState,
     colliders: &[BvhColliderCandidate],
     tri_scratch: &mut Vec<MeshBvhTriangle>,
-) -> Option<(Vec3, f32)> {
+) -> Option<(Vec3, f32, NodeId)> {
     let step_h = cfg.step_up_height;
     let raised_start = start_feet + Vec3::Y * step_h;
 
@@ -693,7 +1118,7 @@ fn try_stair_step_up(
     }
 
     // 2. Advance horizontally at the raised step height.
-    let (raised_moved, _) = resolve_horizontal_move(
+    let (raised_moved, _, _) = resolve_horizontal_move(
         raised_start,
         move_xz,
         cfg,
@@ -704,7 +1129,7 @@ fn try_stair_step_up(
     );
 
     // 3. Probe downward across the full capsule footprint to land cleanly on the stair tread.
-    let (floor_y, _normal) = probe_floor_height_in_colliders(
+    let (floor_y, _normal, node_id) = probe_floor_height_in_colliders(
         scene,
         colliders,
         raised_moved + Vec3::Y * 0.04,
@@ -736,7 +1161,7 @@ fn try_stair_step_up(
         return None;
     }
 
-    Some((landed_feet, step_delta))
+    Some((landed_feet, step_delta, node_id))
 }
 
 fn collect_capsule_contacts(
@@ -775,6 +1200,7 @@ fn collect_capsule_contacts(
                         lmin,
                         lmax,
                         cand.world_mat,
+                        cand.node_id,
                         seg_a,
                         seg_b,
                         prev_center,
@@ -791,9 +1217,16 @@ fn collect_capsule_contacts(
                     let w0 = cand.world_mat.transform_point3(tri.v0);
                     let w1 = cand.world_mat.transform_point3(tri.v1);
                     let w2 = cand.world_mat.transform_point3(tri.v2);
-                    if let Some(c) =
-                        capsule_triangle_contact(seg_a, seg_b, prev_center, cfg.radius, w0, w1, w2)
-                    {
+                    if let Some(c) = capsule_triangle_contact(
+                        cand.node_id,
+                        seg_a,
+                        seg_b,
+                        prev_center,
+                        cfg.radius,
+                        w0,
+                        w1,
+                        w2,
+                    ) {
                         contacts.push(c);
                     }
                 }
@@ -866,6 +1299,7 @@ fn collect_voxel_collider_contacts(
                     let wmin = cand.world_mat.transform_point3(lmin);
                     let wmax = cand.world_mat.transform_point3(lmax);
                     if let Some(c) = capsule_aabb_contact(
+                        cand.node_id,
                         seg_a,
                         seg_b,
                         prev_center,
@@ -880,6 +1314,7 @@ fn collect_voxel_collider_contacts(
                         lmin,
                         lmax,
                         cand.world_mat,
+                        cand.node_id,
                         seg_a,
                         seg_b,
                         prev_center,
@@ -897,6 +1332,7 @@ fn collect_transformed_box_contacts(
     lmin: Vec3,
     lmax: Vec3,
     world_mat: Mat4,
+    node_id: NodeId,
     seg_a: Vec3,
     seg_b: Vec3,
     prev_center: Vec3,
@@ -907,6 +1343,7 @@ fn collect_transformed_box_contacts(
         let wmin = world_mat.transform_point3(lmin);
         let wmax = world_mat.transform_point3(lmax);
         if let Some(c) = capsule_aabb_contact(
+            node_id,
             seg_a,
             seg_b,
             prev_center,
@@ -950,9 +1387,16 @@ fn collect_transformed_box_contacts(
         (3, 6, 2),
     ];
     for (i0, i1, i2) in BOX_TRIS {
-        if let Some(contact) =
-            capsule_triangle_contact(seg_a, seg_b, prev_center, radius, c[i0], c[i1], c[i2])
-        {
+        if let Some(contact) = capsule_triangle_contact(
+            node_id,
+            seg_a,
+            seg_b,
+            prev_center,
+            radius,
+            c[i0],
+            c[i1],
+            c[i2],
+        ) {
             out.push(contact);
         }
     }
@@ -966,7 +1410,7 @@ fn probe_floor_height(
     probe_radius: f32,
     min_floor_ny: f32,
     strict: bool,
-) -> Option<(f32, Vec3)> {
+) -> Option<(f32, Vec3, NodeId)> {
     let qmin = Vec3::new(
         top_origin.x - probe_radius - 0.1,
         top_origin.y - max_distance,
@@ -991,7 +1435,7 @@ fn probe_floor_height(
 }
 
 /// Multi-ray vertical footprint probe (center + 4 cardinal offsets inside capsule radius)
-/// returning the highest walkable floor/stair tread hit `(hit_y, normal)` within `max_distance`.
+/// returning the highest walkable floor/stair tread hit `(hit_y, normal, node_id)` within `max_distance`.
 fn probe_floor_height_in_colliders(
     scene: &SceneState,
     colliders: &[BvhColliderCandidate],
@@ -1000,7 +1444,7 @@ fn probe_floor_height_in_colliders(
     probe_radius: f32,
     min_floor_ny: f32,
     tri_scratch: &mut Vec<MeshBvhTriangle>,
-) -> Option<(f32, Vec3)> {
+) -> Option<(f32, Vec3, NodeId)> {
     if colliders.is_empty() || max_distance <= 1e-4 {
         return None;
     }
@@ -1017,7 +1461,7 @@ fn probe_floor_height_in_colliders(
         Vec3::new(-diag, 0.0, -diag),
     ];
     let ray_dir = -Vec3::Y;
-    let mut best_hit: Option<(f32, Vec3)> = None;
+    let mut best_hit: Option<(f32, Vec3, NodeId)> = None;
 
     let qmin = Vec3::new(
         top_origin.x - probe_radius - 0.05,
@@ -1071,9 +1515,9 @@ fn probe_floor_height_in_colliders(
                     if wn.y >= min_floor_ny
                         && wp.y <= top_origin.y + 1e-4
                         && wp.y >= top_origin.y - max_distance - 1e-4
-                        && best_hit.is_none_or(|(by, _)| wp.y > by)
+                        && best_hit.is_none_or(|(by, _, _)| wp.y > by)
                     {
-                        best_hit = Some((wp.y, wn));
+                        best_hit = Some((wp.y, wn, cand.node_id));
                     }
                 }
             }
@@ -1105,8 +1549,8 @@ fn probe_floor_height_in_colliders(
                             if wn.dot(ray_dir) > 0.0 {
                                 wn = -wn;
                             }
-                            if wn.y >= min_floor_ny && best_hit.is_none_or(|(by, _)| wp.y > by) {
-                                best_hit = Some((wp.y, wn));
+                            if wn.y >= min_floor_ny && best_hit.is_none_or(|(by, _, _)| wp.y > by) {
+                                best_hit = Some((wp.y, wn, cand.node_id));
                             }
                         }
                     }
@@ -1134,8 +1578,8 @@ fn probe_floor_height_in_colliders(
                         {
                             if t >= 0.0 && t <= max_distance {
                                 let hit_y = ray_orig.y - t;
-                                if best_hit.is_none_or(|(by, _)| hit_y > by) {
-                                    best_hit = Some((hit_y, wn));
+                                if best_hit.is_none_or(|(by, _, _)| hit_y > by) {
+                                    best_hit = Some((hit_y, wn, cand.node_id));
                                 }
                             }
                         }
@@ -1148,7 +1592,169 @@ fn probe_floor_height_in_colliders(
     best_hit
 }
 
+/// Multi-ray upward footprint probe returning `(clearance_m, node_id)` for the lowest overhead
+/// ceiling/lintel surface relative to `feet_y`.
+fn probe_headroom_in_colliders(
+    scene: &SceneState,
+    colliders: &[BvhColliderCandidate],
+    origin: Vec3,
+    feet_y: f32,
+    max_distance: f32,
+    probe_radius: f32,
+    tri_scratch: &mut Vec<MeshBvhTriangle>,
+) -> Option<(f32, NodeId)> {
+    if colliders.is_empty() || max_distance <= 1e-4 {
+        return None;
+    }
+    let offsets = [
+        Vec3::ZERO,
+        Vec3::new(probe_radius, 0.0, 0.0),
+        Vec3::new(-probe_radius, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, probe_radius),
+        Vec3::new(0.0, 0.0, -probe_radius),
+    ];
+    let ray_dir = Vec3::Y;
+    let mut best_hit: Option<(f32, NodeId)> = None;
+
+    let qmin = Vec3::new(
+        origin.x - probe_radius - 0.05,
+        origin.y - 0.05,
+        origin.z - probe_radius - 0.05,
+    );
+    let qmax = Vec3::new(
+        origin.x + probe_radius + 0.05,
+        feet_y + max_distance + 0.05,
+        origin.z + probe_radius + 0.05,
+    );
+
+    for cand in colliders {
+        if !aabbs_overlap(qmin, qmax, cand.world_bounds.0, cand.world_bounds.1) {
+            continue;
+        }
+        if cand.is_voxel {
+            let Some(vol) = scene.voxel_volumes.get(&cand.node_id) else {
+                continue;
+            };
+            let s = scene.unit_scale;
+            if !s.is_finite() || s <= 0.0 {
+                continue;
+            }
+            for off in offsets {
+                let ray_orig = origin + off;
+                let local_orig = cand.inv_world.transform_point3(ray_orig);
+                let local_dir_raw = cand.inv_world.transform_vector3(ray_dir);
+                let local_len = local_dir_raw.length();
+                if local_len <= 1e-8 || !local_orig.is_finite() || !local_dir_raw.is_finite() {
+                    continue;
+                }
+                let local_dir = local_dir_raw / local_len;
+                let local_max_t = (max_distance * local_len).max(0.0);
+                if let Some((lp, ln)) = crate::scene::spatial::raycast_voxel_volume_chunked(
+                    vol,
+                    s,
+                    local_orig,
+                    local_dir,
+                    local_max_t,
+                ) {
+                    let wp = cand.world_mat.transform_point3(lp);
+                    let mut wn = cand
+                        .inv_world
+                        .transpose()
+                        .transform_vector3(ln)
+                        .normalize_or_zero();
+                    if wn.dot(ray_dir) > 0.0 {
+                        wn = -wn;
+                    }
+                    let clearance = (wp.y - feet_y).max(0.0);
+                    if wn.y <= -0.25
+                        && wp.y >= origin.y - 1e-4
+                        && clearance <= max_distance + 1e-4
+                        && best_hit.is_none_or(|(bh, _)| clearance < bh)
+                    {
+                        best_hit = Some((clearance, cand.node_id));
+                    }
+                }
+            }
+        } else if let Some(mesh_bvh) = &cand.mesh_bvh {
+            if cand.collision_profile == CollisionProfile::ConvexOrBox {
+                if let Some((lmin, lmax)) = mesh_bvh.aabb() {
+                    for off in offsets {
+                        let ray_orig = origin + off;
+                        let local_orig = cand.inv_world.transform_point3(ray_orig);
+                        let local_dir_raw = cand.inv_world.transform_vector3(ray_dir);
+                        let local_len = local_dir_raw.length();
+                        if local_len <= 1e-8 {
+                            continue;
+                        }
+                        let local_dir = local_dir_raw / local_len;
+                        if let Some((t, ln)) = ray_aabb_hit_with_normal(
+                            local_orig,
+                            local_dir,
+                            lmin,
+                            lmax,
+                            max_distance * local_len,
+                        ) {
+                            let wp = cand.world_mat.transform_point3(local_orig + local_dir * t);
+                            let mut wn = cand
+                                .inv_world
+                                .transpose()
+                                .transform_vector3(ln)
+                                .normalize_or_zero();
+                            if wn.dot(ray_dir) > 0.0 {
+                                wn = -wn;
+                            }
+                            let clearance = (wp.y - feet_y).max(0.0);
+                            if wn.y <= -0.25
+                                && wp.y >= origin.y - 1e-4
+                                && clearance <= max_distance + 1e-4
+                                && best_hit.is_none_or(|(bh, _)| clearance < bh)
+                            {
+                                best_hit = Some((clearance, cand.node_id));
+                            }
+                        }
+                    }
+                }
+            } else if let Some((local_min, local_max)) =
+                transform_aabb_bounds(cand.inv_world, qmin, qmax)
+            {
+                tri_scratch.clear();
+                mesh_bvh.query_aabb_triangles(local_min, local_max, tri_scratch);
+                for tri in tri_scratch.iter() {
+                    let w0 = cand.world_mat.transform_point3(tri.v0);
+                    let w1 = cand.world_mat.transform_point3(tri.v1);
+                    let w2 = cand.world_mat.transform_point3(tri.v2);
+                    let mut wn = (w1 - w0).cross(w2 - w0).normalize_or_zero();
+                    if wn.y > 0.0 {
+                        wn = -wn;
+                    }
+                    if wn.y > -0.25 {
+                        continue;
+                    }
+                    for off in offsets {
+                        let ray_orig = origin + off;
+                        if let Some(t) =
+                            intersect_ray_triangle_double_sided(ray_orig, ray_dir, w0, w1, w2)
+                        {
+                            let hit_y = ray_orig.y + t;
+                            let clearance = (hit_y - feet_y).max(0.0);
+                            if t >= 0.0
+                                && clearance <= max_distance
+                                && best_hit.is_none_or(|(bh, _)| clearance < bh)
+                            {
+                                best_hit = Some((clearance, cand.node_id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    best_hit
+}
+
 fn capsule_aabb_contact(
+    node_id: NodeId,
     seg_a: Vec3,
     seg_b: Vec3,
     prev_center: Vec3,
@@ -1180,6 +1786,7 @@ fn capsule_aabb_contact(
         return Some(CapsuleContact {
             normal: diff / dist,
             penetration: radius - dist,
+            node_id,
         });
     }
 
@@ -1214,10 +1821,13 @@ fn capsule_aabb_contact(
     Some(CapsuleContact {
         normal: best.1,
         penetration: radius + best.0,
+        node_id,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capsule_triangle_contact(
+    node_id: NodeId,
     seg_a: Vec3,
     seg_b: Vec3,
     prev_center: Vec3,
@@ -1254,16 +1864,19 @@ fn capsule_triangle_contact(
             return Some(CapsuleContact {
                 normal,
                 penetration: radius + signed_behind.max(0.0),
+                node_id,
             });
         }
         Some(CapsuleContact {
             normal,
             penetration: radius - dist,
+            node_id,
         })
     } else {
         Some(CapsuleContact {
             normal: tri_n,
             penetration: radius,
+            node_id,
         })
     }
 }
@@ -2086,5 +2699,201 @@ mod tests {
         }
         assert!(!void_ch.grounded);
         assert!(void_ch.feet_position.y < -0.5);
+    }
+
+    #[test]
+    fn wt1_telemetry_records_standing_blocking_nodes_headroom_and_void_drop() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let floor_id = add_mesh_with_ref(
+            &mut scene,
+            &mut history,
+            "Floor",
+            make_box_mesh(Vec3::new(-5.0, -0.2, -5.0), Vec3::new(5.0, 0.0, 5.0)),
+            "floor",
+            CollisionProfile::StaticTrimesh,
+            OccluderRole::Occluder,
+        );
+        let wall_id = add_mesh_with_ref(
+            &mut scene,
+            &mut history,
+            "Wall",
+            make_box_mesh(Vec3::new(-4.0, 0.0, -2.4), Vec3::new(4.0, 3.0, -2.0)),
+            "wall",
+            CollisionProfile::StaticTrimesh,
+            OccluderRole::Occluder,
+        );
+        // Low ceiling slab above a separate standing spot at x=3.0, z=0.0 (below 1.75m capsule height).
+        add_mesh_with_ref(
+            &mut scene,
+            &mut history,
+            "LowCeiling",
+            make_box_mesh(Vec3::new(2.0, 1.50, -1.0), Vec3::new(4.0, 1.70, 1.0)),
+            "ceiling",
+            CollisionProfile::StaticTrimesh,
+            OccluderRole::Occluder,
+        );
+
+        let bvh = TwoLevelBvh::build(&scene);
+        // Verify headroom ray detects the 1.50m ceiling directly overhead when standing on floor.
+        let mut under_ch =
+            WalkthroughCharacterState::new(Vec3::new(3.0, 0.0, 0.0), 0.0, Default::default());
+        step_walkthrough_character(
+            &mut under_ch,
+            &scene,
+            &bvh,
+            WalkthroughInput::default(),
+            1.0 / 60.0,
+        );
+        assert_eq!(under_ch.standing_on_node_id, Some(floor_id));
+        let headroom = under_ch
+            .headroom_clearance_m
+            .expect("low ceiling must be detected");
+        assert!(
+            (headroom - 1.50).abs() < 0.05,
+            "expected headroom ~1.50m, got {headroom}"
+        );
+
+        let mut ch = spawn_walkthrough_character(
+            &scene,
+            &bvh,
+            [0.0, 0.0],
+            1.0,
+            0.0,
+            WalkthroughCharacterConfig::default(),
+        );
+        assert_eq!(ch.standing_on_node_id, Some(floor_id));
+        assert!(ch.ground_slope_deg().abs() < 1.0);
+
+        let report = simulate_walkthrough_move(
+            &mut ch,
+            &scene,
+            &bvh,
+            WalkthroughInput {
+                move_forward: 1.0,
+                move_right: 0.0,
+                sprint: false,
+                jump_pressed: false,
+                yaw: 0.0,
+            },
+            1.5,
+        );
+        assert!(report.was_blocked);
+        assert_eq!(report.blocked_by_node_id, Some(wall_id));
+        assert!(!report.fell_into_void);
+        assert!(report.distance_traveled_m > 1.0);
+
+        // Empty scene with grid disabled must flag fell_into_void.
+        let mut empty = SceneState::new();
+        empty.environment.show_grid = false;
+        let empty_bvh = TwoLevelBvh::build(&empty);
+        let mut void_ch = spawn_walkthrough_character(
+            &empty,
+            &empty_bvh,
+            [0.0, 0.0],
+            1.0,
+            0.0,
+            WalkthroughCharacterConfig::default(),
+        );
+        let void_report = simulate_walkthrough_move(
+            &mut void_ch,
+            &empty,
+            &empty_bvh,
+            WalkthroughInput::default(),
+            1.5,
+        );
+        assert!(void_report.fell_into_void);
+        assert_eq!(void_ch.standing_on_node_id, None);
+        assert_eq!(void_report.headroom_clearance_m, None);
+    }
+
+    #[test]
+    fn wt1_waypoint_runner_diagnoses_pass_wall_riser_and_low_ceiling() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        add_mesh_with_ref(
+            &mut scene,
+            &mut history,
+            "Floor",
+            make_box_mesh(Vec3::new(-6.0, -0.2, -12.0), Vec3::new(6.0, 0.0, 6.0)),
+            "floor",
+            CollisionProfile::StaticTrimesh,
+            OccluderRole::Occluder,
+        );
+        // Valid 0.25m step at z in [-3.0, -1.5]
+        add_mesh_with_ref(
+            &mut scene,
+            &mut history,
+            "GoodStep",
+            make_box_mesh(Vec3::new(-2.0, 0.0, -3.0), Vec3::new(2.0, 0.25, -1.5)),
+            "good_step",
+            CollisionProfile::StaticTrimesh,
+            OccluderRole::Occludee,
+        );
+        // Too-tall riser (+0.55m above GoodStep) at z in [-5.0, -3.0]
+        let tall_id = add_mesh_with_ref(
+            &mut scene,
+            &mut history,
+            "TallRiser",
+            make_box_mesh(Vec3::new(-2.0, 0.0, -5.0), Vec3::new(2.0, 0.80, -3.0)),
+            "tall_riser",
+            CollisionProfile::StaticTrimesh,
+            OccluderRole::Occludee,
+        );
+        // Low lintel along a separate lane at x=3.5, z in [-3.5, -2.5], y=1.40..1.80
+        let lintel_id = add_mesh_with_ref(
+            &mut scene,
+            &mut history,
+            "LowLintel",
+            make_box_mesh(Vec3::new(2.5, 1.40, -3.5), Vec3::new(4.5, 1.80, -2.5)),
+            "lintel",
+            CollisionProfile::StaticTrimesh,
+            OccluderRole::Occluder,
+        );
+
+        let bvh = TwoLevelBvh::build(&scene);
+        let mut ch = spawn_walkthrough_character(
+            &scene,
+            &bvh,
+            [0.0, 0.0],
+            1.0,
+            0.0,
+            WalkthroughCharacterConfig::default(),
+        );
+        let report = run_walkthrough_path(
+            &mut ch,
+            &scene,
+            &bvh,
+            &[Vec3::new(0.0, 0.25, -2.2), Vec3::new(0.0, 0.80, -4.2)],
+        );
+        assert!(!report.passed);
+        assert_eq!(report.segments.len(), 2);
+        assert!(report.segments[0].passed, "first segment should pass");
+        assert!(report.segments[0].max_step_climbed_m > 0.1);
+        assert!(!report.segments[1].passed);
+        assert!(report.segments[1].riser_exceeds_step_limit);
+        assert_eq!(report.segments[1].blocking_node_id, Some(tall_id));
+        assert_eq!(
+            report.segments[1].blocking_node_name.as_deref(),
+            Some("TallRiser")
+        );
+
+        // Low headroom lane check.
+        let mut ch2 = spawn_walkthrough_character(
+            &scene,
+            &bvh,
+            [3.5, -1.5],
+            1.0,
+            0.0,
+            WalkthroughCharacterConfig::default(),
+        );
+        let low_report = run_walkthrough_path(&mut ch2, &scene, &bvh, &[Vec3::new(3.5, 0.0, -3.0)]);
+        assert!(!low_report.passed);
+        assert!(low_report.segments[0].headroom_below_capsule);
+        assert_eq!(low_report.segments[0].blocking_node_id, Some(lintel_id));
+        assert_eq!(
+            low_report.segments[0].blocking_node_name.as_deref(),
+            Some("LowLintel")
+        );
     }
 }
