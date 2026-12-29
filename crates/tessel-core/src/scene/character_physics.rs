@@ -1719,12 +1719,13 @@ fn probe_headroom_in_colliders(
             {
                 tri_scratch.clear();
                 mesh_bvh.query_aabb_triangles(local_min, local_max, tri_scratch);
+                let flip_det = cand.world_mat.determinant() < 0.0;
                 for tri in tri_scratch.iter() {
                     let w0 = cand.world_mat.transform_point3(tri.v0);
                     let w1 = cand.world_mat.transform_point3(tri.v1);
                     let w2 = cand.world_mat.transform_point3(tri.v2);
                     let mut wn = (w1 - w0).cross(w2 - w0).normalize_or_zero();
-                    if wn.y > 0.0 {
+                    if flip_det {
                         wn = -wn;
                     }
                     if wn.y > -0.25 {
@@ -2872,6 +2873,11 @@ mod tests {
         assert!(report.segments[0].max_step_climbed_m > 0.1);
         assert!(!report.segments[1].passed);
         assert!(report.segments[1].riser_exceeds_step_limit);
+        assert!(!report.segments[1].headroom_below_capsule);
+        assert_eq!(
+            report.segments[1].failure_reason.as_deref(),
+            Some("riser_exceeds_step_limit")
+        );
         assert_eq!(report.segments[1].blocking_node_id, Some(tall_id));
         assert_eq!(
             report.segments[1].blocking_node_name.as_deref(),

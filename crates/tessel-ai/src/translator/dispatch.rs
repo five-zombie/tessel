@@ -340,6 +340,30 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "viewport",
+        action: "get_walkthrough_state",
+        legacy_name: "viewport_get_walkthrough_state",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "viewport",
+        action: "walkthrough_teleport",
+        legacy_name: "viewport_walkthrough_teleport",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "viewport",
+        action: "walkthrough_move",
+        legacy_name: "viewport_walkthrough_move",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "viewport",
+        action: "walkthrough_follow_path",
+        legacy_name: "viewport_walkthrough_follow_path",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "viewport",
         action: "set_background",
         legacy_name: "viewport_set_background",
         inner_action_key: None,

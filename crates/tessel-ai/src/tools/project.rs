@@ -64,6 +64,168 @@ pub(super) fn project_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "viewport_get_walkthrough_state",
+            "description": "Read the current View Renderer walkthrough physics capsule telemetry (position, eye_position, yaw_deg, pitch_deg, velocity, capsule_radius_m, capsule_height_m, step_up_height_m, is_grounded, standing_on_node_id, ground_slope_deg, blocked_by_node_id, headroom_clearance_m, crouching). Strictly read-only against scene geometry (allowed in View Renderer mode; never bumps scene.revision).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "viewport_walkthrough_teleport",
+            "description": "Teleport the View Renderer walkthrough physics capsule to a world-space position with optional yaw_deg, pitch_deg, snap_to_ground (default true), and capsule dimension overrides (capsule_radius_m, capsule_height_m, step_up_height_m). Strictly read-only against scene geometry (allowed in View Renderer mode; never bumps scene.revision).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "position": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "description": "Target feet world position [x, y, z] in meters"
+                    },
+                    "yaw_deg": {
+                        "type": "number",
+                        "description": "Optional horizontal facing yaw in degrees"
+                    },
+                    "pitch_deg": {
+                        "type": "number",
+                        "minimum": -85.0,
+                        "maximum": 85.0,
+                        "description": "Optional first-person camera pitch in degrees (-85..=85)"
+                    },
+                    "snap_to_ground": {
+                        "type": "boolean",
+                        "description": "Probe downward and snap feet onto the nearest walkable floor below position (default true)"
+                    },
+                    "capsule_radius_m": {
+                        "type": "number",
+                        "minimum": 0.10,
+                        "maximum": 1.50,
+                        "description": "Optional capsule radius in meters (0.10..=1.50, default 0.30)"
+                    },
+                    "capsule_height_m": {
+                        "type": "number",
+                        "minimum": 0.25,
+                        "maximum": 5.0,
+                        "description": "Optional standing capsule height in meters (0.25..=5.0, default 1.75)"
+                    },
+                    "step_up_height_m": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "description": "Optional maximum automatic stair step-up riser height in meters (0.0..=1.0, default 0.35)"
+                    }
+                },
+                "required": ["position"]
+            }
+        }),
+        json!({
+            "name": "viewport_walkthrough_move",
+            "description": "Advance the View Renderer walkthrough physics capsule deterministically per physics tick using either distance-based forward_m/strafe_m OR stick-based move_input [forward, right] + duration_secs (+ optional sprint, turn_yaw_deg, pitch_deg, jump, crouch). Reports start/end position, distance_traveled_m, was_blocked, blocked_by_node_id, max_step_climbed_m, fell_into_void, headroom_clearance_m, and optional post-move first-person preview screenshot (include_screenshot=true). Strictly read-only against scene geometry (allowed in View Renderer mode; never bumps scene.revision).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "forward_m": {
+                        "type": "number",
+                        "minimum": -200.0,
+                        "maximum": 200.0,
+                        "description": "Forward/backward target travel distance in meters (+forward, -backward; mutually exclusive with move_input)"
+                    },
+                    "strafe_m": {
+                        "type": "number",
+                        "minimum": -200.0,
+                        "maximum": 200.0,
+                        "description": "Right/left strafe target travel distance in meters (+right, -left; mutually exclusive with move_input)"
+                    },
+                    "move_input": {
+                        "type": "array",
+                        "items": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Normalized movement input [forward, strafe] in [-1.0, 1.0] paired with duration_secs (mutually exclusive with forward_m/strafe_m)"
+                    },
+                    "duration_secs": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 60.0,
+                        "description": "Simulated movement duration in seconds (0.0..=60.0) when using move_input or jump"
+                    },
+                    "sprint": {
+                        "type": "boolean",
+                        "description": "Multiply walking speed by sprint_multiplier (default false)"
+                    },
+                    "turn_yaw_deg": {
+                        "type": "number",
+                        "minimum": -3600.0,
+                        "maximum": 3600.0,
+                        "description": "Relative horizontal yaw delta in degrees applied before moving"
+                    },
+                    "pitch_deg": {
+                        "type": "number",
+                        "minimum": -85.0,
+                        "maximum": 85.0,
+                        "description": "Optional first-person camera pitch in degrees (-85..=85)"
+                    },
+                    "jump": {
+                        "type": "boolean",
+                        "description": "Trigger a jump impulse on the first tick if grounded (default false)"
+                    },
+                    "crouch": {
+                        "type": "boolean",
+                        "description": "Set crouch state (true lowers capsule height to ~62%; false stands up when overhead headroom permits)"
+                    },
+                    "include_screenshot": {
+                        "type": "boolean",
+                        "description": "Capture a first-person eye-level viewport screenshot after moving (requires offscreen GPU renderer; default false)"
+                    },
+                    "width": { "type": "integer", "minimum": 16, "maximum": 1024 },
+                    "height": { "type": "integer", "minimum": 16, "maximum": 1024 },
+                    "fov_deg": { "type": "number", "minimum": 15.0, "maximum": 110.0 },
+                    "preview": { "type": "boolean" },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"] },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0 },
+                    "draft_mode": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "viewport_walkthrough_follow_path",
+            "description": "Walk the View Renderer physics capsule sequentially across waypoints [[x, y, z], ...] and report per-segment reachability diagnostics (passed, stuck_position, blocking_node_id/name, riser_exceeds_step_limit, headroom_clearance_m, headroom_below_capsule, max_step_climbed_m, fell_into_void, failure_reason), with optional 2x2 waypoint eye-level contact-sheet screenshot (include_contact_sheet=true). Strictly read-only against scene geometry (allowed in View Renderer mode; never bumps scene.revision).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "waypoints": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "items": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 3,
+                            "maxItems": 3
+                        },
+                        "description": "Ordered world-space waypoint coordinates [[x, y, z], ...] in meters (1..=64)"
+                    },
+                    "include_contact_sheet": {
+                        "type": "boolean",
+                        "description": "Render a 2x2 first-person contact-sheet screenshot across up to 4 sampled waypoints (requires offscreen GPU renderer; default false)"
+                    },
+                    "cell_width": { "type": "integer", "minimum": 64, "maximum": 512 },
+                    "cell_height": { "type": "integer", "minimum": 64, "maximum": 512 },
+                    "fov_deg": { "type": "number", "minimum": 15.0, "maximum": 110.0 },
+                    "preview": { "type": "boolean" },
+                    "draw_labels": { "type": "boolean", "description": "Overlay waypoint pass/fail labels onto contact-sheet quadrants (default true)" },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"] },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0 },
+                    "draft_mode": { "type": "boolean" }
+                },
+                "required": ["waypoints"]
+            }
+        }),
+        json!({
             "name": "project_describe_tiers",
             "description": "Return the authoritative capability and limit matrix for all 6 Tessel type_file contracts (pixel, voxel, low-poly, low-mid-poly, mid-poly, mid-high-poly), or filter to a single type_file. Read-only; mirrors tessel://tiers and is always allowed in View Renderer mode.",
             "inputSchema": {

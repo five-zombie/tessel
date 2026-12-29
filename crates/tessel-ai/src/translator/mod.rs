@@ -19,6 +19,7 @@ mod tessel_change;
 #[cfg(test)]
 mod tests;
 mod voxel;
+pub(crate) mod walkthrough;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -30,6 +31,7 @@ use tessel_core::{GroupPath, HistoryStack, NodeId, SceneState};
 use crate::change_session_store::TesselChangeSessionStore;
 use crate::error::AiError;
 use crate::mcp::McpProgressUpdate;
+use crate::walkthrough_session::WalkthroughSessionStore;
 
 /// Object-safe renderer callback type passed from MCP servers (`McpServer` headless or live GUI
 /// HTTP worker) so composite batch calls (`scene_batch`, `tessel_change`) can execute
@@ -47,6 +49,7 @@ pub type ViewportRenderFn<'f> = dyn FnMut(
 #[derive(Default)]
 pub(crate) struct TranslatorRuntime<'a, 'r, 'f> {
     pub change_sessions: Option<&'a Mutex<TesselChangeSessionStore>>,
+    pub walkthrough_sessions: Option<&'a Mutex<WalkthroughSessionStore>>,
     pub progress_tx: Option<&'a mpsc::SyncSender<McpProgressUpdate>>,
     pub grouped_call_ctx: Option<(&'a str, &'a str)>,
     pub viewport_render: Option<&'r mut ViewportRenderFn<'f>>,
@@ -422,6 +425,16 @@ pub(crate) fn execute_tool_call_with_runtime(
         dynamics::execute_snap_modular_socket(args, scene, history)
     } else if name == "scene_evaluate_environment_dynamics" {
         dynamics::execute_evaluate_environment_dynamics(args)
+    } else if walkthrough::is_walkthrough_tool(name) {
+        walkthrough::execute(
+            name,
+            args,
+            scene,
+            effective_dir,
+            active_workspace,
+            runtime.walkthrough_sessions,
+            runtime.viewport_render,
+        )
     } else if name.starts_with("scene_")
         || name.starts_with("palette_")
         || name.starts_with("history_")
@@ -688,6 +701,8 @@ pub struct SceneInspectOptions<'a> {
     pub summary_only: bool,
     /// Active MCP session host mode (`live_gui` vs `headless`) (`ER3`, `#11`).
     pub session_mode: crate::mcp::McpSessionMode,
+    /// Optional active walkthrough capsule telemetry summary (`WT2`, `#34`).
+    pub walkthrough_summary: Option<Value>,
 }
 
 impl Default for SceneInspectOptions<'_> {
@@ -702,6 +717,7 @@ impl Default for SceneInspectOptions<'_> {
             include_groups: None,
             summary_only: false,
             session_mode: crate::mcp::McpSessionMode::Headless,
+            walkthrough_summary: None,
         }
     }
 }
@@ -1028,6 +1044,9 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         if let Some(groups) = groups_json {
             out["groups"] = json!(groups);
         }
+        if let Some(wt) = opts.walkthrough_summary {
+            out["walkthrough"] = wt;
+        }
         sanitize_f32_json_value(&mut out);
         return out;
     }
@@ -1131,6 +1150,9 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
             "duration_secs": scene.master_sequencer.duration_secs,
             "track_count": scene.master_sequencer.tracks.len()
         });
+    }
+    if let Some(wt) = opts.walkthrough_summary {
+        out["walkthrough"] = wt;
     }
     sanitize_f32_json_value(&mut out);
     out

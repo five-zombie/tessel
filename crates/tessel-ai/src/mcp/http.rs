@@ -425,6 +425,8 @@ fn is_heavy_tool_name(tool_name: &str) -> bool {
             | "viewport_screenshot_grid"
             | "viewport_render_bookmarks"
             | "viewport_render_queue"
+            | "viewport_walkthrough_move"
+            | "viewport_walkthrough_follow_path"
             | "project_export"
             | "project_open"
             | "project_save"

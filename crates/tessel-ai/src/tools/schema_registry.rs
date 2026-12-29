@@ -1097,7 +1097,7 @@ mod tests {
     fn gs2_schema_registry_covers_all_299_dispatch_entries_and_tier_filtering() {
         let reg = registry();
         assert_eq!(reg.records.len(), GROUPED_TOOL_DISPATCH.len());
-        assert_eq!(reg.records.len(), 317);
+        assert_eq!(reg.records.len(), 321);
         assert_eq!(reg.by_group.len(), 17);
 
         for entry in GROUPED_TOOL_DISPATCH {

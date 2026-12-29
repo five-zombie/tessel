@@ -129,6 +129,7 @@ pub(super) fn execute(
                 include_groups,
                 summary_only,
                 session_mode,
+                walkthrough_summary: None,
             };
             let mut out = if let Some(ws) = active_workspace {
                 json!({

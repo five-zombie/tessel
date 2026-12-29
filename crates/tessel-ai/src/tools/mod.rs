@@ -304,6 +304,7 @@ pub fn tool_annotations_for_name(name: &str) -> Value {
             | "character_evaluate_balance"
             | "camera_get"
             | "camera_list_bookmarks"
+            | "viewport_get_walkthrough_state"
             | "viewport_screenshot_read_chunk"
             | "project_describe_tiers"
             | "project_prefab_list"
@@ -348,6 +349,7 @@ pub fn tool_annotations_for_name(name: &str) -> Value {
                 | "viewport_set_sky"
                 | "viewport_set_preview"
                 | "viewport_set_view_renderer"
+                | "viewport_walkthrough_teleport"
                 | "viewport_solo_group"
                 | "viewport_set_section_plane"
                 | "character_apply_anatomical_limits"
@@ -380,10 +382,10 @@ fn enrich_tool_annotations(tools: &mut [Value]) {
     }
 }
 
-/// Returns all 317 flat legacy tool schemas (retained internally for backward-compatibility
+/// Returns all 321 flat legacy tool schemas (retained internally for backward-compatibility
 /// validation and parity testing).
 pub fn legacy_tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(317);
+    let mut tools = Vec::with_capacity(321);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -585,7 +587,7 @@ mod tests {
         assert!(!names.contains("workspace_list"));
 
         let legacy_defs = super::legacy_tool_definitions();
-        assert_eq!(legacy_defs.len(), 317);
+        assert_eq!(legacy_defs.len(), 321);
         let legacy_names: HashSet<&str> = legacy_defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -4291,7 +4293,7 @@ mod tests {
         let legacy = super::legacy_tool_definitions();
 
         assert_eq!(grouped.len(), 17);
-        assert_eq!(legacy.len(), 317);
+        assert_eq!(legacy.len(), 321);
 
         let grouped_bytes = serde_json::to_vec(&grouped)
             .expect("serialize grouped tools")
@@ -4357,7 +4359,7 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|n| n.as_str()).map(|n| (n, d)))
             .collect();
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 317);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 321);
 
         for entry in GROUPED_TOOL_DISPATCH {
             let desc = super::schema_registry::describe_action(entry.group, entry.action, None)
@@ -4452,8 +4454,8 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(legacy_names.len(), 317);
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 317);
+        assert_eq!(legacy_names.len(), 321);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 321);
 
         let mut seen_group_actions = HashSet::new();
         let mut seen_legacy = HashSet::new();

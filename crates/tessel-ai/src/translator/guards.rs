@@ -18,6 +18,11 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
     match name {
         // Explicit View Renderer state/helper toggle (allows exiting read-only lock or switching helper).
         "viewport_set_view_renderer"
+        // Read-only walkthrough physics capsule control & telemetry (Issue #34, WT2).
+        | "viewport_get_walkthrough_state"
+        | "viewport_walkthrough_teleport"
+        | "viewport_walkthrough_move"
+        | "viewport_walkthrough_follow_path"
         // Read-only scene, geometry, voxel, pixel, and character inspection tools.
         | "scene_inspect"
         | "scene_inspect_clip"

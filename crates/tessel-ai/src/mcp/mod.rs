@@ -21,6 +21,7 @@ use crate::translator::{
     canonical_export_dir_string, execute_tool_call_with_runtime, palette_summary_json,
     TranslatorRuntime,
 };
+use crate::walkthrough_session::WalkthroughSessionStore;
 
 pub use http::{LiveMcpRequest, LiveMcpServerHandle, McpProgressUpdate};
 pub use workspace::{
@@ -183,6 +184,29 @@ pub fn dispatch_mcp_message_with_renderer(
     history: &mut HistoryStack,
     allowed_export_dir: &std::path::Path,
     options: McpDispatchOptions<'_>,
+    viewport_render: Option<&mut crate::translator::ViewportRenderFn<'_>>,
+) -> Option<Value> {
+    dispatch_mcp_message_with_walkthrough(
+        request,
+        scene,
+        history,
+        allowed_export_dir,
+        options,
+        None,
+        viewport_render,
+    )
+}
+
+/// Processes a single JSON-RPC 2.0 MCP request with an optional persistent
+/// [`WalkthroughSessionStore`] (for read-only View Renderer walkthrough telemetry, teleport,
+/// move, and waypoint path validation) and optional offscreen viewport render callback (`WT2`).
+pub fn dispatch_mcp_message_with_walkthrough(
+    request: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    allowed_export_dir: &std::path::Path,
+    options: McpDispatchOptions<'_>,
+    walkthrough_sessions: Option<&Mutex<WalkthroughSessionStore>>,
     viewport_render: Option<&mut crate::translator::ViewportRenderFn<'_>>,
 ) -> Option<Value> {
     let preview_png = options.preview_png;
@@ -373,13 +397,14 @@ pub fn dispatch_mcp_message_with_renderer(
                 None,
                 TranslatorRuntime {
                     change_sessions: options.change_sessions,
+                    walkthrough_sessions,
                     progress_tx: options.progress_tx,
                     grouped_call_ctx: grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
                     viewport_render,
                     session_mode: options.session_mode,
                 },
             ) {
-                Ok(val) => {
+                Ok(mut val) => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     if elapsed_ms >= 100 {
                         tracing::info!(
@@ -397,8 +422,18 @@ pub fn dispatch_mcp_message_with_renderer(
                             "MCP tool call succeeded"
                         );
                     }
+                    let extra_blocks = val
+                        .as_object_mut()
+                        .and_then(|obj| {
+                            obj.remove(crate::translator::walkthrough::MCP_EXTRA_CONTENT_KEY)
+                        })
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default();
+                    let mut content = Vec::with_capacity(1 + extra_blocks.len());
+                    content.push(json!({ "type": "text", "text": val.to_string() }));
+                    content.extend(extra_blocks);
                     Ok(json!({
-                        "content": [{ "type": "text", "text": val.to_string() }],
+                        "content": content,
                         "isError": false
                     }))
                 }
@@ -470,10 +505,18 @@ pub fn dispatch_mcp_message_with_renderer(
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
             match uri {
                 "tessel://scene/summary" => {
+                    let owner_ws = resolved_workspace.map(|w| w.id.as_str());
+                    let walkthrough_summary = walkthrough_sessions.and_then(|store| {
+                        let guard = store
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.summary_json(owner_ws, scene)
+                    });
                     let summary = crate::translator::scene_summary_json_with_options(
                         scene,
                         crate::translator::SceneInspectOptions {
                             session_mode: options.session_mode,
+                            walkthrough_summary,
                             ..Default::default()
                         },
                     );
@@ -828,6 +871,7 @@ pub struct McpServer {
     pub workspaces: Vec<WorkspaceEntry>,
     pub chunk_store: ScreenshotChunkStore,
     pub change_sessions: Mutex<TesselChangeSessionStore>,
+    pub walkthrough_sessions: Mutex<WalkthroughSessionStore>,
     workspace_sessions: BTreeMap<String, (SceneState, HistoryStack)>,
     workspace_loader: Option<Box<dyn Fn() -> Vec<WorkspaceEntry> + Send>>,
     renderer: Option<Box<dyn crate::headless::OffscreenRenderer>>,
@@ -855,6 +899,7 @@ impl McpServer {
             workspaces,
             chunk_store: ScreenshotChunkStore::new(),
             change_sessions: Mutex::new(TesselChangeSessionStore::new()),
+            walkthrough_sessions: Mutex::new(WalkthroughSessionStore::new()),
             workspace_sessions: BTreeMap::new(),
             workspace_loader: None,
             renderer: None,
@@ -924,6 +969,10 @@ impl McpServer {
             self.workspace_sessions.remove(&id);
             self.chunk_store.purge_owner(&id);
             match self.change_sessions.lock() {
+                Ok(mut s) => s.purge_owner(&id),
+                Err(poisoned) => poisoned.into_inner().purge_owner(&id),
+            }
+            match self.walkthrough_sessions.lock() {
                 Ok(mut s) => s.purge_owner(&id),
                 Err(poisoned) => poisoned.into_inner().purge_owner(&id),
             }
@@ -1055,13 +1104,69 @@ impl McpServer {
             session_mode: McpSessionMode::Headless,
         };
         let renderer_slot = &mut self.renderer;
+        let chunk_store = &mut self.chunk_store;
         let mut render_hook = |tool_name: &str,
                                tool_args: &Value,
                                scene_ref: &SceneState,
                                export_dir: &std::path::Path,
                                ws_opt: Option<&WorkspaceEntry>|
          -> Result<Value, crate::error::AiError> {
+            let owner_ws = ws_opt.map(|w| w.id.as_str());
             match tool_name {
+                "viewport_screenshot" => {
+                    crate::headless::validate_screenshot_args_headless(scene_ref, tool_args)?;
+                    if renderer_slot.is_none() {
+                        #[cfg(feature = "gpu-render")]
+                        {
+                            *renderer_slot =
+                                Some(Box::new(crate::headless::HeadlessRenderer::new(640, 480)?));
+                        }
+                        #[cfg(not(feature = "gpu-render"))]
+                        {
+                            return Err(crate::error::AiError::RendererUnavailable(
+                                "offscreen GPU renderer unavailable: build tessel-ai with the 'gpu-render' feature or inject a custom OffscreenRenderer".into(),
+                            ));
+                        }
+                    }
+                    let renderer = renderer_slot.as_deref_mut().ok_or_else(|| {
+                        crate::error::AiError::RendererUnavailable(
+                            "offscreen GPU renderer unavailable".into(),
+                        )
+                    })?;
+                    renderer.render_screenshot_content(
+                        scene_ref,
+                        tool_args,
+                        Some(chunk_store),
+                        owner_ws,
+                    )
+                }
+                "viewport_screenshot_grid" => {
+                    crate::headless::validate_screenshot_grid_args_headless(scene_ref, tool_args)?;
+                    if renderer_slot.is_none() {
+                        #[cfg(feature = "gpu-render")]
+                        {
+                            *renderer_slot =
+                                Some(Box::new(crate::headless::HeadlessRenderer::new(640, 480)?));
+                        }
+                        #[cfg(not(feature = "gpu-render"))]
+                        {
+                            return Err(crate::error::AiError::RendererUnavailable(
+                                "offscreen GPU renderer unavailable: build tessel-ai with the 'gpu-render' feature or inject a custom OffscreenRenderer".into(),
+                            ));
+                        }
+                    }
+                    let renderer = renderer_slot.as_deref_mut().ok_or_else(|| {
+                        crate::error::AiError::RendererUnavailable(
+                            "offscreen GPU renderer unavailable".into(),
+                        )
+                    })?;
+                    renderer.render_screenshot_grid_content(
+                        scene_ref,
+                        tool_args,
+                        Some(chunk_store),
+                        owner_ws,
+                    )
+                }
                 "viewport_render_turntable_gif" => {
                     crate::headless::validate_turntable_args_headless(
                         export_dir, tool_args, ws_opt,
@@ -1125,21 +1230,23 @@ impl McpServer {
                 .workspace_sessions
                 .entry(ws.id.clone())
                 .or_insert_with(|| (SceneState::new(), HistoryStack::new()));
-            dispatch_mcp_message_with_renderer(
+            dispatch_mcp_message_with_walkthrough(
                 request,
                 ws_scene,
                 ws_history,
                 &self.allowed_export_dir,
                 options,
+                Some(&self.walkthrough_sessions),
                 Some(&mut render_hook),
             )
         } else {
-            dispatch_mcp_message_with_renderer(
+            dispatch_mcp_message_with_walkthrough(
                 request,
                 &mut self.scene,
                 &mut self.history,
                 &self.allowed_export_dir,
                 options,
+                Some(&self.walkthrough_sessions),
                 Some(&mut render_hook),
             )
         }
