@@ -660,7 +660,7 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
-    // 8. scene_spatial (10) — ToolMode::Scene
+    // 8. scene_spatial (18) — ToolMode::Scene
     // -------------------------------------------------------------------------
     GroupedActionEntry {
         group: "scene_spatial",
@@ -690,6 +690,54 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "scene_spatial",
         action: "check_overlaps",
         legacy_name: "scene_check_overlaps",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "measure_distance",
+        legacy_name: "scene_measure_distance",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "check_collision",
+        legacy_name: "scene_check_collision",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "resolve_collision",
+        legacy_name: "scene_resolve_collision",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "measure_angle",
+        legacy_name: "scene_measure_angle",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "align_angle",
+        legacy_name: "scene_align_angle",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "measure_corners",
+        legacy_name: "scene_measure_corners",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "sweep_collision",
+        legacy_name: "scene_sweep_collision",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_spatial",
+        action: "measure_geometry",
+        legacy_name: "scene_measure_geometry",
         inner_action_key: None,
     },
     GroupedActionEntry {

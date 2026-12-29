@@ -15,6 +15,7 @@ mod project;
 mod scene;
 mod scene_anim;
 mod spatial;
+mod spatial_geometry;
 mod tessel_change;
 #[cfg(test)]
 mod tests;
@@ -77,6 +78,14 @@ fn handles_node_name_natively(name: &str) -> bool {
             | "scene_ground_node"
             | "scene_align_to_node"
             | "scene_check_overlaps"
+            | "scene_measure_distance"
+            | "scene_check_collision"
+            | "scene_resolve_collision"
+            | "scene_measure_angle"
+            | "scene_align_angle"
+            | "scene_measure_corners"
+            | "scene_sweep_collision"
+            | "scene_measure_geometry"
             | "scene_set_node_tint"
             | "scene_set_node_shading"
             | "scene_causal_trace"
@@ -358,6 +367,8 @@ pub(crate) fn execute_tool_call_with_runtime(
             | "scene_check_overlaps"
     ) {
         spatial::execute(name, args, scene, history, effective_dir)
+    } else if spatial_geometry::is_spatial_geometry_tool(name) {
+        spatial_geometry::execute(name, args, scene, history)
     } else if name.starts_with("voxel_") {
         voxel::execute(
             name,

@@ -932,6 +932,159 @@ pub(super) fn scene_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "scene_measure_distance",
+            "description": "Measure exact Euclidean distance, signed_distance (> 0 gap, 0 flush touch, < 0 penetration), closest surface points, FaceId, VertexId, surface normals, and axis delta between two 3D nodes or from a world-space query point to a 3D node (read-only, SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Primary 3D node ID (defaults to selected node)" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the primary 3D node" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Second 3D node ID for node-to-node distance (omit when passing 'point')" },
+                    "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of the second 3D node" },
+                    "point": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional world-space query point [x, y, z] for point-to-mesh signed distance" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_check_collision",
+            "description": "Detect exact OBB (15-axis SAT) or triangle-level BVH collisions between two 3D nodes or across visible scene nodes, eliminating tilted AABB false positives and returning colliding, touching, contact_points, penetration_depth, overlap_volume, and mtv (read-only, SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Primary 3D node ID (pairwise when target_node is given, or filter in scene-wide mode)" },
+                    "node_name": { "type": "string", "description": "Exact name or glob pattern for primary node or scene-wide filter" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Optional second 3D node ID for direct pairwise collision detection" },
+                    "target_node_name": { "type": "string", "description": "Optional exact name or unique glob pattern of the second 3D node" },
+                    "node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Optional node ID filter list for scene-wide collision scan" },
+                    "mode": { "type": "string", "enum": ["triangle_bvh", "obb"], "description": "Collision granularity: 'triangle_bvh' (default, exact triangle-level BVH) or 'obb' (tight PCA OBB SAT)" },
+                    "max_pairs": { "type": "integer", "minimum": 1, "maximum": 256, "description": "Maximum colliding pairs returned in scene-wide mode (default 64)" },
+                    "ignore_parent_child": { "type": "boolean", "description": "Ignore ancestor/descendant pairs in scene-wide mode (default true)" },
+                    "include_touching": { "type": "boolean", "description": "Include flush touching pairs in scene-wide mode (default false)" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_resolve_collision",
+            "description": "Resolve overlap or enforce minimum surface clearance between two 3D nodes along the exact Minimum Translation Vector (MTV) via Command bus (undoable), with optional move_target ('source'|'target'|'split') and dry_run preview (SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Node A ID (moved by default; defaults to selected node)" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of node A" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Node B obstacle/reference ID" },
+                    "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of node B" },
+                    "clearance": { "type": "number", "minimum": 0.0, "maximum": 1000.0, "description": "Minimum surface gap in meters after resolution (default 0.0)" },
+                    "mode": { "type": "string", "enum": ["triangle_bvh", "obb"], "description": "Collision granularity: 'triangle_bvh' (default) or 'obb'" },
+                    "move_target": { "type": "string", "enum": ["source", "target", "split"], "description": "Which node(s) to translate: 'source' (default, node A), 'target' (node B), or 'split' (50/50 atomic transaction)" },
+                    "dry_run": { "type": "boolean", "description": "When true, computes and previews MTV and resulting transform(s) without mutating the scene or undo history (default false)" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_measure_angle",
+            "description": "Measure exact 3D angles in four modes: 'relative_orientation' (geodesic angle & axis between two nodes), 'face_dihedral' (face-to-face dihedral angle from mesh face IDs or normals), 'edge_to_edge' (between two 3D segments or vectors), or 'three_points' (angle A -> B -> C at vertex B) (read-only, SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["relative_orientation", "face_dihedral", "edge_to_edge", "three_points"], "description": "Angle measurement mode" },
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Primary node ID (for relative_orientation or face_dihedral; defaults to selected node)" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the primary node" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Second node ID (required for relative_orientation; optional for face_dihedral when comparing two faces on the same node)" },
+                    "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of the second node" },
+                    "face_id_a": { "type": "integer", "minimum": 0, "description": "Face index on primary node for face_dihedral mode" },
+                    "face_id_b": { "type": "integer", "minimum": 0, "description": "Face index on target node (or primary node if target omitted) for face_dihedral mode" },
+                    "normal_a": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Explicit outward world normal A [nx, ny, nz] for face_dihedral mode" },
+                    "normal_b": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Explicit outward world normal B [nx, ny, nz] for face_dihedral mode" },
+                    "shared_edge_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional shared edge direction for signed dihedral angle" },
+                    "edge_a_start": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Start point of edge A for edge_to_edge mode" },
+                    "edge_a_end": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "End point of edge A for edge_to_edge mode" },
+                    "edge_b_start": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Start point of edge B for edge_to_edge mode" },
+                    "edge_b_end": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "End point of edge B for edge_to_edge mode" },
+                    "vector_a": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Explicit direction vector A [dx, dy, dz] for edge_to_edge mode" },
+                    "vector_b": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Explicit direction vector B [dx, dy, dz] for edge_to_edge mode" },
+                    "point_a": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Point A for three_points angle A -> B -> C" },
+                    "point_b": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Vertex B for three_points angle A -> B -> C" },
+                    "point_c": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Point C for three_points angle A -> B -> C" },
+                    "reference_normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional reference plane normal for signed angle in [-180, 180] deg" }
+                },
+                "required": ["mode"]
+            }
+        }),
+        json!({
+            "name": "scene_align_angle",
+            "description": "Rotate a scene node via Command bus (undoable) to either match a plane/face normal ('match_plane', optional anti_parallel=true for flush mating) or form an exact target_angle_deg ('target_angle') relative to a target node face/axis or world vector, with optional pivot_point and dry_run preview (SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Node ID to rotate (defaults to selected node)" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the node to rotate" },
+                    "mode": { "type": "string", "enum": ["match_plane", "target_angle"], "description": "Alignment mode: 'match_plane' (default) or 'target_angle'" },
+                    "source_face_id": { "type": "integer", "minimum": 0, "description": "Optional face index on source node whose world normal is aligned" },
+                    "source_axis": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "x", "y", "z"], "description": "Optional local axis on source node to align (default '+y')" },
+                    "source_normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional explicit world-space source direction/normal [x, y, z]" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Optional target reference node ID" },
+                    "target_node_name": { "type": "string", "description": "Optional exact name or unique glob pattern of the target reference node" },
+                    "target_face_id": { "type": "integer", "minimum": 0, "description": "Optional face index on target node whose world normal is matched" },
+                    "target_axis": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "x", "y", "z"], "description": "Optional local axis on target node (default '+y' when target_node is given)" },
+                    "target_normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional explicit world-space target direction/normal [x, y, z]" },
+                    "anti_parallel": { "type": "boolean", "description": "In match_plane mode, align source normal to -target_normal for flush face-to-face mating (default false)" },
+                    "target_angle_deg": { "type": "number", "minimum": 0.0, "maximum": 180.0, "description": "Desired angle in degrees [0..=180] in target_angle mode" },
+                    "pivot_axis": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional world-space rotation axis [ax, ay, az] for target_angle mode" },
+                    "pivot_point": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional world-space pivot point [px, py, pz] to rotate around instead of node origin" },
+                    "dry_run": { "type": "boolean", "description": "When true, previews resulting transform and angles without mutating the scene or undo history (default false)" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_measure_corners",
+            "description": "Fit a tight PCA Oriented Bounding Box (OBB) to a 3D node, returning its 8 world-space corners, 12 edges, axes, volume, and—when target_node is also provided—exact closest/farthest corner-to-corner, edge-to-edge, and OBB SAT clearance distances (read-only, SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Primary 3D node ID (defaults to selected node)" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the primary 3D node" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Optional second 3D node ID for corner-to-corner and edge-to-edge pair distances" },
+                    "target_node_name": { "type": "string", "description": "Optional exact name or unique glob pattern of the second 3D node" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_sweep_collision",
+            "description": "Perform continuous translation, rotation, or combined rigid-body sweep collision detection for a moving 3D node against a target node or all visible scene obstacles, returning exact Time of Impact toi in 0.0..=1.0, safe_distance/safe_angle_deg, and first contact point/normal (read-only, SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Moving 3D node ID (defaults to selected node)" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the moving 3D node" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Optional single static obstacle node ID (omit to sweep against all visible 3D scene obstacles)" },
+                    "target_node_name": { "type": "string", "description": "Optional exact name or unique glob pattern of the static obstacle node" },
+                    "target_node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Optional list of obstacle node IDs to test when target_node is omitted" },
+                    "target_node_glob": { "type": "string", "description": "Optional exact name or glob pattern restricting obstacle nodes when target_node is omitted" },
+                    "ignore_node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Optional obstacle node IDs to ignore during scene-wide sweep" },
+                    "ignore_node_name": { "type": "string", "description": "Optional exact name or glob pattern of obstacle nodes to ignore during scene-wide sweep" },
+                    "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Total world-space linear displacement [dx, dy, dz] over t in 0.0..=1.0 (default [0, 0, 0])" },
+                    "rotation_axis": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World-space rotation axis [ax, ay, az] (required when angle_deg is non-zero)" },
+                    "angle_deg": { "type": "number", "minimum": -3600.0, "maximum": 3600.0, "description": "Total signed rotation sweep angle in degrees over t in 0.0..=1.0 (default 0.0)" },
+                    "pivot": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional world-space rotation pivot [px, py, pz] (defaults to moving node world origin)" },
+                    "clearance": { "type": "number", "minimum": 0.0, "maximum": 100.0, "description": "Minimum surface clearance buffer in meters (default 0.0)" },
+                    "tolerance": { "type": "number", "minimum": 0.000001, "maximum": 0.1, "description": "Convergence tolerance in meters (default 0.0001)" },
+                    "max_iterations": { "type": "integer", "minimum": 1, "maximum": 1024, "description": "Maximum conservative advancement iterations (default 256)" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_measure_geometry",
+            "description": "Measure world-space surface_area, signed/unsigned volume, watertightness, center_of_mass, PCA axes/eigenvalues, tight OBB, and XZ ground support-polygon stability check for a 3D node (read-only, SG3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Target 3D node ID (defaults to selected node)" },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target 3D node" },
+                    "support_tolerance": { "type": "number", "minimum": 0.0, "maximum": 10.0, "description": "Optional vertical contact band above min.y in meters for support-polygon hull (defaults to 1% of height clamped to [0.0001, 0.02])" }
+                }
+            }
+        }),
+        json!({
             "name": "scene_diff",
             "description": "Summarize added, removed, and modified scene nodes since a prior revision number (since_revision) or named checkpoint (since_checkpoint) without dumping the full scene.",
             "inputSchema": {

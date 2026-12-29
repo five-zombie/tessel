@@ -30,6 +30,12 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         | "scene_list_lights"
         | "scene_raycast"
         | "scene_check_overlaps"
+        | "scene_measure_distance"
+        | "scene_check_collision"
+        | "scene_measure_angle"
+        | "scene_measure_corners"
+        | "scene_sweep_collision"
+        | "scene_measure_geometry"
         | "scene_diff"
         | "scene_causal_trace"
         | "scene_causal_impact"
@@ -204,6 +210,47 @@ pub(super) fn enforce_locked_guard(
                 }
             }
         }
+    }
+    if name == "scene_resolve_collision" {
+        if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        let move_target = args
+            .get("move_target")
+            .and_then(Value::as_str)
+            .unwrap_or("source")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(move_target.as_str(), "source" | "split") {
+            let locked_src = resolve_optional_single_node_id(args, "node_id", "node_name", scene)
+                .ok()
+                .flatten()
+                .or(scene.selected_node)
+                .filter(|&nid| scene.is_node_effectively_locked(nid));
+            if let Some(nid) = locked_src {
+                return Err(AiError::Core(CoreError::LockedNodeOrGroup(format!(
+                    "node {} is locked",
+                    nid.0
+                ))));
+            }
+        }
+        if matches!(move_target.as_str(), "target" | "split") {
+            let locked_tgt =
+                resolve_optional_single_node_id(args, "target_node_id", "target_node_name", scene)
+                    .ok()
+                    .flatten()
+                    .filter(|&tid| scene.is_node_effectively_locked(tid));
+            if let Some(tid) = locked_tgt {
+                return Err(AiError::Core(CoreError::LockedNodeOrGroup(format!(
+                    "target node {} is locked",
+                    tid.0
+                ))));
+            }
+        }
+        return Ok(());
+    }
+    if name == "scene_align_angle" && args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
     }
     if let Some(nid) = resolve_target_node_for_guard(args, scene) {
         if scene.is_node_effectively_locked(nid) {

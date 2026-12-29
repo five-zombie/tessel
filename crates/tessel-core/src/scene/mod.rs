@@ -10,6 +10,7 @@ pub mod scatter;
 pub mod scenario;
 pub mod sequencer;
 pub mod spatial;
+pub mod spatial_geometry;
 mod state;
 pub mod studio;
 pub mod studio_doctor;
@@ -61,6 +62,12 @@ pub use spatial::{
     node_world_bounds_with_override, raycast_scene, scene_visible_world_bounds,
     world_delta_to_local_translation, AlignSide, CoplanarZFightingHit, SceneOverlapPair,
     SceneRayHit, SceneRaycastCache,
+};
+pub use spatial_geometry::{
+    area_weighted_node_face_normal, build_node_spatial_mesh, check_nodes_collision,
+    check_scene_collisions, compute_align_angle_transform, compute_resolve_collision_transforms,
+    node_world_origin, node_world_rotation, sweep_node_against_scene, swept_aabb_conservative,
+    CollisionMoveTarget, NodeTransformResolution, SceneCollisionResolution, SceneSweepResult,
 };
 pub use state::{
     remap_prefab_node_palette, validate_node_name, CameraBookmark, EnvironmentSettings,

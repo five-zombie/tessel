@@ -280,6 +280,12 @@ pub fn tool_annotations_for_name(name: &str) -> Value {
             | "scene_list_lights"
             | "scene_raycast"
             | "scene_check_overlaps"
+            | "scene_measure_distance"
+            | "scene_check_collision"
+            | "scene_measure_angle"
+            | "scene_measure_corners"
+            | "scene_sweep_collision"
+            | "scene_measure_geometry"
             | "scene_diff"
             | "scene_causal_trace"
             | "scene_causal_impact"
@@ -382,10 +388,10 @@ fn enrich_tool_annotations(tools: &mut [Value]) {
     }
 }
 
-/// Returns all 321 flat legacy tool schemas (retained internally for backward-compatibility
+/// Returns all 329 flat legacy tool schemas (retained internally for backward-compatibility
 /// validation and parity testing).
 pub fn legacy_tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(321);
+    let mut tools = Vec::with_capacity(329);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -587,7 +593,7 @@ mod tests {
         assert!(!names.contains("workspace_list"));
 
         let legacy_defs = super::legacy_tool_definitions();
-        assert_eq!(legacy_defs.len(), 321);
+        assert_eq!(legacy_defs.len(), 329);
         let legacy_names: HashSet<&str> = legacy_defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -4293,7 +4299,7 @@ mod tests {
         let legacy = super::legacy_tool_definitions();
 
         assert_eq!(grouped.len(), 17);
-        assert_eq!(legacy.len(), 321);
+        assert_eq!(legacy.len(), 329);
 
         let grouped_bytes = serde_json::to_vec(&grouped)
             .expect("serialize grouped tools")
@@ -4359,7 +4365,7 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|n| n.as_str()).map(|n| (n, d)))
             .collect();
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 321);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 329);
 
         for entry in GROUPED_TOOL_DISPATCH {
             let desc = super::schema_registry::describe_action(entry.group, entry.action, None)
@@ -4454,8 +4460,8 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(legacy_names.len(), 321);
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 321);
+        assert_eq!(legacy_names.len(), 329);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 329);
 
         let mut seen_group_actions = HashSet::new();
         let mut seen_legacy = HashSet::new();

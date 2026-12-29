@@ -170,7 +170,7 @@ pub fn grouped_tool_definitions() -> Vec<Value> {
         ),
         thin_grouped_tool(
             "scene_spatial",
-            "Spatial raycast, grounding, snapping, alignment, overlap detection, scatter, causal trace/impact, sockets, and environment dynamics.",
+            "Spatial raycast, grounding, snapping, alignment, exact distance/collision/MTV/sweep/angle/OBB/geometry measurement, scatter, causal trace/impact, sockets, and environment dynamics.",
             "Spatial or dynamics operation (or 'describe').",
             true,
         ),
