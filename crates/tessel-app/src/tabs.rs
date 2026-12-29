@@ -292,6 +292,7 @@ pub struct TabSession {
     pub project_files: ProjectFileManager,
     pub mcp_chunk_store: Arc<Mutex<tessel_ai::ScreenshotChunkStore>>,
     pub mcp_change_sessions: Arc<Mutex<tessel_ai::TesselChangeSessionStore>>,
+    pub mcp_walkthrough_sessions: Arc<Mutex<tessel_ai::WalkthroughSessionStore>>,
     pub camera_3d: OrbitCamera,
     pub camera_3d_target: Option<OrbitCamera>,
     pub showcase_camera: OrbitCamera,
@@ -331,6 +332,9 @@ impl TabSession {
             project_files,
             mcp_chunk_store: Arc::new(Mutex::new(tessel_ai::ScreenshotChunkStore::new())),
             mcp_change_sessions: Arc::new(Mutex::new(tessel_ai::TesselChangeSessionStore::new())),
+            mcp_walkthrough_sessions: Arc::new(Mutex::new(
+                tessel_ai::WalkthroughSessionStore::new(),
+            )),
             camera_3d: OrbitCamera::new(),
             camera_3d_target: None,
             showcase_camera: OrbitCamera::default_showcase(),
@@ -425,17 +429,22 @@ impl TabSession {
         self.scene.dirty_viewport = true;
     }
 
-    /// Swaps in a fresh chunk store and change session store atomically (used on workspace
-    /// revocation to enforce cross-workspace isolation `SEC-01`).
+    /// Swaps in a fresh chunk store, change session store, and walkthrough session store atomically
+    /// (used on workspace revocation to enforce cross-workspace isolation `SEC-01`).
     pub fn clear_mcp_chunk_store(&mut self) {
         self.mcp_chunk_store = Arc::new(Mutex::new(tessel_ai::ScreenshotChunkStore::new()));
         self.mcp_change_sessions = Arc::new(Mutex::new(tessel_ai::TesselChangeSessionStore::new()));
+        self.mcp_walkthrough_sessions =
+            Arc::new(Mutex::new(tessel_ai::WalkthroughSessionStore::new()));
     }
 
-    /// Clears pending paginated `tessel_change` sessions targeting the replaced scene while
-    /// preserving already-captured immutable screenshot chunks for their full 300s TTL (`#18`).
+    /// Clears pending paginated `tessel_change` sessions and cached walkthrough capsule/BVH state
+    /// targeting the replaced scene while preserving already-captured immutable screenshot chunks
+    /// for their full 300s TTL (`#18`, `WT3`).
     pub fn clear_mcp_change_sessions(&mut self) {
         self.mcp_change_sessions = Arc::new(Mutex::new(tessel_ai::TesselChangeSessionStore::new()));
+        self.mcp_walkthrough_sessions =
+            Arc::new(Mutex::new(tessel_ai::WalkthroughSessionStore::new()));
     }
 
     pub fn replace_scene(

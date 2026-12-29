@@ -341,6 +341,7 @@ pub(crate) fn execute_tool_call_with_runtime(
             tool_modes,
             active_workspace,
             runtime.change_sessions,
+            runtime.walkthrough_sessions,
             runtime.session_mode,
             runtime.viewport_render,
         )
@@ -456,6 +457,7 @@ pub(crate) fn execute_tool_call_with_runtime(
             tool_modes,
             active_workspace,
             target_group.as_ref(),
+            runtime.walkthrough_sessions,
             runtime.session_mode,
             runtime.viewport_render,
         )

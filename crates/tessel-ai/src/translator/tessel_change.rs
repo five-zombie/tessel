@@ -161,6 +161,7 @@ pub(super) fn execute_tessel_change(
     tool_modes: &[ToolMode],
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
     change_sessions: Option<&Mutex<TesselChangeSessionStore>>,
+    walkthrough_sessions: Option<&Mutex<crate::walkthrough_session::WalkthroughSessionStore>>,
     session_mode: crate::mcp::McpSessionMode,
     mut viewport_render: Option<&mut super::ViewportRenderFn<'_>>,
 ) -> Result<Value, AiError> {
@@ -697,6 +698,7 @@ pub(super) fn execute_tessel_change(
             active_workspace,
             explicit_group.as_ref(),
             super::TranslatorRuntime {
+                walkthrough_sessions,
                 grouped_call_ctx: sub_grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
                 viewport_render: viewport_render.as_deref_mut(),
                 session_mode,

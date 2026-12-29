@@ -600,11 +600,13 @@ impl StudioState {
         if self.tabs.active_id() == id {
             return false;
         }
+        self.sync_active_gui_walkthrough_to_session();
         self.finalize_active_tab_interactions(ctx);
         if !self.tabs.select_tab(id) {
             return false;
         }
         self.reset_transient_ui_state();
+        self.restore_active_tab_walkthrough_from_session();
         self.dialogs.new_project_kind = self.tabs.active().inferred_project_kind();
         true
     }
@@ -759,6 +761,7 @@ impl StudioState {
                     self.walkthrough.camera_view,
                 );
                 self.walkthrough.character = Some(spawned);
+                self.sync_active_gui_walkthrough_to_session();
             } else {
                 if self.walkthrough.camera_view
                     == ui::view_renderer_bar::WalkthroughCameraView::FirstPersonEye
@@ -835,6 +838,309 @@ impl StudioState {
         self.walkthrough.walk_phase = 0.0;
         self.walkthrough.walk_blend = 0.0;
         self.walkthrough.gait_mode = tessel_core::math::GaitMode::Idle;
+        self.sync_active_gui_walkthrough_to_session();
+    }
+
+    /// Pushes the active GUI walkthrough capsule state and camera pitch into the active tab's
+    /// persistent MCP [`tessel_ai::WalkthroughSessionStore`] (`WT3`).
+    pub(super) fn sync_active_gui_walkthrough_to_session(&mut self) {
+        let Some(gui_ch) = self.walkthrough.character else {
+            return;
+        };
+        let tab = self.tabs.active();
+        let owner_ws = tab.workspace_id();
+        let pitch_deg = tab.camera_3d.pitch.to_degrees().clamp(
+            tessel_ai::walkthrough_session::WALKTHROUGH_MIN_PITCH_DEG,
+            tessel_ai::walkthrough_session::WALKTHROUGH_MAX_PITCH_DEG,
+        );
+        let mut guard = tab
+            .mcp_walkthrough_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = guard.get_or_default_mut(owner_ws);
+        let prev_height = session.character.map(|c| c.config.height);
+        if !session.crouching
+            || prev_height.is_some_and(|h| (h - gui_ch.config.height).abs() > 1e-3)
+        {
+            session.crouching = false;
+            session.standing_height_m = gui_ch.config.height;
+            session.standing_eye_height_ratio = gui_ch.config.eye_height_ratio;
+        }
+        session.character = Some(gui_ch);
+        if pitch_deg.is_finite() {
+            session.pitch_deg = pitch_deg;
+        }
+    }
+
+    /// Captures a lightweight snapshot of the active tab's walkthrough session before an MCP call
+    /// so post-dispatch sync can detect whether a walkthrough or batch call updated the capsule.
+    pub(super) fn snapshot_active_walkthrough_session(
+        &self,
+    ) -> Option<(WalkthroughCharacterState, f32, bool)> {
+        let tab = self.tabs.active();
+        let owner_ws = tab.workspace_id();
+        let guard = tab
+            .mcp_walkthrough_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = guard.get(owner_ws)?;
+        let ch = session.character?;
+        Some((ch, session.pitch_deg, session.crouching))
+    }
+
+    /// Restores the live GUI walkthrough capsule when switching back to a tab that already has
+    /// `View Renderer -> Spawn Character Helper` active (`WT3`).
+    fn restore_active_tab_walkthrough_from_session(&mut self) {
+        let vr = self.tabs.active().scene.view_renderer;
+        if !vr.active || vr.active_helper != ViewRendererHelper::SpawnCharacterHelper {
+            return;
+        }
+        self.interaction.free_view = true;
+        let tab = self.tabs.active();
+        let owner_ws = tab.workspace_id();
+        let restored = {
+            let guard = tab
+                .mcp_walkthrough_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(owner_ws).and_then(|s| {
+                s.character.map(|ch| {
+                    (
+                        ch,
+                        s.crouching,
+                        s.standing_height_m,
+                        s.standing_eye_height_ratio,
+                    )
+                })
+            })
+        };
+        if let Some((ch, crouching, standing_h, standing_eye_ratio)) = restored {
+            self.walkthrough.bvh.sync(&self.tabs.active().scene);
+            self.walkthrough.character = Some(ch);
+            self.apply_standing_walkthrough_config(
+                ch.config,
+                crouching,
+                standing_h,
+                standing_eye_ratio,
+            );
+        }
+    }
+
+    fn apply_standing_walkthrough_config(
+        &mut self,
+        active_cfg: WalkthroughCharacterConfig,
+        crouching: bool,
+        standing_height_m: f32,
+        standing_eye_height_ratio: f32,
+    ) {
+        let mut standing_cfg = active_cfg;
+        if crouching {
+            standing_cfg.height = standing_height_m;
+            standing_cfg.eye_height_ratio = standing_eye_height_ratio;
+        }
+        let standing_cfg = standing_cfg.sanitized();
+        let preset_cfg = self
+            .walkthrough
+            .character_preset
+            .apply_to(self.walkthrough.character_config);
+        if (standing_cfg.height - preset_cfg.height).abs() > 1e-3
+            || (standing_cfg.radius - preset_cfg.radius).abs() > 1e-3
+            || (standing_cfg.step_up_height - preset_cfg.step_up_height).abs() > 1e-3
+        {
+            self.walkthrough.character_preset =
+                ui::view_renderer_bar::WalkthroughCharacterPreset::Custom;
+        }
+        self.walkthrough.character_config = standing_cfg;
+    }
+
+    /// Synchronizes MCP View Renderer and walkthrough capsule updates back into the active GUI
+    /// `WalkthroughState` and `camera_3d`. Returns `true` when the viewport should redraw (`WT3`).
+    pub(super) fn sync_active_mcp_walkthrough_to_gui(
+        &mut self,
+        call_name: &str,
+        prev_vr: tessel_core::ViewRendererState,
+        prev_session_snap: Option<(WalkthroughCharacterState, f32, bool)>,
+    ) -> bool {
+        let mut changed = false;
+        let cur_vr = self.tabs.active().scene.view_renderer;
+        let vr_changed = cur_vr != prev_vr;
+
+        if vr_changed {
+            if cur_vr.active {
+                let ws_kind = self.active_view_renderer_workspace_kind();
+                if !prev_vr.active {
+                    self.walkthrough.helper_visual = ws_kind.default_helper_visual();
+                    let tab_ref = self.tabs.active();
+                    self.walkthrough.look_dev = ui::view_renderer_bar::ViewRendererLookDev {
+                        sun_azimuth: tab_ref.scene.light_azimuth,
+                        sun_elevation: tab_ref.scene.light_elevation,
+                        shadow_preview: !tab_ref.scene.draft_mode,
+                    };
+                } else if ws_kind
+                    == ui::view_renderer_bar::ViewRendererWorkspaceKind::VoxelStandalone
+                    && self.walkthrough.helper_visual == WalkthroughHelperVisual::HumanClay
+                {
+                    self.walkthrough.helper_visual = WalkthroughHelperVisual::VoxelCharacter;
+                }
+                self.interaction.free_view = true;
+                self.interaction.pan_view = false;
+                self.interaction.walk_view = false;
+                self.interaction.selected_showcase_camera = None;
+                self.interaction.light_gizmo_selection =
+                    ui::viewport::LightGizmoSelection::default();
+                self.interaction.interaction_tool = ui::viewport::ViewportInteractionTool::Select;
+                {
+                    let tab = self.tabs.active_mut();
+                    tab.scene.lowpoly_paint_mode = false;
+                    tab.scene.sculpt_mode = false;
+                    tab.scene.weight_paint_mode = false;
+                }
+                self.walkthrough.bvh.sync(&self.tabs.active().scene);
+                if cur_vr.active_helper == ViewRendererHelper::SpawnCharacterHelper {
+                    let existing_session_char = {
+                        let tab = self.tabs.active();
+                        let owner_ws = tab.workspace_id();
+                        let guard = tab
+                            .mcp_walkthrough_sessions
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.get(owner_ws).and_then(|s| s.character)
+                    };
+                    if existing_session_char.is_none() {
+                        let tab = self.tabs.active_mut();
+                        if tab.camera_3d.distance > 1.0 {
+                            self.walkthrough.third_person_distance = tab.camera_3d.distance;
+                        }
+                        let target = tab.camera_3d.target;
+                        let yaw = tab.camera_3d.yaw;
+                        let spawned = tessel_core::spawn_walkthrough_character(
+                            &tab.scene,
+                            &self.walkthrough.bvh,
+                            [target.x, target.z],
+                            target.y,
+                            yaw,
+                            self.walkthrough.character_config,
+                        );
+                        ui::view_renderer_bar::apply_walkthrough_camera_pose(
+                            &mut tab.camera_3d,
+                            &spawned,
+                            self.walkthrough.camera_view,
+                        );
+                        tab.camera_3d_target = None;
+                        self.walkthrough.character = Some(spawned);
+                        self.sync_active_gui_walkthrough_to_session();
+                    }
+                } else {
+                    if self.walkthrough.camera_view
+                        == ui::view_renderer_bar::WalkthroughCameraView::FirstPersonEye
+                    {
+                        self.tabs
+                            .active_mut()
+                            .camera_3d
+                            .set_distance(self.walkthrough.third_person_distance.max(2.0));
+                    }
+                    self.walkthrough.character = None;
+                    self.walkthrough.pointer_lock = false;
+                }
+            } else {
+                if self.walkthrough.camera_view
+                    == ui::view_renderer_bar::WalkthroughCameraView::FirstPersonEye
+                {
+                    self.tabs
+                        .active_mut()
+                        .camera_3d
+                        .set_distance(self.walkthrough.third_person_distance.max(2.0));
+                }
+                self.walkthrough.character = None;
+                self.walkthrough.pointer_lock = false;
+                self.interaction.free_view = false;
+            }
+            changed = true;
+        }
+
+        let session_data = {
+            let tab = self.tabs.active();
+            let owner_ws = tab.workspace_id();
+            let guard = tab
+                .mcp_walkthrough_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(owner_ws).and_then(|s| {
+                s.character.map(|ch| {
+                    (
+                        ch,
+                        s.pitch_deg,
+                        s.crouching,
+                        s.standing_height_m,
+                        s.standing_eye_height_ratio,
+                    )
+                })
+            })
+        };
+
+        let Some((next_ch, pitch_deg, crouching, standing_h, standing_eye_ratio)) = session_data
+        else {
+            return changed;
+        };
+
+        let cur_snap = Some((next_ch, pitch_deg, crouching));
+        let session_changed = cur_snap != prev_session_snap;
+        let is_walkthrough_mutation = matches!(
+            call_name,
+            "viewport_walkthrough_teleport"
+                | "viewport_walkthrough_move"
+                | "viewport_walkthrough_follow_path"
+        );
+        let is_walkthrough_read = call_name == "viewport_get_walkthrough_state";
+        let in_char_helper =
+            cur_vr.active && cur_vr.active_helper == ViewRendererHelper::SpawnCharacterHelper;
+
+        if !is_walkthrough_mutation && !session_changed && !vr_changed {
+            return changed;
+        }
+
+        self.apply_standing_walkthrough_config(
+            next_ch.config,
+            crouching,
+            standing_h,
+            standing_eye_ratio,
+        );
+
+        if in_char_helper {
+            let had_gui_char = self.walkthrough.character.is_some();
+            self.walkthrough.bvh.sync(&self.tabs.active().scene);
+            self.walkthrough.character = Some(next_ch);
+
+            let should_align_camera = is_walkthrough_mutation
+                || vr_changed
+                || (!is_walkthrough_read && session_changed)
+                || !had_gui_char;
+            if should_align_camera {
+                if call_name == "viewport_walkthrough_teleport" {
+                    self.walkthrough.walk_phase = 0.0;
+                }
+                self.walkthrough.walk_blend = 0.0;
+                self.walkthrough.gait_mode = tessel_core::math::GaitMode::Idle;
+
+                let camera_view = self.walkthrough.camera_view;
+                let tab = self.tabs.active_mut();
+                if next_ch.yaw.is_finite() {
+                    tab.camera_3d.yaw = next_ch.yaw;
+                }
+                if pitch_deg.is_finite() {
+                    tab.camera_3d.pitch = pitch_deg.to_radians().clamp(-1.52, 1.52);
+                }
+                tab.camera_3d_target = None;
+                ui::view_renderer_bar::apply_walkthrough_camera_pose(
+                    &mut tab.camera_3d,
+                    &next_ch,
+                    camera_view,
+                );
+                changed = true;
+            }
+        }
+
+        changed
     }
 
     pub(super) fn open_virtual_studio_for_node(

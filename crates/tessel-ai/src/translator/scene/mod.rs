@@ -5,6 +5,7 @@ mod palette;
 mod scatter_ref;
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde_json::Value;
 use tessel_core::{GroupPath, HistoryStack, SceneState};
@@ -23,6 +24,8 @@ pub(super) struct SceneTranslateCtx<'a> {
     pub tool_modes: &'a [ToolMode],
     pub active_workspace: Option<&'a tessel_io::WorkspaceEntry>,
     pub target_group: Option<&'a GroupPath>,
+    pub walkthrough_sessions:
+        Option<&'a Mutex<crate::walkthrough_session::WalkthroughSessionStore>>,
     pub session_mode: crate::mcp::McpSessionMode,
 }
 
@@ -36,6 +39,7 @@ pub(super) fn execute(
     tool_modes: &[ToolMode],
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
     target_group: Option<&GroupPath>,
+    walkthrough_sessions: Option<&Mutex<crate::walkthrough_session::WalkthroughSessionStore>>,
     session_mode: crate::mcp::McpSessionMode,
     viewport_render: Option<&mut crate::translator::ViewportRenderFn<'_>>,
 ) -> Result<Value, AiError> {
@@ -46,6 +50,7 @@ pub(super) fn execute(
         tool_modes,
         active_workspace,
         target_group,
+        walkthrough_sessions,
         session_mode,
     };
     match name {

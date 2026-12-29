@@ -1405,4 +1405,391 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, AiError::RendererUnavailable(_)));
     }
+
+    #[test]
+    fn wt3_multifloor_stairs_doorway_and_batch_integration() {
+        let export_dir = std::env::temp_dir().join("tessel_wt3_multifloor_integration");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut server = McpServer::new(export_dir).with_renderer(Box::new(RecordingRenderer {
+            calls: Arc::clone(&calls),
+        }));
+        // Disable virtual grid so all floor grounding and void-drop telemetry rely on real geometry.
+        server.scene.environment = EnvironmentSettings {
+            show_grid: false,
+            ..Default::default()
+        };
+
+        // Ground floor (top at y = 0.0, X in [-10, 10], Z in [-10, 10]).
+        let floor1_id = add_box(
+            &mut server.scene,
+            &mut server.history,
+            "Floor1",
+            [20.0, 0.2, 20.0],
+            [0.0, -0.2, 0.0],
+        );
+
+        // Standard passable doorway at z = 2.0 (1.4m wide, 2.2m clear height).
+        let _entry_left = add_box(
+            &mut server.scene,
+            &mut server.history,
+            "EntryWallLeft",
+            [3.0, 3.0, 0.3],
+            [-2.2, 0.0, 2.0],
+        );
+        let _entry_right = add_box(
+            &mut server.scene,
+            &mut server.history,
+            "EntryWallRight",
+            [3.0, 3.0, 0.3],
+            [2.2, 0.0, 2.0],
+        );
+        let _entry_lintel = add_box(
+            &mut server.scene,
+            &mut server.history,
+            "EntryLintel",
+            [1.4, 0.8, 0.3],
+            [0.0, 2.2, 2.0],
+        );
+
+        // Narrow doorway at x = -5.0, z = 2.0 (0.40m clear width < 0.60m capsule diameter).
+        let narrow_left_id = add_box(
+            &mut server.scene,
+            &mut server.history,
+            "NarrowJambLeft",
+            [1.5, 3.0, 0.3],
+            [-5.95, 0.0, 2.0],
+        );
+        let narrow_right_id = add_box(
+            &mut server.scene,
+            &mut server.history,
+            "NarrowJambRight",
+            [1.5, 3.0, 0.3],
+            [-4.05, 0.0, 2.0],
+        );
+        let _narrow_lintel = add_box(
+            &mut server.scene,
+            &mut server.history,
+            "NarrowLintel",
+            [0.4, 0.8, 0.3],
+            [-5.0, 2.2, 2.0],
+        );
+
+        // Low-ceiling doorway at x = 5.0, z = 2.0 (1.40m clearance: fails standing, passes crouching).
+        let low_lintel_id = add_box(
+            &mut server.scene,
+            &mut server.history,
+            "LowDoorLintel",
+            [2.0, 0.6, 1.2],
+            [5.0, 1.40, 2.0],
+        );
+
+        // 8-step walkable staircase from y = 0.0 up to y = 2.0 (0.25m riser <= 0.35m step_up_height).
+        for step in 1..=8 {
+            let top_y = (step as f32) * 0.25;
+            let z_center = -0.3 - ((step - 1) as f32) * 0.60;
+            add_box(
+                &mut server.scene,
+                &mut server.history,
+                &format!("StairStep_{step}"),
+                [2.4, top_y, 0.65],
+                [0.0, 0.0, z_center],
+            );
+        }
+
+        // Second floor (top at y = 2.0, X in [-5, 5], Z in [-10.8, -4.8]).
+        let floor2_id = add_box(
+            &mut server.scene,
+            &mut server.history,
+            "Floor2",
+            [10.0, 0.2, 6.0],
+            [0.0, 1.80, -7.8],
+        );
+
+        // Second-floor interior doorway at z = -7.0 (1.4m wide, 2.2m clear height above Floor2).
+        let _f2_wall_l = add_box(
+            &mut server.scene,
+            &mut server.history,
+            "Floor2WallLeft",
+            [2.0, 2.8, 0.3],
+            [-1.7, 2.0, -7.0],
+        );
+        let _f2_wall_r = add_box(
+            &mut server.scene,
+            &mut server.history,
+            "Floor2WallRight",
+            [2.0, 2.8, 0.3],
+            [1.7, 2.0, -7.0],
+        );
+        let _f2_lintel = add_box(
+            &mut server.scene,
+            &mut server.history,
+            "Floor2Lintel",
+            [1.4, 0.6, 0.3],
+            [0.0, 4.2, -7.0],
+        );
+
+        // Second-floor over-steep riser (0.60m > 0.35m step_up_height).
+        let broken_step_id = add_box(
+            &mut server.scene,
+            &mut server.history,
+            "Floor2BrokenStep",
+            [2.0, 0.60, 1.5],
+            [3.2, 2.0, -7.5],
+        );
+
+        // Lock strict read-only View Renderer mode before walkthrough verification.
+        let (vr_res, vr_json) = call_tool_json(
+            &mut server,
+            1,
+            "viewport",
+            json!({
+                "action": "set_view_renderer",
+                "active": true,
+                "helper": "spawn_character_helper"
+            }),
+        );
+        assert_eq!(vr_res["isError"], false);
+        assert_eq!(vr_json["active"], true);
+
+        let rev_locked = server.scene.revision;
+        let undo_locked = server.history.undo_len();
+
+        // 1) Multi-floor end-to-end traversal: Floor1 -> Entry Doorway -> 8-Step Stairs -> Floor2 -> Floor2 Doorway.
+        let (_, tp0) = call_tool_json(
+            &mut server,
+            2,
+            "viewport",
+            json!({
+                "action": "walkthrough_teleport",
+                "position": [0.0, 0.0, 4.0],
+                "yaw_deg": 0.0,
+                "pitch_deg": -4.0,
+                "snap_to_ground": true
+            }),
+        );
+        assert_eq!(tp0["standing_on_node_id"], floor1_id.0);
+
+        let (path_res, path_json) = call_tool_json(
+            &mut server,
+            3,
+            "viewport",
+            json!({
+                "action": "walkthrough_follow_path",
+                "waypoints": [
+                    [0.0, 0.0, 0.5],
+                    [0.0, 2.0, -5.5],
+                    [0.0, 2.0, -8.5]
+                ],
+                "include_contact_sheet": true
+            }),
+        );
+        assert_eq!(path_res["isError"], false);
+        assert_eq!(
+            path_json["passed"], true,
+            "multi-floor path failed: {path_json}"
+        );
+        assert_eq!(path_json["segment_count"], 3);
+        assert_eq!(path_json["failed_segment_count"], 0);
+        assert_eq!(path_json["standing_on_node_id"], floor2_id.0);
+        assert_eq!(path_json["standing_on_node_name"], "Floor2");
+        assert!(
+            path_json["final_position"][1].as_f64().unwrap() >= 1.95,
+            "character should have climbed onto Floor2 (y=2.0), got {:?}",
+            path_json["final_position"]
+        );
+        assert!(
+            path_json["segments"][1]["max_step_climbed_m"]
+                .as_f64()
+                .unwrap()
+                >= 0.20
+        );
+        assert_eq!(path_json["contact_sheet_captured"], true);
+        assert_eq!(path_res["content"].as_array().unwrap().len(), 2);
+        assert_eq!(path_res["content"][1]["type"], "image");
+
+        // 2) Second-floor over-steep riser detection (> step_up_height_m).
+        let (_, tp_f2) = call_tool_json(
+            &mut server,
+            4,
+            "viewport",
+            json!({
+                "action": "walkthrough_teleport",
+                "position": [3.2, 2.0, -5.8],
+                "yaw_deg": 0.0
+            }),
+        );
+        assert_eq!(tp_f2["standing_on_node_id"], floor2_id.0);
+        let (_, riser_fail) = call_tool_json(
+            &mut server,
+            5,
+            "viewport",
+            json!({
+                "action": "walkthrough_follow_path",
+                "waypoints": [[3.2, 2.6, -7.5]]
+            }),
+        );
+        assert_eq!(riser_fail["passed"], false);
+        assert_eq!(riser_fail["segments"][0]["riser_exceeds_step_limit"], true);
+        assert_eq!(
+            riser_fail["segments"][0]["failure_reason"],
+            "riser_exceeds_step_limit"
+        );
+        assert_eq!(
+            riser_fail["segments"][0]["blocking_node_id"],
+            broken_step_id.0
+        );
+        assert_eq!(
+            riser_fail["segments"][0]["blocking_node_name"],
+            "Floor2BrokenStep"
+        );
+
+        // 3) Narrow doorway blocking detection (0.40m gap < 0.60m capsule diameter).
+        let _ = call_tool_json(
+            &mut server,
+            6,
+            "viewport",
+            json!({
+                "action": "walkthrough_teleport",
+                "position": [-5.0, 0.0, 4.0],
+                "yaw_deg": 0.0
+            }),
+        );
+        let (_, narrow_fail) = call_tool_json(
+            &mut server,
+            7,
+            "viewport",
+            json!({
+                "action": "walkthrough_follow_path",
+                "waypoints": [[-5.0, 0.0, 0.0]]
+            }),
+        );
+        assert_eq!(narrow_fail["passed"], false);
+        assert_eq!(
+            narrow_fail["segments"][0]["failure_reason"],
+            "blocked_by_collider"
+        );
+        let blocker_id = narrow_fail["segments"][0]["blocking_node_id"]
+            .as_u64()
+            .expect("narrow doorway blocker id");
+        assert!(
+            blocker_id == narrow_left_id.0 || blocker_id == narrow_right_id.0,
+            "expected narrow doorway jamb blocker, got {blocker_id}"
+        );
+
+        // 4) Low-ceiling doorway: standing blocked with headroom_below_capsule, crouching passes.
+        let _ = call_tool_json(
+            &mut server,
+            8,
+            "viewport",
+            json!({
+                "action": "walkthrough_teleport",
+                "position": [5.0, 0.0, 4.0],
+                "yaw_deg": 0.0
+            }),
+        );
+        let (_, low_fail) = call_tool_json(
+            &mut server,
+            9,
+            "viewport",
+            json!({
+                "action": "walkthrough_follow_path",
+                "waypoints": [[5.0, 0.0, 0.0]]
+            }),
+        );
+        assert_eq!(low_fail["passed"], false);
+        assert_eq!(low_fail["segments"][0]["headroom_below_capsule"], true);
+        assert_eq!(
+            low_fail["segments"][0]["failure_reason"],
+            "headroom_below_capsule"
+        );
+        assert_eq!(low_fail["segments"][0]["blocking_node_id"], low_lintel_id.0);
+
+        let _ = call_tool_json(
+            &mut server,
+            10,
+            "viewport",
+            json!({
+                "action": "walkthrough_teleport",
+                "position": [5.0, 0.0, 4.0],
+                "yaw_deg": 0.0
+            }),
+        );
+        let (_, crouch_pass) = call_tool_json(
+            &mut server,
+            11,
+            "viewport",
+            json!({
+                "action": "walkthrough_move",
+                "crouch": true,
+                "forward_m": 4.0
+            }),
+        );
+        assert_eq!(crouch_pass["crouching"], true);
+        assert_eq!(crouch_pass["was_blocked"], false);
+        assert!(crouch_pass["end_position"][2].as_f64().unwrap() < 0.5);
+
+        // 5) Second-floor balcony edge void drop detection.
+        let _ = call_tool_json(
+            &mut server,
+            12,
+            "viewport",
+            json!({
+                "action": "walkthrough_teleport",
+                "position": [0.0, 2.0, -9.8],
+                "yaw_deg": 0.0
+            }),
+        );
+        let (_, balcony_drop) = call_tool_json(
+            &mut server,
+            13,
+            "viewport",
+            json!({
+                "action": "walkthrough_move",
+                "move_input": [1.0, 0.0],
+                "duration_secs": 1.6
+            }),
+        );
+        assert_eq!(balcony_drop["fell_into_void"], true);
+        assert_eq!(balcony_drop["is_grounded"], false);
+
+        // 6) Batched walkthrough calls via scene_batch share persistent walkthrough_sessions.
+        let (batch_res, batch_json) = call_tool_json(
+            &mut server,
+            14,
+            "scene_batch",
+            json!({
+                "calls": [
+                    {
+                        "tool": "viewport",
+                        "action": "walkthrough_teleport",
+                        "arguments": { "position": [0.0, 2.0, -5.5], "yaw_deg": 0.0 }
+                    },
+                    {
+                        "tool": "viewport",
+                        "action": "walkthrough_move",
+                        "arguments": { "forward_m": 2.0 }
+                    },
+                    {
+                        "tool": "viewport",
+                        "action": "get_walkthrough_state",
+                        "arguments": {}
+                    }
+                ]
+            }),
+        );
+        assert_eq!(batch_res["isError"], false);
+        let batch_results = batch_json["results"].as_array().unwrap();
+        assert_eq!(batch_results.len(), 3);
+        let moved_z = batch_results[1]["end_position"][2].as_f64().unwrap();
+        let state_z = batch_results[2]["position"][2].as_f64().unwrap();
+        assert!(
+            moved_z < -7.0,
+            "expected Floor2 forward move, got z={moved_z}"
+        );
+        assert!((moved_z - state_z).abs() < 1e-4);
+
+        // Strictly read-only throughout the entire multi-floor audit.
+        assert_eq!(server.scene.revision, rev_locked);
+        assert_eq!(server.history.undo_len(), undo_locked);
+    }
 }

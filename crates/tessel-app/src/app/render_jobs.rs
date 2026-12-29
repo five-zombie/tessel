@@ -857,6 +857,7 @@ fn dispatch_view_and_virtual_studio(
                     studio.walkthrough.camera_view,
                 );
             }
+            studio.sync_active_gui_walkthrough_to_session();
             *dirty = true;
         }
         ui::view_renderer_bar::ViewRendererBarAction::UpdateCharacterConfig(cfg) => {
@@ -872,6 +873,7 @@ fn dispatch_view_and_virtual_studio(
                     studio.walkthrough.camera_view,
                 );
             }
+            studio.sync_active_gui_walkthrough_to_session();
             *dirty = true;
         }
         ui::view_renderer_bar::ViewRendererBarAction::SetLookDev(look_dev) => {

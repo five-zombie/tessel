@@ -1675,3 +1675,358 @@ fn camera_snap_syncs_both_directions_and_rejects_invalid_from() {
         );
     }
 }
+
+#[test]
+fn wt3_live_gui_and_mcp_walkthrough_capsule_sync_multifloor_and_isolation() {
+    use std::io::{Read as _, Write as _};
+
+    let base = std::env::temp_dir().join(format!("tessel_wt3_live_gui_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let default_exports = base.join("exports");
+    let ws_bg_dir = base.join("ws_bg");
+    std::fs::create_dir_all(&default_exports).unwrap();
+    std::fs::create_dir_all(&ws_bg_dir).unwrap();
+
+    let mut studio = StudioState::default();
+    studio.dialogs.export_dialog.output_dir = default_exports.clone();
+    studio.settings.allowed_export_dir = default_exports.clone();
+    studio.settings.workspaces.clear();
+    let ws_bg = studio.settings.add_workspace(ws_bg_dir).unwrap();
+
+    // Build a 2-floor + stair + doorway Poly scene on the active tab.
+    let (mut scene, mut history) = create_project_scene(NewProjectKind::LowPoly).unwrap();
+    scene.environment.show_grid = false;
+    let mut add_box = |name: &str, size: [f32; 3], pos: [f32; 3]| -> tessel_core::NodeId {
+        let created = tessel_ai::translator::execute_tool_call(
+            "mesh_create_primitive",
+            &serde_json::json!({
+                "name": name,
+                "kind": "cube",
+                "size": size,
+                "position": pos,
+                "anchor": "bottom"
+            }),
+            &mut scene,
+            &mut history,
+            &default_exports,
+        )
+        .unwrap();
+        tessel_core::NodeId(created["node_id"].as_u64().unwrap())
+    };
+
+    let floor1_id = add_box("Floor1", [16.0, 0.2, 16.0], [0.0, -0.2, 0.0]);
+    let _door_l = add_box("DoorLeft", [2.0, 2.8, 0.3], [-1.7, 0.0, 1.5]);
+    let _door_r = add_box("DoorRight", [2.0, 2.8, 0.3], [1.7, 0.0, 1.5]);
+    let _door_lintel = add_box("DoorLintel", [1.4, 0.6, 0.3], [0.0, 2.2, 1.5]);
+    for step in 1..=4 {
+        let top_y = (step as f32) * 0.25;
+        let z_c = -0.3 - ((step - 1) as f32) * 0.65;
+        add_box(&format!("Step_{step}"), [2.4, top_y, 0.70], [0.0, 0.0, z_c]);
+    }
+    let floor2_id = add_box("Floor2", [8.0, 0.2, 4.5], [0.0, 0.80, -4.8]);
+    let wall_blocker_id = add_box("EndWall", [4.0, 3.0, 0.4], [0.0, 1.0, -6.5]);
+
+    studio.replace_scene(scene, history, true);
+
+    let handle = LiveMcpServerHandle::start_with_token(0, "tsl_wt3_live_test".into()).unwrap();
+    let port = handle.port;
+    let token = handle.token.clone();
+    studio.mcp.server = Some(handle);
+
+    let send_http = |studio: &mut StudioState,
+                     header_ws: Option<&str>,
+                     body: serde_json::Value|
+     -> (serde_json::Value, bool) {
+        let addr = format!("127.0.0.1:{port}");
+        let tok = token.clone();
+        let hdr_ws = header_ws.map(str::to_string);
+        let body_str = body.to_string();
+        let client = std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(&addr).unwrap();
+            let ws_line = hdr_ws
+                .map(|id| format!("X-Tessel-Workspace-Id: {id}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n{ws_line}Content-Length: {}\r\n\r\n{body_str}",
+                body_str.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        });
+
+        let mut any_redraw = false;
+        for _ in 0..200 {
+            let poll_out = studio.poll_live_mcp(Instant::now(), (640, 480), 1.0, |job| match job {
+                McpRenderJob::OffscreenRender {
+                    req_id,
+                    tool_name,
+                    reply_tx,
+                    ..
+                } => {
+                    let content = match tool_name.as_str() {
+                        "viewport_screenshot" => serde_json::json!([
+                            { "type": "text", "text": "viewport 320x240 PNG" },
+                            { "type": "image", "data": "QUFB", "mimeType": "image/png" }
+                        ]),
+                        "viewport_screenshot_grid" => serde_json::json!([
+                            { "type": "text", "text": "contact sheet PNG" },
+                            { "type": "image", "data": "QkJC", "mimeType": "image/png" }
+                        ]),
+                        _ => serde_json::json!([{ "type": "text", "text": "{\"ok\":true}" }]),
+                    };
+                    let _ = reply_tx.send(Some(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": { "content": content, "isError": false }
+                    })));
+                }
+                other => other.reply_error(tessel_ai::AiError::RendererUnavailable(
+                    "mock unused".into(),
+                )),
+            });
+            any_redraw |= poll_out.request_redraw;
+            if client.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let raw = client.join().unwrap();
+        let body_part = raw.split("\r\n\r\n").nth(1).unwrap();
+        (serde_json::from_str(body_part).unwrap(), any_redraw)
+    };
+
+    let parse_tool = |resp: &serde_json::Value| -> (bool, serde_json::Value) {
+        let is_err = resp["result"]["isError"].as_bool().unwrap();
+        let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+        (is_err, serde_json::from_str(txt).unwrap())
+    };
+
+    // 1) Enable View Renderer + SpawnCharacterHelper via Live HTTP MCP -> syncs GUI WalkthroughState.
+    let (vr_resp, vr_redraw) = send_http(
+        &mut studio,
+        None,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "viewport",
+                "arguments": {
+                    "action": "set_view_renderer",
+                    "active": true,
+                    "helper": "spawn_character_helper"
+                }
+            }
+        }),
+    );
+    assert!(!parse_tool(&vr_resp).0);
+    assert!(vr_redraw);
+    assert!(studio.tabs.active().scene.view_renderer.active);
+    assert!(studio.walkthrough.character.is_some());
+    assert!(studio.interaction.free_view);
+
+    let rev_locked = studio.tabs.active().scene.revision;
+    let undo_locked = studio.tabs.active().history.undo_len();
+
+    // 2) MCP walkthrough_teleport updates live GUI capsule, custom config, and camera yaw/pitch.
+    let (tp_resp, tp_redraw) = send_http(
+        &mut studio,
+        None,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "viewport",
+                "arguments": {
+                    "action": "walkthrough_teleport",
+                    "position": [0.0, 0.0, 3.2],
+                    "yaw_deg": 0.0,
+                    "pitch_deg": -10.0,
+                    "snap_to_ground": true,
+                    "capsule_radius_m": 0.28,
+                    "capsule_height_m": 1.80,
+                    "step_up_height_m": 0.35
+                }
+            }
+        }),
+    );
+    let (tp_err, tp_val) = parse_tool(&tp_resp);
+    assert!(!tp_err, "teleport failed: {tp_val}");
+    assert!(tp_redraw);
+    assert_eq!(tp_val["standing_on_node_id"], floor1_id.0);
+    let gui_ch = studio
+        .walkthrough
+        .character
+        .expect("live GUI capsule must be synced after MCP teleport");
+    assert!((gui_ch.feet_position.z - 3.2).abs() < 0.05);
+    assert!((gui_ch.config.radius - 0.28).abs() < 1e-3);
+    assert!((gui_ch.config.height - 1.80).abs() < 1e-3);
+    assert_eq!(
+        studio.walkthrough.character_preset,
+        ui::view_renderer_bar::WalkthroughCharacterPreset::Custom
+    );
+    assert!((studio.tabs.active().camera_3d.pitch.to_degrees() - (-10.0)).abs() < 0.2);
+
+    // 3) MCP walkthrough_move with include_screenshot=true preserves image block through render_hook
+    //    and advances live GUI capsule through the doorway.
+    let (mv_resp, mv_redraw) = send_http(
+        &mut studio,
+        None,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "viewport",
+                "arguments": {
+                    "action": "walkthrough_move",
+                    "forward_m": 2.4,
+                    "include_screenshot": true
+                }
+            }
+        }),
+    );
+    let (mv_err, mv_val) = parse_tool(&mv_resp);
+    assert!(!mv_err, "move failed: {mv_val}");
+    assert!(mv_redraw);
+    assert_eq!(mv_val["was_blocked"], false);
+    assert_eq!(mv_val["screenshot_captured"], true);
+    let mv_blocks = mv_resp["result"]["content"].as_array().unwrap();
+    assert_eq!(mv_blocks.len(), 2);
+    assert_eq!(mv_blocks[1]["type"], "image");
+    assert_eq!(mv_blocks[1]["data"], "QUFB");
+    let gui_after_mv = studio.walkthrough.character.unwrap();
+    assert!(
+        (gui_after_mv.feet_position.z - mv_val["end_position"][2].as_f64().unwrap() as f32).abs()
+            < 1e-3
+    );
+
+    // 4) MCP walkthrough_follow_path climbs 4 stairs to Floor2 and returns contact sheet image.
+    let (path_resp, _) = send_http(
+        &mut studio,
+        None,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "viewport",
+                "arguments": {
+                    "action": "walkthrough_follow_path",
+                    "waypoints": [[0.0, 1.0, -4.2], [0.0, 1.0, -7.2]],
+                    "include_contact_sheet": true
+                }
+            }
+        }),
+    );
+    let (path_err, path_val) = parse_tool(&path_resp);
+    assert!(!path_err, "follow_path failed: {path_val}");
+    assert_eq!(path_val["segments"][0]["passed"], true);
+    assert_eq!(path_val["segments"][1]["passed"], false);
+    assert_eq!(
+        path_val["segments"][1]["blocking_node_id"],
+        wall_blocker_id.0
+    );
+    assert_eq!(path_val["standing_on_node_id"], floor2_id.0);
+    assert_eq!(path_val["contact_sheet_captured"], true);
+    assert_eq!(path_resp["result"]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(path_resp["result"]["content"][1]["data"], "QkJC");
+    let gui_on_floor2 = studio.walkthrough.character.unwrap();
+    assert!(gui_on_floor2.feet_position.y >= 0.95);
+    assert_eq!(gui_on_floor2.standing_on_node_id, Some(floor2_id));
+
+    // 5) GUI-side movement & pitch update immediately surface in MCP get_walkthrough_state
+    //    and tessel://scene/summary.
+    {
+        let tab = studio.tabs.active_mut();
+        tab.camera_3d.pitch = 12.0_f32.to_radians();
+        studio.walkthrough.bvh.sync(&tab.scene);
+        let ch = studio.walkthrough.character.as_mut().unwrap();
+        ch.feet_position.x = 1.25;
+        ch.yaw = 0.5;
+    }
+    let (st_resp, _) = send_http(
+        &mut studio,
+        None,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "viewport",
+                "arguments": { "action": "get_walkthrough_state" }
+            }
+        }),
+    );
+    let (st_err, st_val) = parse_tool(&st_resp);
+    assert!(!st_err);
+    assert!((st_val["position"][0].as_f64().unwrap() - 1.25).abs() < 1e-3);
+    assert!((st_val["pitch_deg"].as_f64().unwrap() - 12.0).abs() < 0.2);
+
+    let (sum_resp, _) = send_http(
+        &mut studio,
+        None,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "resources/read",
+            "params": { "uri": "tessel://scene/summary" }
+        }),
+    );
+    let sum_json: serde_json::Value =
+        serde_json::from_str(sum_resp["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert!((sum_json["walkthrough"]["position"][0].as_f64().unwrap() - 1.25).abs() < 1e-3);
+    assert_eq!(sum_json["walkthrough"]["standing_on_node_id"], floor2_id.0);
+
+    // 6) Background workspace tab walkthrough teleport MUST NOT clobber active GUI capsule.
+    let active_pos_before_bg = studio.walkthrough.character.unwrap().feet_position;
+    let (bg_resp, _) = send_http(
+        &mut studio,
+        Some(&ws_bg.id),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "viewport",
+                "arguments": {
+                    "action": "walkthrough_teleport",
+                    "position": [99.0, 0.0, 99.0],
+                    "snap_to_ground": false
+                }
+            }
+        }),
+    );
+    assert!(!parse_tool(&bg_resp).0);
+    assert_eq!(
+        studio.walkthrough.character.unwrap().feet_position,
+        active_pos_before_bg
+    );
+
+    // 7) Tab switching saves & restores active tab walkthrough capsule cleanly.
+    let main_tab_id = studio.tabs.active_id();
+    let other_tab_id = studio
+        .tabs
+        .tabs()
+        .iter()
+        .find(|t| t.tab_id != main_tab_id)
+        .unwrap()
+        .tab_id;
+    assert!(studio.switch_to_tab(other_tab_id, None));
+    assert!(studio.walkthrough.character.is_none());
+    assert!(studio.switch_to_tab(main_tab_id, None));
+    let restored_ch = studio
+        .walkthrough
+        .character
+        .expect("switching back to View Renderer tab must restore walkthrough capsule");
+    assert!((restored_ch.feet_position - active_pos_before_bg).length() < 1e-4);
+
+    // Scene revision and history remained strictly untouched during all walkthrough operations.
+    assert_eq!(studio.tabs.active().scene.revision, rev_locked);
+    assert_eq!(studio.tabs.active().history.undo_len(), undo_locked);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
