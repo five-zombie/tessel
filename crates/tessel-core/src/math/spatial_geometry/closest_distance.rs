@@ -18,7 +18,7 @@ const TOUCH_EPS_SQ: f32 = TOUCH_EPS * TOUCH_EPS;
 const SEGMENT_EPS: f32 = 1e-10;
 const GJK_MAX_ITER: usize = 48;
 const EPA_MAX_ITER: usize = 64;
-const EPA_TOLERANCE: f32 = 1e-4;
+const EPA_TOLERANCE: f32 = 1e-6;
 const MAX_CONVEX_UNIQUE_PLANES: usize = 256;
 
 /// Nearest Voronoi feature on a triangle for a closest-point query.
@@ -557,26 +557,26 @@ pub fn measure_mesh_distance(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct PointHit {
-    point: Vec3,
-    distance_sq: f32,
-    face_id: FaceId,
-    vertex_id: VertexId,
-    normal: Vec3,
+pub(crate) struct PointHit {
+    pub(crate) point: Vec3,
+    pub(crate) distance_sq: f32,
+    pub(crate) face_id: FaceId,
+    pub(crate) vertex_id: VertexId,
+    pub(crate) normal: Vec3,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct MeshPairHit {
-    point_a: Vec3,
-    point_b: Vec3,
-    distance_sq: f32,
-    intersects: bool,
-    face_id_a: FaceId,
-    face_id_b: FaceId,
-    vertex_id_a: VertexId,
-    vertex_id_b: VertexId,
-    normal_a: Vec3,
-    normal_b: Vec3,
+pub(crate) struct MeshPairHit {
+    pub(crate) point_a: Vec3,
+    pub(crate) point_b: Vec3,
+    pub(crate) distance_sq: f32,
+    pub(crate) intersects: bool,
+    pub(crate) face_id_a: FaceId,
+    pub(crate) face_id_b: FaceId,
+    pub(crate) vertex_id_a: VertexId,
+    pub(crate) vertex_id_b: VertexId,
+    pub(crate) normal_a: Vec3,
+    pub(crate) normal_b: Vec3,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -624,14 +624,17 @@ fn point_aabb_dist_sq(p: Vec3, bmin: Vec3, bmax: Vec3) -> f32 {
 }
 
 #[inline]
-fn aabb_aabb_dist_sq(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> f32 {
+pub(crate) fn aabb_aabb_dist_sq(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> f32 {
     let dx = (a_min.x - b_max.x).max(b_min.x - a_max.x).max(0.0);
     let dy = (a_min.y - b_max.y).max(b_min.y - a_max.y).max(0.0);
     let dz = (a_min.z - b_max.z).max(b_min.z - a_max.z).max(0.0);
     dx * dx + dy * dy + dz * dz
 }
 
-fn bvh_closest_point_on_mesh(query: Vec3, mesh: &SpatialMesh) -> Result<PointHit, CoreError> {
+pub(crate) fn bvh_closest_point_on_mesh(
+    query: Vec3,
+    mesh: &SpatialMesh,
+) -> Result<PointHit, CoreError> {
     let nodes = mesh.bvh_nodes();
     let tris = mesh.triangles();
     let Some(root) = nodes.first() else {
@@ -713,7 +716,7 @@ fn bvh_closest_point_on_mesh(query: Vec3, mesh: &SpatialMesh) -> Result<PointHit
     })
 }
 
-fn dual_bvh_closest_triangles(
+pub(crate) fn dual_bvh_closest_triangles(
     mesh_a: &SpatialMesh,
     mesh_b: &SpatialMesh,
 ) -> Result<MeshPairHit, CoreError> {
@@ -851,7 +854,7 @@ fn dual_bvh_closest_triangles(
     })
 }
 
-fn segment_intersects_triangle_3d(
+pub(crate) fn segment_intersects_triangle_3d(
     p0: Vec3,
     p1: Vec3,
     tri: [Vec3; 3],
@@ -970,8 +973,8 @@ fn transverse_piercing_depth(mesh_a: &SpatialMesh, mesh_b: &SpatialMesh) -> f32 
                         continue;
                     };
                     max_depth = max_depth
-                        .max(edge_piercing_triangle_depth(pa, pb, tb.normal))
-                        .max(edge_piercing_triangle_depth(pb, pa, ta.normal));
+                        .max(edge_piercing_triangle_depth(pa, ta.normal, pb, tb.normal))
+                        .max(edge_piercing_triangle_depth(pb, tb.normal, pa, ta.normal));
                 }
             }
         } else if na.count > 0 {
@@ -999,14 +1002,43 @@ fn transverse_piercing_depth(mesh_a: &SpatialMesh, mesh_b: &SpatialMesh) -> f32 
     max_depth
 }
 
-fn edge_piercing_triangle_depth(src: [Vec3; 3], dst: [Vec3; 3], dst_normal: Vec3) -> f32 {
+pub(crate) fn edge_piercing_triangle_depth(
+    src: [Vec3; 3],
+    src_normal: Vec3,
+    dst: [Vec3; 3],
+    dst_normal: Vec3,
+) -> f32 {
+    // Two non-coplanar triangles pierce transversely only when BOTH straddle each other's plane
+    // (eliminates false positives on flush T-junctions like a cube resting on a larger floor).
+    let d_src = [
+        (src[0] - dst[0]).dot(dst_normal),
+        (src[1] - dst[0]).dot(dst_normal),
+        (src[2] - dst[0]).dot(dst_normal),
+    ];
+    let src_min = d_src[0].min(d_src[1]).min(d_src[2]);
+    let src_max = d_src[0].max(d_src[1]).max(d_src[2]);
+    if src_min >= -TOUCH_EPS || src_max <= TOUCH_EPS {
+        return 0.0;
+    }
+
+    let d_dst = [
+        (dst[0] - src[0]).dot(src_normal),
+        (dst[1] - src[0]).dot(src_normal),
+        (dst[2] - src[0]).dot(src_normal),
+    ];
+    let dst_min = d_dst[0].min(d_dst[1]).min(d_dst[2]);
+    let dst_max = d_dst[0].max(d_dst[1]).max(d_dst[2]);
+    if dst_min >= -TOUCH_EPS || dst_max <= TOUCH_EPS {
+        return 0.0;
+    }
+
     const EDGES: [(usize, usize); 3] = [(0, 1), (1, 2), (2, 0)];
     let mut best = 0.0_f32;
     for &(i0, i1) in &EDGES {
         let p0 = src[i0];
         let p1 = src[i1];
-        let d0 = (p0 - dst[0]).dot(dst_normal);
-        let d1 = (p1 - dst[0]).dot(dst_normal);
+        let d0 = d_src[i0];
+        let d1 = d_src[i1];
         // Require endpoints on strictly opposite sides of the target triangle's plane.
         if d0 * d1 < -TOUCH_EPS_SQ && segment_intersects_triangle_3d(p0, p1, dst).is_some() {
             best = best.max(d0.abs().min(d1.abs()));
@@ -1016,7 +1048,7 @@ fn edge_piercing_triangle_depth(src: [Vec3; 3], dst: [Vec3; 3], dst_normal: Vec3
 }
 
 /// Checks if a closed outward-CCW mesh is convex (all vertices lie on or behind every face plane).
-fn is_mesh_convex(mesh: &SpatialMesh) -> bool {
+pub(crate) fn is_mesh_convex(mesh: &SpatialMesh) -> bool {
     let verts = mesh.vertices();
     let mut planes: Vec<(Vec3, f32)> = Vec::new();
     let scale = mesh.aabb().size().length().max(1.0);
@@ -1058,11 +1090,11 @@ struct SupportVertex {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct EpaResult {
-    depth: f32,
-    normal_a_to_b: Vec3,
-    witness_a: Vec3,
-    witness_b: Vec3,
+pub(crate) struct EpaResult {
+    pub(crate) depth: f32,
+    pub(crate) normal_a_to_b: Vec3,
+    pub(crate) witness_a: Vec3,
+    pub(crate) witness_b: Vec3,
 }
 
 #[inline]
@@ -1087,7 +1119,7 @@ fn minkowski_support(verts_a: &[Vec3], verts_b: &[Vec3], dir: Vec3) -> SupportVe
 }
 
 /// Exact 3D GJK + EPA penetration depth solver for convex vertex sets `verts_a` and `verts_b`.
-fn convex_gjk_epa_penetration(verts_a: &[Vec3], verts_b: &[Vec3]) -> Option<EpaResult> {
+pub(crate) fn convex_gjk_epa_penetration(verts_a: &[Vec3], verts_b: &[Vec3]) -> Option<EpaResult> {
     if verts_a.len() < 4 || verts_b.len() < 4 {
         return None;
     }

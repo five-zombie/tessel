@@ -513,3 +513,543 @@ fn sg1_rejects_invalid_non_finite_and_degenerate_inputs() {
     assert!(measure_mesh_geometry(&cube, Some(-0.1)).is_err());
     assert!(measure_mesh_faces_dihedral(&cube, FaceId(999), &cube, FaceId(0)).is_err());
 }
+
+#[test]
+fn sg2_tilted_beams_zero_aabb_false_positive_in_obb_and_bvh_modes() {
+    let rot = Quat::from_rotation_y(FRAC_PI_4);
+    let sep_dir = rot * Vec3::Z;
+    let half_z = 0.2;
+    let gap = 0.25;
+
+    let beam_a = box_mesh(Vec3::ZERO, Vec3::new(2.0, 0.5, half_z), rot);
+    let beam_sep = box_mesh(
+        sep_dir * (2.0 * half_z + gap),
+        Vec3::new(2.0, 0.5, half_z),
+        rot,
+    );
+    assert!(beam_a.aabb().intersects(&beam_sep.aabb()));
+
+    for mode in [CollisionMode::Obb, CollisionMode::TriangleBvh] {
+        let rep = check_mesh_collision(&beam_a, &beam_sep, mode).unwrap();
+        assert!(!rep.colliding, "mode={mode:?} must not false-positive");
+        assert!(!rep.touching);
+        assert_eq!(rep.relation, SpatialRelation::Separated);
+        assert_eq!(rep.penetration_depth, 0.0);
+        assert_eq!(rep.overlap_volume, 0.0);
+        assert_eq!(rep.mtv, Vec3::ZERO);
+    }
+
+    // Shift beam_b into exact 0.15m overlap along sep_dir (cross-section 4.0 x 1.0 -> vol = 0.60).
+    let overlap = 0.15;
+    let beam_hit = box_mesh(
+        sep_dir * (2.0 * half_z - overlap),
+        Vec3::new(2.0, 0.5, half_z),
+        rot,
+    );
+    for mode in [CollisionMode::Obb, CollisionMode::TriangleBvh] {
+        let rep = check_mesh_collision(&beam_a, &beam_hit, mode).unwrap();
+        assert!(rep.colliding, "mode={mode:?} must detect overlap");
+        assert_eq!(rep.relation, SpatialRelation::Penetrating);
+        assert!(
+            (rep.penetration_depth - overlap).abs() < 2e-3,
+            "mode={mode:?} depth={}",
+            rep.penetration_depth
+        );
+        assert!(
+            (rep.mtv.length() - overlap).abs() < 2e-3,
+            "mode={mode:?} mtv={:?}",
+            rep.mtv
+        );
+        assert!(
+            (rep.overlap_volume - 0.60).abs() < 5e-3,
+            "mode={mode:?} vol={}",
+            rep.overlap_volume
+        );
+        assert!(!rep.contact_points.is_empty());
+
+        // Applying MTV to beam_a must cleanly separate the beams without residual penetration.
+        let resolved_a = beam_a
+            .transformed_rigid(Quat::IDENTITY, Vec3::ZERO, rep.mtv)
+            .unwrap();
+        let after = check_mesh_collision(&resolved_a, &beam_hit, mode).unwrap();
+        assert!(!after.colliding, "mode={mode:?} still colliding after MTV");
+    }
+}
+
+#[test]
+fn sg2_convex_collision_mtv_overlap_volume_and_resolution_with_clearance() {
+    let cube_a = box_mesh(Vec3::new(0.5, 0.5, 0.5), Vec3::splat(0.5), Quat::IDENTITY);
+
+    // 1. Flush touch -> touching == true, colliding == false.
+    let cube_touch = box_mesh(Vec3::new(1.5, 0.5, 0.5), Vec3::splat(0.5), Quat::IDENTITY);
+    let r_touch = check_mesh_collision(&cube_a, &cube_touch, CollisionMode::TriangleBvh).unwrap();
+    assert!(!r_touch.colliding);
+    assert!(r_touch.touching);
+    assert_eq!(r_touch.relation, SpatialRelation::Touching);
+    assert_eq!(r_touch.penetration_depth, 0.0);
+    assert_eq!(r_touch.overlap_volume, 0.0);
+
+    // 2. Partial overlap of 0.3m along X -> exact mtv = (-0.3, 0, 0), overlap_volume = 0.3.
+    let cube_pen = box_mesh(Vec3::new(1.2, 0.5, 0.5), Vec3::splat(0.5), Quat::IDENTITY);
+    let r_pen = check_mesh_collision(&cube_a, &cube_pen, CollisionMode::TriangleBvh).unwrap();
+    assert!(r_pen.colliding);
+    assert!((r_pen.penetration_depth - 0.3).abs() < 2e-3);
+    assert!((r_pen.mtv - Vec3::new(-0.3, 0.0, 0.0)).length() < 2e-3);
+    assert!((r_pen.overlap_volume - 0.3).abs() < 2e-3);
+
+    // 3. 3D corner overlap [0.5, 1.0]^3 -> exact overlap_volume = 0.125.
+    let cube_corner = box_mesh(Vec3::new(1.0, 1.0, 1.0), Vec3::splat(0.5), Quat::IDENTITY);
+    let r_corner = check_mesh_collision(&cube_a, &cube_corner, CollisionMode::TriangleBvh).unwrap();
+    assert!(r_corner.colliding);
+    assert!((r_corner.overlap_volume - 0.125).abs() < 2e-3);
+
+    // 4. Identical coinciding cubes -> colliding == true, penetration = 1.0, overlap_volume = 1.0.
+    let r_same = check_mesh_collision(&cube_a, &cube_a, CollisionMode::TriangleBvh).unwrap();
+    assert!(r_same.colliding);
+    assert!((r_same.penetration_depth - 1.0).abs() < 2e-3);
+    assert!((r_same.overlap_volume - 1.0).abs() < 2e-3);
+    let moved_same = cube_a
+        .transformed_rigid(Quat::IDENTITY, Vec3::ZERO, r_same.mtv)
+        .unwrap();
+    assert!(
+        !check_mesh_collision(&moved_same, &cube_a, CollisionMode::TriangleBvh)
+            .unwrap()
+            .colliding
+    );
+
+    // 5. Two concentric unit cubes rotated 45 deg around Y:
+    //    exact analytical intersection is a regular octagonal prism of volume 2 * (sqrt(2) - 1).
+    let expected_oct_vol = 2.0 * (std::f32::consts::SQRT_2 - 1.0);
+    let obb_0 = Obb3::new(Vec3::ZERO, Vec3::splat(0.5), Quat::IDENTITY).unwrap();
+    let obb_45 = Obb3::new(
+        Vec3::ZERO,
+        Vec3::splat(0.5),
+        Quat::from_rotation_y(FRAC_PI_4),
+    )
+    .unwrap();
+    let vol_obb = obb_overlap_volume(&obb_0, &obb_45).unwrap();
+    assert!(
+        (vol_obb - expected_oct_vol).abs() < 2e-3,
+        "expected {expected_oct_vol}, got {vol_obb}"
+    );
+    let mesh_0 = SpatialMesh::from_obb(&obb_0).unwrap();
+    let mesh_45 = SpatialMesh::from_obb(&obb_45).unwrap();
+    let r_rot = check_mesh_collision(&mesh_0, &mesh_45, CollisionMode::TriangleBvh).unwrap();
+    assert!(r_rot.colliding);
+    assert!(
+        (r_rot.overlap_volume - expected_oct_vol).abs() < 2e-3,
+        "expected {expected_oct_vol}, got {}",
+        r_rot.overlap_volume
+    );
+
+    // 6. Nested cube strictly inside outer cube (0 surface triangle intersections, still colliding).
+    let inner = box_mesh(Vec3::new(0.5, 0.5, 0.5), Vec3::splat(0.3), Quat::IDENTITY);
+    let r_nested = check_mesh_collision(&cube_a, &inner, CollisionMode::TriangleBvh).unwrap();
+    assert!(r_nested.colliding);
+    assert_eq!(r_nested.intersecting_triangle_pairs, 0);
+    assert!((r_nested.overlap_volume - 0.216).abs() < 2e-3);
+    let resolved_nested = cube_a
+        .transformed_rigid(Quat::IDENTITY, Vec3::ZERO, r_nested.mtv)
+        .unwrap();
+    assert!(
+        !check_mesh_collision(&resolved_nested, &inner, CollisionMode::TriangleBvh)
+            .unwrap()
+            .colliding
+    );
+
+    // 7. Clearance-aware collision resolution.
+    let res =
+        compute_collision_resolution(&cube_a, &cube_pen, 0.15, CollisionMode::TriangleBvh).unwrap();
+    assert!(res.needs_move);
+    assert!((res.resolved_translation_a - Vec3::new(-0.45, 0.0, 0.0)).length() < 2e-3);
+    assert!((res.resolved_translation_b + res.resolved_translation_a).length() < 1e-6);
+    let moved_a = cube_a
+        .transformed_rigid(Quat::IDENTITY, Vec3::ZERO, res.resolved_translation_a)
+        .unwrap();
+    let dist_after = measure_mesh_distance(&moved_a, &cube_pen).unwrap();
+    assert_eq!(dist_after.relation, SpatialRelation::Separated);
+    assert!((dist_after.signed_distance - 0.15).abs() < 3e-3);
+
+    // Touching pair with requested 0.15m clearance pushes apart by exact 0.15m.
+    let res_touch =
+        compute_collision_resolution(&cube_a, &cube_touch, 0.15, CollisionMode::TriangleBvh)
+            .unwrap();
+    assert!(res_touch.needs_move);
+    assert!((res_touch.resolved_translation_a.length() - 0.15).abs() < 2e-3);
+
+    // Already-separated pair with 0.5m gap and 0.15m requested clearance requires no move.
+    let cube_far = box_mesh(Vec3::new(2.0, 0.5, 0.5), Vec3::splat(0.5), Quat::IDENTITY);
+    let res_far =
+        compute_collision_resolution(&cube_a, &cube_far, 0.15, CollisionMode::TriangleBvh).unwrap();
+    assert!(!res_far.needs_move);
+    assert_eq!(res_far.resolved_translation_a, Vec3::ZERO);
+}
+
+#[test]
+fn sg2_concave_l_shape_notch_no_false_positive_and_arm_mtv_resolution() {
+    let l_mesh = l_shape_mesh(Vec3::ZERO);
+    assert!(l_mesh.is_closed_manifold());
+
+    // Cube sitting strictly inside the empty concave notch (x in [1.2, 2.2], y in [1.2, 2.2]).
+    let in_notch = box_mesh(Vec3::new(1.7, 1.7, 0.5), Vec3::splat(0.5), Quat::IDENTITY);
+    // OBB mode encloses the notch, so OBB collides, while TriangleBvh eliminates the false positive.
+    assert!(
+        check_mesh_collision(&in_notch, &l_mesh, CollisionMode::Obb)
+            .unwrap()
+            .colliding
+    );
+    let notch_bvh = check_mesh_collision(&in_notch, &l_mesh, CollisionMode::TriangleBvh).unwrap();
+    assert!(!notch_bvh.colliding);
+    assert_eq!(notch_bvh.relation, SpatialRelation::Separated);
+    assert_eq!(notch_bvh.overlap_volume, 0.0);
+
+    // Cube penetrating the vertical arm of L by 0.3m on X: x in [0.7, 1.3], y in [1.5, 2.1], z in [0.2, 0.8].
+    let hit_arm = box_mesh(Vec3::new(1.0, 1.8, 0.5), Vec3::splat(0.3), Quat::IDENTITY);
+    let rep = check_mesh_collision(&hit_arm, &l_mesh, CollisionMode::TriangleBvh).unwrap();
+    assert!(rep.colliding);
+    assert!(rep.intersecting_triangle_pairs > 0);
+    assert!(
+        (rep.penetration_depth - 0.3).abs() < 5e-3,
+        "expected shortest exit into notch ~0.3m, got {} (mtv={:?})",
+        rep.penetration_depth,
+        rep.mtv
+    );
+    assert!((rep.mtv - Vec3::new(0.3, 0.0, 0.0)).length() < 5e-3);
+    // Exact overlap box is [0.7, 1.0] x [1.5, 2.1] x [0.2, 0.8] = 0.3 * 0.6 * 0.6 = 0.108.
+    assert!(
+        (rep.overlap_volume - 0.108).abs() < 0.015,
+        "expected ~0.108, got {}",
+        rep.overlap_volume
+    );
+
+    // Resolving with clearance = 0.1m shifts cube cleanly into the notch with 0.1m gap.
+    let res =
+        compute_collision_resolution(&hit_arm, &l_mesh, 0.1, CollisionMode::TriangleBvh).unwrap();
+    assert!(res.needs_move);
+    let moved = hit_arm
+        .transformed_rigid(Quat::IDENTITY, Vec3::ZERO, res.resolved_translation_a)
+        .unwrap();
+    let after = check_mesh_collision(&moved, &l_mesh, CollisionMode::TriangleBvh).unwrap();
+    assert!(!after.colliding);
+    let dist_after = measure_mesh_distance(&moved, &l_mesh).unwrap();
+    assert!((dist_after.signed_distance - 0.1).abs() < 0.01);
+}
+
+#[test]
+fn sg2_sweep_linear_translation_exact_toi_edge_hit_thin_sheet_and_sliding() {
+    let cube = box_mesh(Vec3::new(0.5, 0.5, 0.5), Vec3::splat(0.5), Quat::IDENTITY);
+    let wall = box_mesh(Vec3::new(2.5, 0.5, 0.5), Vec3::splat(0.5), Quat::IDENTITY);
+
+    // 1. Head-on sweep of +2.0m into wall at x = 2.0 -> exact toi = 0.5, safe_distance = 1.0.
+    let hit = sweep_mesh_collision(
+        &cube,
+        &wall,
+        SweepMotion::translation(Vec3::new(2.0, 0.0, 0.0)).unwrap(),
+    )
+    .unwrap();
+    assert!(hit.hit);
+    assert!(!hit.initially_colliding);
+    assert!((hit.toi.unwrap() - 0.5).abs() < 1e-4);
+    assert!((hit.safe_distance - 1.0).abs() < 1e-4);
+    assert!((hit.safe_translation - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-4);
+    assert!((hit.contact_point.unwrap().x - 2.0).abs() < 1e-3);
+    assert!((hit.contact_normal.unwrap() - Vec3::NEG_X).length() < 1e-3);
+
+    // 2. Sweep stopping flush at contact (gap = 1.0, delta = 1.0) -> toi == 1.0.
+    let end_touch = sweep_mesh_collision(
+        &cube,
+        &wall,
+        SweepMotion::translation(Vec3::new(1.0, 0.0, 0.0)).unwrap(),
+    )
+    .unwrap();
+    assert!(end_touch.hit);
+    assert!((end_touch.toi.unwrap() - 1.0).abs() < 1e-4);
+
+    // 3. Collision-free sweep (delta = 0.8 < gap 1.0) -> hit == false, minimum_clearance == 0.2.
+    let clear = sweep_mesh_collision(
+        &cube,
+        &wall,
+        SweepMotion::translation(Vec3::new(0.8, 0.0, 0.0)).unwrap(),
+    )
+    .unwrap();
+    assert!(!clear.hit);
+    assert!(clear.toi.is_none());
+    assert_eq!(clear.safe_t, 1.0);
+    assert!((clear.safe_distance - 0.8).abs() < 1e-5);
+    assert!((clear.minimum_clearance - 0.2).abs() < 1e-3);
+
+    // 4. Initially colliding at t = 0 -> toi == Some(0.0), initially_colliding == true.
+    let overlapping_wall = box_mesh(Vec3::new(1.2, 0.5, 0.5), Vec3::splat(0.5), Quat::IDENTITY);
+    let init = sweep_mesh_collision(
+        &cube,
+        &overlapping_wall,
+        SweepMotion::translation(Vec3::new(2.0, 0.0, 0.0)).unwrap(),
+    )
+    .unwrap();
+    assert!(init.hit);
+    assert!(init.initially_colliding);
+    assert_eq!(init.toi, Some(0.0));
+    assert_eq!(init.safe_distance, 0.0);
+
+    // 5. Anti-tunneling test: fast +10.0m sweep through a zero-thickness open 2-triangle sheet at x = 3.0.
+    //    Cube right face starts at x = 1.0, hits x = 3.0 at exact toi = 2.0 / 10.0 = 0.2.
+    let thin_sheet = SpatialMesh::from_indexed(
+        &[
+            Vec3::new(3.0, -1.0, -1.0),
+            Vec3::new(3.0, 2.0, -1.0),
+            Vec3::new(3.0, 2.0, 2.0),
+            Vec3::new(3.0, -1.0, 2.0),
+        ],
+        &[[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    assert!(!thin_sheet.is_closed_manifold());
+    let sheet_hit = sweep_mesh_collision(
+        &cube,
+        &thin_sheet,
+        SweepMotion::translation(Vec3::new(10.0, 0.0, 0.0)).unwrap(),
+    )
+    .unwrap();
+    assert!(sheet_hit.hit);
+    assert!(
+        (sheet_hit.toi.unwrap() - 0.2).abs() < 1e-4,
+        "thin sheet toi={:?}",
+        sheet_hit.toi
+    );
+    assert!((sheet_hit.safe_distance - 2.0).abs() < 1e-3);
+    assert!((sheet_hit.contact_normal.unwrap() - Vec3::NEG_X).length() < 1e-3);
+
+    // 6. Edge-on-edge oblique sweep: two perpendicular bars crossing in XZ.
+    //    Bar A: centered at (0, 0, 0), half_extents (0.1, 0.1, 2.0) (long along Z),
+    //    Bar B: centered at (0, 1.2, 0), half_extents (2.0, 0.1, 0.1) (long along X).
+    //    Sweeping A upward by +2.0m along Y hits bottom of B (y = 1.1) from top of A (y = 0.1) -> toi = 0.5!
+    let bar_a = box_mesh(Vec3::ZERO, Vec3::new(0.1, 0.1, 2.0), Quat::IDENTITY);
+    let bar_b = box_mesh(
+        Vec3::new(0.0, 1.2, 0.0),
+        Vec3::new(2.0, 0.1, 0.1),
+        Quat::IDENTITY,
+    );
+    let edge_hit = sweep_mesh_collision(
+        &bar_a,
+        &bar_b,
+        SweepMotion::translation(Vec3::new(0.0, 2.0, 0.0)).unwrap(),
+    )
+    .unwrap();
+    assert!(edge_hit.hit);
+    assert!((edge_hit.toi.unwrap() - 0.5).abs() < 1e-4);
+    assert!((edge_hit.contact_normal.unwrap() - Vec3::NEG_Y).length() < 1e-3);
+
+    // 7. Tangential sliding on a flat floor (zero false positive).
+    let floor = box_mesh(
+        Vec3::new(5.0, -0.5, 0.5),
+        Vec3::new(6.0, 0.5, 2.0),
+        Quat::IDENTITY,
+    );
+    let slide = sweep_mesh_collision(
+        &cube,
+        &floor,
+        SweepMotion::translation(Vec3::new(4.0, 0.0, 0.0)).unwrap(),
+    )
+    .unwrap();
+    assert!(!slide.hit, "tangential floor sliding must not false-hit");
+    assert!(slide.toi.is_none());
+    assert!((slide.safe_distance - 4.0).abs() < 1e-4);
+
+    // 8. Positive clearance sweep (clearance = 0.25m): stops at safe_distance = 0.75m (toi = 0.375).
+    let clear_opts = SweepOptions {
+        clearance: 0.25,
+        ..Default::default()
+    };
+    let buf_hit = sweep_mesh_collision_with_options(
+        &cube,
+        &wall,
+        SweepMotion::translation(Vec3::new(2.0, 0.0, 0.0)).unwrap(),
+        clear_opts,
+    )
+    .unwrap();
+    assert!(buf_hit.hit);
+    assert!(
+        (buf_hit.toi.unwrap() - 0.375).abs() < 2e-3,
+        "clearance toi={:?}",
+        buf_hit.toi
+    );
+    assert!((buf_hit.safe_distance - 0.75).abs() < 3e-3);
+}
+
+#[test]
+fn sg2_sweep_rotation_and_combined_rigid_exact_analytical_toi() {
+    // 1. Exact analytical rotational sweep:
+    //    Arm occupies x in [1.0, 2.0], y in [0.0, 1.0], z in [0.0, 0.2].
+    //    Rotate by -90 deg around (pivot = 0, axis = +Y) so +X swings toward +Z.
+    //    Wall plane lies at z = 1.0 (box z in [1.0, 2.0]).
+    //    Outer leading corner (2.0, y, 0.2) hits z = 1.0 at exact theta = asin(1/R) - atan2(0.2, 2.0).
+    let arm = box_mesh(
+        Vec3::new(1.5, 0.5, 0.1),
+        Vec3::new(0.5, 0.5, 0.1),
+        Quat::IDENTITY,
+    );
+    let wall = box_mesh(
+        Vec3::new(0.0, 0.5, 1.5),
+        Vec3::new(5.0, 0.5, 0.5),
+        Quat::IDENTITY,
+    );
+
+    let r = (2.0_f32 * 2.0 + 0.2 * 0.2).sqrt();
+    let phi0 = 0.2_f32.atan2(2.0);
+    let theta_hit = (1.0 / r).asin() - phi0;
+    let total_angle = std::f32::consts::FRAC_PI_2;
+    let expected_toi = theta_hit / total_angle;
+
+    let rot_hit = sweep_mesh_collision(
+        &arm,
+        &wall,
+        SweepMotion::rotation_deg(Vec3::ZERO, Vec3::Y, -90.0).unwrap(),
+    )
+    .unwrap();
+    assert!(rot_hit.hit);
+    assert!(!rot_hit.initially_colliding);
+    assert!(
+        (rot_hit.toi.unwrap() - expected_toi).abs() < 2e-3,
+        "expected toi={expected_toi}, got {:?}",
+        rot_hit.toi
+    );
+    assert!(
+        (rot_hit.safe_angle_deg - theta_hit.to_degrees()).abs() < 0.2,
+        "expected angle={} deg, got {} deg",
+        theta_hit.to_degrees(),
+        rot_hit.safe_angle_deg
+    );
+    assert!((rot_hit.contact_point.unwrap().z - 1.0).abs() < 5e-3);
+    assert!((rot_hit.contact_normal.unwrap() - Vec3::NEG_Z).length() < 5e-2);
+
+    // 2. Rotating +90 deg away from the wall -> collision-free!
+    let rot_away = sweep_mesh_collision(
+        &arm,
+        &wall,
+        SweepMotion::rotation_deg(Vec3::ZERO, Vec3::Y, 90.0).unwrap(),
+    )
+    .unwrap();
+    assert!(!rot_away.hit);
+    assert!(rot_away.toi.is_none());
+    assert!((rot_away.safe_angle_deg - 90.0).abs() < 1e-3);
+
+    // 3. Spinning flat on top of a floor around +Y -> zero tangential false positive!
+    let cube = box_mesh(Vec3::new(0.5, 0.5, 0.5), Vec3::splat(0.5), Quat::IDENTITY);
+    let floor = box_mesh(
+        Vec3::new(0.5, -0.5, 0.5),
+        Vec3::new(5.0, 0.5, 5.0),
+        Quat::IDENTITY,
+    );
+    let spin = sweep_mesh_collision(
+        &cube,
+        &floor,
+        SweepMotion::rotation_deg(Vec3::new(0.5, 0.0, 0.5), Vec3::Y, 90.0).unwrap(),
+    )
+    .unwrap();
+    assert!(!spin.hit, "spinning flat on floor must not false-hit");
+    assert!((spin.safe_angle_deg - 90.0).abs() < 1e-3);
+
+    // 4. Combined translation + rotation screw sweep into wall:
+    //    verify posed mesh at `toi` is collision-free and posed mesh at `toi + 0.02` collides.
+    let screw = SweepMotion::rigid(
+        Vec3::new(0.0, 0.0, 0.5),
+        Vec3::ZERO,
+        Vec3::Y,
+        -std::f32::consts::FRAC_PI_2,
+    )
+    .unwrap();
+    let screw_hit = sweep_mesh_collision(&arm, &wall, screw).unwrap();
+    assert!(screw_hit.hit);
+    let toi = screw_hit.toi.unwrap();
+    assert!(toi > 0.05 && toi < expected_toi);
+    let pose_at_toi = arm
+        .transformed_rigid(
+            screw.rotation_at(toi),
+            screw.pivot,
+            screw.translation_at(toi),
+        )
+        .unwrap();
+    assert!(
+        !check_mesh_collision(&pose_at_toi, &wall, CollisionMode::TriangleBvh)
+            .unwrap()
+            .colliding
+    );
+    let t_after = (toi + 0.02).min(1.0);
+    let pose_after = arm
+        .transformed_rigid(
+            screw.rotation_at(t_after),
+            screw.pivot,
+            screw.translation_at(t_after),
+        )
+        .unwrap();
+    assert!(
+        check_mesh_collision(&pose_after, &wall, CollisionMode::TriangleBvh)
+            .unwrap()
+            .colliding
+    );
+
+    // 5. Concave L-shape rotational sweep: arm rotating cleanly inside empty notch vs hitting arm.
+    let l_mesh = l_shape_mesh(Vec3::ZERO);
+    let small_box = box_mesh(Vec3::new(2.0, 2.0, 0.5), Vec3::splat(0.3), Quat::IDENTITY);
+    let notch_spin = sweep_mesh_collision(
+        &small_box,
+        &l_mesh,
+        SweepMotion::rotation_deg(Vec3::new(2.0, 2.0, 0.5), Vec3::Z, 45.0).unwrap(),
+    )
+    .unwrap();
+    assert!(!notch_spin.hit);
+
+    let into_arm = sweep_mesh_collision(
+        &small_box,
+        &l_mesh,
+        SweepMotion::translation(Vec3::new(-1.5, 0.0, 0.0)).unwrap(),
+    )
+    .unwrap();
+    assert!(into_arm.hit);
+    // Box left edge at x = 1.7 hits vertical arm right face at x = 1.0 -> distance 0.7 / 1.5.
+    assert!((into_arm.toi.unwrap() - (0.7 / 1.5)).abs() < 1e-3);
+}
+
+#[test]
+fn sg2_rejects_invalid_collision_and_sweep_inputs() {
+    let cube = box_mesh(Vec3::ZERO, Vec3::splat(1.0), Quat::IDENTITY);
+    let other = box_mesh(Vec3::new(3.0, 0.0, 0.0), Vec3::splat(1.0), Quat::IDENTITY);
+
+    assert!(compute_collision_resolution(&cube, &other, -0.1, CollisionMode::TriangleBvh).is_err());
+    assert!(
+        compute_collision_resolution(&cube, &other, f32::NAN, CollisionMode::TriangleBvh).is_err()
+    );
+    assert!(SweepMotion::translation(Vec3::NAN).is_err());
+    assert!(SweepMotion::rotation(Vec3::ZERO, Vec3::ZERO, 1.0).is_err());
+    assert!(SweepMotion::rotation(Vec3::ZERO, Vec3::Y, f32::INFINITY).is_err());
+    assert!(sweep_mesh_collision_with_options(
+        &cube,
+        &other,
+        SweepMotion::translation(Vec3::X).unwrap(),
+        SweepOptions {
+            clearance: -0.05,
+            ..Default::default()
+        },
+    )
+    .is_err());
+    assert!(sweep_mesh_collision_with_options(
+        &cube,
+        &other,
+        SweepMotion::translation(Vec3::X).unwrap(),
+        SweepOptions {
+            tolerance: 0.0,
+            ..Default::default()
+        },
+    )
+    .is_err());
+    assert!(sweep_mesh_collision_with_options(
+        &cube,
+        &other,
+        SweepMotion::translation(Vec3::X).unwrap(),
+        SweepOptions {
+            max_iterations: 0,
+            ..Default::default()
+        },
+    )
+    .is_err());
+}

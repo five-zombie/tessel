@@ -144,17 +144,21 @@ pub use spatial3d::{
     SpatialDistributionClass, SpatialHashGrid3D,
 };
 pub use spatial_geometry::{
-    closest_point_on_triangle_detailed, closest_points_segments_3d, closest_points_triangles_3d,
-    compute_align_angle_rotation, compute_match_plane_rotation, compute_pca_mesh,
+    check_mesh_collision, check_obb_collision, closest_point_on_triangle_detailed,
+    closest_points_segments_3d, closest_points_triangles_3d, compute_align_angle_rotation,
+    compute_collision_resolution, compute_match_plane_rotation, compute_pca_mesh,
     compute_pca_points, fit_tight_obb_mesh, fit_tight_obb_points, measure_angle_segments,
     measure_angle_three_points, measure_angle_vectors, measure_dihedral_angle,
     measure_mesh_distance, measure_mesh_faces_dihedral, measure_mesh_geometry,
     measure_obb_pair_corners_and_edges, measure_point_to_mesh_distance, measure_poly_mesh_geometry,
-    measure_relative_orientation, obb_corners, obb_edges, point_in_closed_mesh,
-    winding_number_mesh, AngleReport, DihedralAngleReport, GeometryMetricsReport,
-    MeshDistanceReport, ObbCornerPairDistance, ObbEdge, ObbEdgePairDistance, ObbPairMeasurements,
-    PcaBasis3D, PointMeshDistanceReport, RelativeOrientationReport, SpatialMesh, SpatialRelation,
-    SpatialTriangle, SupportPolygonReport, TightObbReport, TriangleClosestPoint, TriangleFeature,
+    measure_relative_orientation, obb_corners, obb_edges, obb_overlap_volume, point_in_closed_mesh,
+    sweep_mesh_collision, sweep_mesh_collision_with_options, triangle_triangle_intersection_3d,
+    winding_number_mesh, AngleReport, CollisionContact, CollisionMode, CollisionReport,
+    CollisionResolutionReport, DihedralAngleReport, GeometryMetricsReport, MeshDistanceReport,
+    ObbCornerPairDistance, ObbEdge, ObbEdgePairDistance, ObbPairMeasurements, PcaBasis3D,
+    PointMeshDistanceReport, RelativeOrientationReport, SpatialMesh, SpatialRelation,
+    SpatialTriangle, SupportPolygonReport, SweepCollisionReport, SweepMotion, SweepOptions,
+    TightObbReport, TriangleClosestPoint, TriangleFeature, TriangleIntersection3D,
     TrianglePairClosest, OBB_EDGE_INDICES,
 };
 pub use surface_deform::{

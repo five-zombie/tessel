@@ -1,26 +1,30 @@
-//! Headless spatial & computational geometry math kernels (`SG1`, Issue #13):
+//! Headless spatial & computational geometry math kernels (`SG1` & `SG2`, Issue #13):
 //! - World-space triangle soup & flat AABB BVH (`SpatialMesh`, `SpatialTriangle`)
 //! - Exact point/segment/triangle/mesh closest points & signed distance (`closest_distance`)
 //! - 3x3 symmetric PCA eigensolver, tight OBB, 8 corners, 12 edges & pair distances (`obb_pca`)
 //! - Relative orientation, dihedral face-to-face, edge-to-edge & 3-point angles (`angle`)
 //! - Surface area, volume, center of mass, PCA axes & XZ support-polygon stability (`geometry_metrics`)
+//! - OBB & triangle-BVH collision, contact points, overlap volume, MTV & resolution (`collision`)
+//! - Continuous translation/rotation sweep collision with exact `toi` (`sweep`)
 
 pub mod angle;
 pub mod closest_distance;
+pub mod collision;
 pub mod geometry_metrics;
 pub mod obb_pca;
+pub mod sweep;
 
 #[cfg(test)]
 mod tests;
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::mesh::bvh::{build_flat_bvh, BvhNode};
 use crate::mesh::{FaceId, PolyMesh};
 
-use super::nano::{ensure_finite_mat4, ensure_finite_vec3};
+use super::nano::{ensure_finite_mat4, ensure_finite_quat, ensure_finite_vec3};
 use super::spatial3d::{Aabb3, Obb3};
 
 pub use angle::{
@@ -35,6 +39,11 @@ pub use closest_distance::{
     winding_number_mesh, MeshDistanceReport, PointMeshDistanceReport, SpatialRelation,
     TriangleClosestPoint, TriangleFeature, TrianglePairClosest,
 };
+pub use collision::{
+    check_mesh_collision, check_obb_collision, compute_collision_resolution, obb_overlap_volume,
+    triangle_triangle_intersection_3d, CollisionContact, CollisionMode, CollisionReport,
+    CollisionResolutionReport, TriangleIntersection3D,
+};
 pub use geometry_metrics::{
     measure_mesh_geometry, measure_poly_mesh_geometry, GeometryMetricsReport, SupportPolygonReport,
 };
@@ -42,6 +51,10 @@ pub use obb_pca::{
     compute_pca_mesh, compute_pca_points, fit_tight_obb_mesh, fit_tight_obb_points,
     measure_obb_pair_corners_and_edges, obb_corners, obb_edges, ObbCornerPairDistance, ObbEdge,
     ObbEdgePairDistance, ObbPairMeasurements, PcaBasis3D, TightObbReport, OBB_EDGE_INDICES,
+};
+pub use sweep::{
+    sweep_mesh_collision, sweep_mesh_collision_with_options, SweepCollisionReport, SweepMotion,
+    SweepOptions,
 };
 
 const TRIANGLE_AREA_EPS_SQ: f32 = 1e-12;
@@ -267,6 +280,85 @@ impl SpatialMesh {
             *self.vertices.get(tri.vertices[1])?,
             *self.vertices.get(tri.vertices[2])?,
         ])
+    }
+
+    /// Returns a rigidly transformed copy of this mesh (`p' = pivot + translation + rotation * (p - pivot)`),
+    /// refitting the existing flat BVH in `O(V + T + N)` without rebuilding tree topology.
+    pub fn transformed_rigid(
+        &self,
+        rotation: Quat,
+        pivot: Vec3,
+        translation: Vec3,
+    ) -> Result<Self, CoreError> {
+        let q = ensure_finite_quat(rotation)?;
+        let piv = ensure_finite_vec3(pivot)?;
+        let trans = ensure_finite_vec3(translation)?;
+        let mut out = self.clone();
+        self.refit_from_rigid(q, piv, trans, &mut out);
+        Ok(out)
+    }
+
+    /// Refits `dst` (which must have been cloned from `self`) to the rigid pose
+    /// `p' = pivot + translation + rotation * (p - pivot)` with zero heap allocations.
+    pub(crate) fn refit_from_rigid(
+        &self,
+        rotation: Quat,
+        pivot: Vec3,
+        translation: Vec3,
+        dst: &mut Self,
+    ) {
+        let q = rotation.normalize();
+        let origin_shift = pivot + translation;
+        for (dst_v, &src_v) in dst.vertices.iter_mut().zip(self.vertices.iter()) {
+            *dst_v = origin_shift + q * (src_v - pivot);
+        }
+
+        for (dst_t, src_t) in dst.triangles.iter_mut().zip(self.triangles.iter()) {
+            let v0 = dst.vertices[src_t.vertices[0]];
+            let v1 = dst.vertices[src_t.vertices[1]];
+            let v2 = dst.vertices[src_t.vertices[2]];
+            dst_t.normal = (q * src_t.normal).normalize_or_zero();
+            dst_t.centroid = (v0 + v1 + v2) / 3.0;
+            dst_t.aabb_min = v0.min(v1).min(v2);
+            dst_t.aabb_max = v0.max(v1).max(v2);
+        }
+
+        // Bottom-up BVH refit: children always have strictly larger indices than parents.
+        let node_count = dst.bvh_nodes.len();
+        for idx in (0..node_count).rev() {
+            let node = dst.bvh_nodes[idx];
+            if node.count > 0 {
+                let start = node.left_or_first as usize;
+                let end = start
+                    .saturating_add(node.count as usize)
+                    .min(dst.triangles.len());
+                let mut bmin = Vec3::splat(f32::INFINITY);
+                let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+                for tri in &dst.triangles[start..end] {
+                    bmin = bmin.min(tri.aabb_min);
+                    bmax = bmax.max(tri.aabb_max);
+                }
+                dst.bvh_nodes[idx].aabb_min = bmin;
+                dst.bvh_nodes[idx].aabb_max = bmax;
+            } else {
+                let left_idx = node.left_or_first as usize;
+                let right_idx = left_idx.saturating_add(1);
+                if let (Some(l), Some(r)) = (
+                    dst.bvh_nodes.get(left_idx).copied(),
+                    dst.bvh_nodes.get(right_idx).copied(),
+                ) {
+                    dst.bvh_nodes[idx].aabb_min = l.aabb_min.min(r.aabb_min);
+                    dst.bvh_nodes[idx].aabb_max = l.aabb_max.max(r.aabb_max);
+                }
+            }
+        }
+
+        if let Some(root) = dst.bvh_nodes.first() {
+            dst.aabb = Aabb3 {
+                min: root.aabb_min,
+                max: root.aabb_max,
+            };
+        }
     }
 
     /// Returns `true` when every undirected canonical edge is incident to exactly 2 triangles
